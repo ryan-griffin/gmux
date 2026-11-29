@@ -28,15 +28,15 @@ def decode_cells(data):
     return cells
 
 
-def decode_packet(body):
-    """Decode a stream body into its header and cell bytes."""
+def decode_packet(body, staged=None):
+    """Decode a stream body into its header, image pixels, and cell bytes."""
     header_size, kind, allowance, count = struct.unpack("<IIII", body[:16])
-    assert kind in (1, 2, 3, 4, 5, 6)
+    assert kind in (1, 2, 3, 4, 5, 6, 10)
     assert header_size <= len(body) - 16
     header = json.loads(body[16:16 + header_size])
     header["event_type"] = {
         1: "pane", 2: "execution", 3: "clipboard", 4: "git", 5: "clipboard_read",
-        6: "window_resize",
+        6: "window_resize", 10: "pane_notifications",
     }[kind]
     if kind == 3:
         assert count == 0
@@ -63,7 +63,35 @@ def decode_packet(body):
         return header, b""
     if kind != 1:
         assert count == 0 and len(body) == 16 + header_size
-    return header, body[16 + header_size:]
+    end = len(body)
+    if graphics := header.get("graphics"):
+        if graphics["images"]:
+            assert staged is not None
+            pane, descriptors, expected, pixels = staged
+            assert pane == header["meta"]["id"] and len(pixels) == expected
+            offset = 0
+            locations = {}
+            for descriptor in descriptors:
+                length = image_length(descriptor)
+                locations[tuple(descriptor)] = (offset, offset + length)
+                offset += length
+        for index, descriptor in enumerate(graphics["images"]):
+            start, stop = locations[tuple(descriptor)]
+            key, width, height, format = graphics["images"][index]
+            graphics["images"][index] = dict(
+                key=key, width=width, height=height, format=format,
+                pixels=bytes(pixels[start:stop]))
+        fields = ("image", "layer", "cell", "offset", "size", "source", "source_subpixels",
+                  "fit_rows", "sizing")
+        graphics["placements"] = [dict(zip(fields, record, strict=True))
+                                  for record in graphics["placements"]]
+    return header, body[16 + header_size:end]
+
+
+def image_length(descriptor):
+    _, width, height, format = descriptor
+    channels = {"gray": 1, "gray_alpha": 2, "rgb": 3, "rgba": 4}
+    return width * height * channels[format]
 
 
 def clipboard_value(event):
@@ -74,7 +102,7 @@ def clipboard_value(event):
 
 
 class Client:
-    def __init__(self, fixture, pane, *, connection=None, address=None, token=None):
+    def __init__(self, fixture, pane, *, connection=None, address=None, token=None, graphics=True):
         if connection:
             catalog = json.loads((fixture.config / "connections.json").read_text())
             remote = next(remote for remote in catalog["remotes"] if remote["name"] == connection)
@@ -113,7 +141,12 @@ class Client:
         self.frame = None
         self.links = dict(targets=[], spans=[])
         self.heartbeats = 0
-        self.send("attach", version=PROTOCOL_VERSION, daemon=hello["daemon"])
+        self.images_received = 0
+        self.image_id = 0
+        self.accept_images = True
+        self.staged = None
+        self.ack_chunks = True
+        self.send("attach", version=PROTOCOL_VERSION, daemon=hello["daemon"], graphics=graphics)
         self.send("subscribe", panes=[pane])
 
     def send(self, method, **params):
@@ -127,16 +160,52 @@ class Client:
             data.extend(part)
         return data
 
+    def read_record(self):
+        size, = struct.unpack("<I", self.exact(4))
+        if size == 0:
+            self.heartbeats += 1
+            return None
+        assert 16 <= size <= 64 * 1024 * 1024
+        body = self.exact(size)
+        header_size, kind, _, _ = struct.unpack("<IIII", body[:16])
+        if kind == 9:
+            offer = json.loads(body[16:16 + header_size])
+            self.image_id = offer["id"]
+            if self.accept_images:
+                self.send("images-ready", id=offer["id"])
+            return None
+        if kind == 7:
+            assert self.staged is None
+            header = json.loads(body[16:16 + header_size])
+            expected = sum(map(image_length, header["images"]))
+            self.staged = header["pane"], header["images"], expected, bytearray()
+            return None
+        if kind == 8:
+            assert self.staged is not None and header_size == 0
+            _, _, expected, pixels = self.staged
+            pixels.extend(body[16:])
+            self.images_received += 1
+            if self.ack_chunks:
+                self.send("images-received", through=self.images_received)
+            assert len(pixels) <= expected
+            return None
+        if kind == 11:
+            assert json.loads(body[16:16 + header_size])["id"] == self.image_id
+            self.staged = None
+            return None
+        header, cells = decode_packet(body, self.staged)
+        if header.get("graphics", {}).get("images"):
+            assert self.staged and header["meta"]["id"] == self.staged[0]
+            self.staged = None
+        return header, cells
+
     def until(self, predicate):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            size, = struct.unpack("<I", self.exact(4))
-            if size == 0:
-                self.heartbeats += 1
+            record = self.read_record()
+            if record is None:
                 continue
-            assert 4 <= size <= 64 * 1024 * 1024
-            body = self.exact(size)
-            header, cells = decode_packet(body)
+            header, cells = record
             if header["event_type"] == "git":
                 self.git[header["id"]] = {k: v for k, v in header.items() if k != "event_type"}
             if header.get("meta", {}).get("id") == self.pane and header.get("frame"):

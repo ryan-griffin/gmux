@@ -27,8 +27,13 @@ fn partial_bulk_records_cannot_block_small_streams_and_teardown_releases_credit(
     let mut peers = Vec::new();
     for _ in 0..4 {
         let (socket, peer) = tokio::io::duplex(1024);
-        let (sender, receiver) =
-            incoming::channel_with_pools(incoming::MAX_BYTES, 4, bulk.clone(), small.clone());
+        let (sender, receiver) = incoming::channel_with_pools(
+            incoming::MAX_BYTES,
+            4,
+            bulk.clone(),
+            small.clone(),
+            bulk.clone(),
+        );
         let wake = gmux_platform::unix::ipc::Wake::new().unwrap();
         readers.push(runtime::spawn(async move {
             read_packets(socket, &sender, &wake, Duration::from_secs(2)).await
@@ -86,6 +91,138 @@ fn partial_bulk_records_cannot_block_small_streams_and_teardown_releases_credit(
     drop(receivers);
     assert_eq!(bulk.available_permits(), incoming::MAX_BYTES);
     assert_eq!(small.available_permits(), 128 * 1024);
+}
+
+#[test]
+fn staged_pixels_wait_for_image_credit_and_can_interleave_bulk_records() {
+    use gmux_protocol::graphics::{GraphicsUpdate, Image, Layer, PixelFormat, Placement};
+
+    let pixels = vec![1, 2, 3, 4];
+    let image = Arc::new(Image {
+        key: 1,
+        width: 1,
+        height: 1,
+        format: PixelFormat::Rgba,
+        pixels: pixels.clone(),
+    });
+    let mut bytes = Vec::new();
+    Packet::ImageStart(transport::ImageStart {
+        pane: 1,
+        images: vec![image.clone()],
+    })
+    .encode_into(&mut bytes)
+    .unwrap();
+    let start = Record::decode(bytes[..RECORD_PREFIX_BYTES].try_into().unwrap()).unwrap();
+    let mut offer = Vec::new();
+    Packet::ImageOffer(transport::ImageOffer {
+        id: 1,
+        bytes: start.decode_bytes(),
+    })
+    .encode_into(&mut offer)
+    .unwrap();
+    offer.extend_from_slice(&record(42, 96 * 1024));
+    bytes.extend_from_slice(&record(43, 96 * 1024));
+    Packet::ImageChunk(pixels.clone())
+        .encode_into(&mut bytes)
+        .unwrap();
+    Packet::Pane(gmux_protocol::transport::PaneUpdate {
+        header: PaneHeader {
+            meta: gmux_protocol::transport::Metadata {
+                id: 1,
+                ..Default::default()
+            },
+            frame: Some(gmux_protocol::Frame {
+                cols: 1,
+                rows: 1,
+                ..Default::default()
+            }),
+            graphics: Some(GraphicsUpdate {
+                replace: true,
+                cell_pixels: [8, 16],
+                cell_subpixels: None,
+                unicode_cell_pixels: None,
+                frozen_cell_pixels: None,
+                placements: vec![Placement {
+                    image: 1,
+                    layer: Layer::AboveText,
+                    cell: [0, 0],
+                    offset: [0, 0],
+                    size: [1, 1],
+                    source: [0, 0, 1, 1],
+                    source_subpixels: None,
+                    fit_rows: None,
+                    sizing: None,
+                }],
+                images: vec![image],
+            }),
+            ..Default::default()
+        },
+        cells: vec![],
+    })
+    .encode_into(&mut bytes)
+    .unwrap();
+    let small_bytes = 64 * 1024;
+    let bulk = Arc::new(tokio::sync::Semaphore::new(incoming::MAX_BYTES));
+    let small = Arc::new(tokio::sync::Semaphore::new(small_bytes));
+    let image_pool = Arc::new(tokio::sync::Semaphore::new(small_bytes));
+    let (sender, receiver) = incoming::channel_with_pools(
+        incoming::MAX_BYTES,
+        4,
+        bulk.clone(),
+        small.clone(),
+        image_pool.clone(),
+    );
+    let busy = image_pool
+        .clone()
+        .try_acquire_many_owned(small_bytes as u32)
+        .unwrap();
+    let wake = gmux_platform::unix::ipc::Wake::new().unwrap();
+    let mut progress = sender.image_progress();
+    let (socket, mut peer) = tokio::io::duplex(1024);
+    let reader = runtime::spawn(async move {
+        read_packets(socket, &sender, &wake, Duration::from_secs(3)).await
+    });
+    runtime::block_on(async {
+        peer.write_all(&offer).await.unwrap();
+        let ordinary = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(packet) = receiver.try_recv() {
+                    break packet.unwrap().into_pane().unwrap();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(ordinary.header.scroll_serial, 42);
+        assert_eq!(progress.borrow().ready, 0);
+        assert_eq!(small.available_permits(), small_bytes);
+        assert_eq!(bulk.available_permits(), incoming::MAX_BYTES);
+        drop(busy);
+        tokio::time::timeout(Duration::from_secs(2), progress.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(progress.borrow().ready, 1);
+        peer.write_all(&bytes).await.unwrap();
+        drop(peer);
+        assert_eq!(
+            reader
+                .await
+                .unwrap()
+                .unwrap_err()
+                .downcast::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::UnexpectedEof,
+        );
+    });
+    let ordinary = receiver.try_recv().unwrap().unwrap().into_pane().unwrap();
+    assert_eq!(ordinary.header.scroll_serial, 43);
+    let packet = receiver.try_recv().unwrap().unwrap().into_pane().unwrap();
+    assert_eq!(packet.header.graphics.unwrap().images[0].pixels, pixels);
+    assert_eq!(bulk.available_permits(), incoming::MAX_BYTES);
+    assert_eq!(image_pool.available_permits(), small_bytes);
 }
 
 #[test]
@@ -216,10 +353,10 @@ fn fragmented_mixed_events_keep_order_and_release_credit() {
             directory: "/tmp".into(),
             branch: "main".into(),
         }),
-        Packet::ClipboardRead(transport::ClipboardRead {
-            pane: 7,
-            event: gmux_protocol::clipboard::ReadEvent::Cancel { id: 9 },
-        }),
+        Packet::ClipboardRead(transport::ClipboardRead::new(
+            7,
+            gmux_protocol::clipboard::ReadEvent::Cancel { id: 9 },
+        )),
         Packet::Clipboard(gmux_protocol::clipboard::Write {
             destination: gmux_protocol::clipboard::Destination::Primary,
             content: None,

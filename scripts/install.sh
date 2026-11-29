@@ -36,6 +36,8 @@ if ! "$gmux_headless"; then install -Dm755 "${gmux_binaries[1]}" "$gmux_install_
 mkdir -p "$gmux_install_prefix/lib/gmux"
 cp -L "$gmux_ghostty_prefix/lib/libghostty-vt.so.1" "$gmux_install_prefix/lib/gmux/libghostty-vt.so.1"
 install -Dm644 LICENSE "$gmux_install_prefix/share/doc/gmux/LICENSE"
+install -Dm644 "$gmux_ghostty_prefix/include/gmux/wuffs-LICENSE-MIT" \
+    "$gmux_install_prefix/share/doc/gmux/Wuffs-LICENSE-MIT"
 mkdir -p "$gmux_install_prefix/share/gmux"
 cp -R data/shell-integration "$gmux_install_prefix/share/gmux/"
 if ! "$gmux_headless"; then

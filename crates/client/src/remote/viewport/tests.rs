@@ -7,6 +7,21 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
 #[test]
+fn resident_pixels_share_capacity_and_release_it_on_shrink_or_detach() {
+    let pool = Arc::new(Semaphore::new(64));
+    let (mut first, mut second) = (None, None);
+    assert!(reserve_image_bytes(&mut first, &pool, 40));
+    assert!(reserve_image_bytes(&mut second, &pool, 24));
+    assert!(!reserve_image_bytes(&mut second, &pool, 25));
+    assert!(reserve_image_bytes(&mut first, &pool, 20));
+    assert!(reserve_image_bytes(&mut second, &pool, 44));
+    assert!(reserve_image_bytes(&mut first, &pool, 0));
+    assert!(reserve_image_bytes(&mut second, &pool, 64));
+    drop(second);
+    assert_eq!(pool.available_permits(), 64);
+}
+
+#[test]
 fn cache_pressure_preserves_displayed_prediction_until_real_invalidation() {
     let (mut manager, sender, session) = manager();
     let frame = Frame {
@@ -69,7 +84,7 @@ fn cache_pressure_preserves_displayed_prediction_until_real_invalidation() {
 
 #[test]
 fn manager_shutdown_releases_optional_storage_even_when_views_survive() {
-    let (mut manager, _, session) = manager();
+    let (mut manager, sender, session) = manager();
     let frame = Frame {
         cols: 2,
         rows: 2,
@@ -90,7 +105,26 @@ fn manager_shutdown_releases_optional_storage_even_when_views_survive() {
             .insert(0, &vec![Cell::default(); 20], &[0; 10]);
         assert!(session.viewport.predict(2));
     }
+    let image_pool = Arc::new(tokio::sync::Semaphore::new(4096));
+    let image_credit = image_pool.clone().try_acquire_many_owned(4096).unwrap();
+    let packet = Packet::Pane(gmux_protocol::transport::PaneUpdate {
+        header: PaneHeader {
+            meta: session.borrow().viewport.meta.clone(),
+            ..Default::default()
+        },
+        cells: Vec::new(),
+    });
+    let retained = packet.memory_size();
+    runtime::block_on(async {
+        let decoded = sender.reserve_decode(retained + 256).await.unwrap();
+        sender
+            .send_decoded(packet, decoded, Some(image_credit), retained)
+            .await
+            .unwrap();
+    });
     manager.clear();
+    assert!(manager.disconnected());
+    assert_eq!(image_pool.available_permits(), 4096);
     assert_eq!(session.borrow().viewport.cache.retained_bytes(), 0);
     assert!(session.borrow().viewport.prediction.is_none());
 }
@@ -139,6 +173,7 @@ fn manager() -> (SessionManager, incoming::Sender, SessionHandle) {
     let (commands, _) = tokio::sync::mpsc::channel(1);
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -154,6 +189,7 @@ fn manager() -> (SessionManager, incoming::Sender, SessionHandle) {
     }));
     (
         SessionManager {
+            graphics: true,
             endpoint: ipc::Endpoint::local(),
             daemon: gmux_platform::unix::identity::daemon_id().unwrap(),
             connection,
@@ -197,6 +233,7 @@ fn clipboard_generations_coalesce_across_panes_and_retry_after_queue_pressure() 
     let (socket, _peer) = UnixStream::pair().unwrap();
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -229,6 +266,7 @@ fn clipboard_generations_coalesce_across_panes_and_retry_after_queue_pressure() 
     let (socket, _peer) = UnixStream::pair().unwrap();
     second.borrow_mut().connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -245,6 +283,7 @@ fn clipboard_capability_changes_coalesce_and_failed_advertisements_can_retry() {
     let (socket, _peer) = UnixStream::pair().unwrap();
     manager.connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -310,10 +349,10 @@ fn clipboard_events_keep_wire_order_without_mutating_selection_or_replay() {
             .unwrap();
         if index == 0 {
             sender
-                .send(Ok(Packet::ClipboardRead(transport::ClipboardRead {
-                    pane: 2,
-                    event: gmux_protocol::clipboard::ReadEvent::Cancel { id: 9 },
-                })))
+                .send(Ok(Packet::ClipboardRead(transport::ClipboardRead::new(
+                    2,
+                    gmux_protocol::clipboard::ReadEvent::Cancel { id: 9 },
+                ))))
                 .unwrap();
         }
     }
@@ -337,7 +376,7 @@ fn clipboard_events_keep_wire_order_without_mutating_selection_or_replay() {
                             writes.push(write);
                             events_seen.push("write");
                         }
-                        gmux_protocol::clipboard::Event::Read { pane, event } => {
+                        gmux_protocol::clipboard::Event::Read { pane, event, .. } => {
                             assert_eq!(pane, 2);
                             assert!(matches!(
                                 event,
@@ -487,6 +526,7 @@ fn cached_predictions_hide_links_until_the_canonical_view_is_displayed() {
     let (socket, _peer) = UnixStream::pair().unwrap();
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -718,6 +758,7 @@ fn streamed_oversized_packet_disconnects_after_applying_earlier_packets() {
         gmux_platform::unix::ipc::Wake::new().unwrap(),
         gmux_platform::unix::identity::daemon_id().unwrap(),
         socket.into(),
+        true,
     )
     .unwrap();
     let meta = Metadata {
@@ -858,6 +899,7 @@ fn git_subscriptions_retry_after_command_backpressure() {
     let (socket, _peer) = UnixStream::pair().unwrap();
     manager.connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -897,6 +939,7 @@ fn progress_and_program_status_changes_preserve_viewport_and_ordered_metadata() 
     let (socket, _peer) = UnixStream::pair().unwrap();
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -1292,6 +1335,7 @@ fn selection_replies_wait_for_the_latest_range_or_clear() {
     let (socket, _peer) = UnixStream::pair().unwrap();
     session.borrow_mut().connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -1386,6 +1430,7 @@ fn output_and_pruning_preserve_predictions_until_their_rows_change() {
     let (socket, _peer) = UnixStream::pair().unwrap();
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -1508,6 +1553,7 @@ fn cached_edge_requests_coalesce_during_refill_but_misses_keep_pipelining() {
     let mut session = handle.borrow_mut();
     session.connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -1551,6 +1597,7 @@ fn returning_to_the_live_bottom_does_not_debounce_cursor_synchronization() {
     let mut session = handle.borrow_mut();
     session.connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -1592,6 +1639,7 @@ fn display_interval_changes_update_scroll_pacing_and_retry_after_backpressure() 
     let (socket, _peer) = UnixStream::pair().unwrap();
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -1725,6 +1773,7 @@ fn cached_scrolling_is_immediate_and_reconciles_ordered_deltas_and_invalidations
     let (socket, _peer) = UnixStream::pair().unwrap();
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -1886,6 +1935,7 @@ fn key_actions_survive_the_frontend_command_queue() {
     let (commands, mut receiver) = tokio::sync::mpsc::channel(8);
     session.borrow_mut().connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -1929,6 +1979,7 @@ fn rapid_scroll_events_pipeline_before_viewport_replies_arrive() {
     let (commands, mut receiver) = tokio::sync::mpsc::channel(128);
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -2028,6 +2079,7 @@ fn a_coalesced_scroll_target_releases_at_the_cadence_without_responses() {
     let (commands, mut receiver) = tokio::sync::mpsc::channel(8);
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -2088,6 +2140,7 @@ fn queue_backpressure_suspends_expired_scroll_deadlines_until_progress() {
     let (commands, mut receiver) = tokio::sync::mpsc::channel(1);
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -2123,6 +2176,7 @@ fn commands_follow_the_latest_scroll_target_under_backpressure() {
     let (commands, mut receiver) = tokio::sync::mpsc::channel(2);
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -2177,6 +2231,7 @@ fn scroll_requests_coalesce_under_backpressure_and_ignore_stale_acknowledgements
 
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -2234,6 +2289,7 @@ fn viewport_subscription_retries_after_command_backpressure() {
 
     manager.connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -2286,6 +2342,7 @@ fn read_acknowledgements_retry_after_command_backpressure() {
 
     manager.connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -2370,6 +2427,7 @@ fn a_forced_scroll_can_succeed_before_selection_admission_fails() {
     let (commands, mut receiver) = tokio::sync::mpsc::channel(1);
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -2424,4 +2482,62 @@ fn a_forced_scroll_can_succeed_before_selection_admission_fails() {
     drop(receiver);
     assert!(session.borrow().clear_selection().is_err());
     assert_eq!(session.borrow().viewport.selection_serial.get(), 2);
+}
+
+#[test]
+fn resubscribing_ignores_queued_image_deltas_until_the_full_viewport_arrives() {
+    use gmux_protocol::graphics::{GraphicsUpdate, Image, Layer, PixelFormat, Placement};
+    use std::sync::Arc;
+
+    let mut view = viewport();
+    let pixels = Arc::new(Image {
+        key: 1,
+        width: 1,
+        height: 1,
+        format: PixelFormat::Rgb,
+        pixels: vec![0, 255, 0],
+    });
+    let apply = |view: &mut Viewport, replace, col| {
+        let packet = PaneUpdate {
+            header: PaneHeader {
+                meta: view.meta.clone(),
+                frame: Some(view.frame),
+                graphics: Some(GraphicsUpdate {
+                    replace,
+                    cell_pixels: [8, 16],
+                    cell_subpixels: None,
+                    unicode_cell_pixels: None,
+                    frozen_cell_pixels: None,
+                    placements: vec![Placement {
+                        image: pixels.key,
+                        layer: Layer::BelowText,
+                        cell: [col, 0],
+                        offset: [0, 0],
+                        size: [8, 16],
+                        source: [0, 0, 1, 1],
+                        source_subpixels: None,
+                        fit_rows: None,
+                        sizing: None,
+                    }],
+                    images: if replace {
+                        vec![pixels.clone()]
+                    } else {
+                        Vec::new()
+                    },
+                }),
+                ..PaneHeader::default()
+            },
+            cells: Vec::new(),
+        };
+        view.apply(packet, true, Instant::now()).unwrap();
+    };
+    apply(&mut view, true, 0);
+    assert_eq!(view.snapshot().graphics.unwrap().placements[0].cell, [0, 0]);
+
+    view.suspend_graphics();
+    apply(&mut view, false, 1);
+    assert!(view.snapshot().graphics.unwrap().images.is_empty());
+
+    apply(&mut view, true, 1);
+    assert_eq!(view.snapshot().graphics.unwrap().placements[0].cell, [1, 0]);
 }

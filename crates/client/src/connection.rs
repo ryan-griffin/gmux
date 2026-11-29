@@ -80,6 +80,7 @@ pub struct Update {
 }
 
 pub struct Connection {
+    graphics: bool,
     daemon: DaemonId,
     endpoint: ipc::Endpoint,
     state: State,
@@ -95,12 +96,22 @@ pub struct Connection {
 impl Connection {
     pub fn new(
         daemon: DaemonId,
+        endpoint: ipc::Endpoint,
+        wake: gmux_platform::unix::ipc::Wake,
+    ) -> Self {
+        Self::new_with_graphics(daemon, endpoint, wake, true)
+    }
+
+    pub fn new_with_graphics(
+        daemon: DaemonId,
         mut endpoint: ipc::Endpoint,
         wake: gmux_platform::unix::ipc::Wake,
+        graphics: bool,
     ) -> Self {
         endpoint.pin(daemon);
         let (sender, receiver) = mpsc::channel();
         Self {
+            graphics,
             daemon,
             endpoint,
             state: State::Disconnected {
@@ -117,7 +128,12 @@ impl Connection {
         }
     }
     pub fn from_session(manager: SessionManager, wake: gmux_platform::unix::ipc::Wake) -> Self {
-        let mut connection = Self::new(manager.daemon_id(), manager.endpoint().clone(), wake);
+        let mut connection = Self::new_with_graphics(
+            manager.daemon_id(),
+            manager.endpoint().clone(),
+            wake,
+            manager.graphics,
+        );
         connection.state = State::Connected(Box::new(manager));
         connection.backoff.connected(Instant::now());
         connection
@@ -197,6 +213,7 @@ impl Connection {
         let sender = self.sender.clone();
         let endpoint = self.endpoint.clone();
         let daemon = self.daemon;
+        let graphics = self.graphics;
         let wake = self.wake.clone();
         crate::runtime::spawn(async move {
             let result = crate::runtime::cancellable(Some(&cancellation), async {
@@ -210,6 +227,7 @@ impl Connection {
                                 version: gmux_protocol::transport::VERSION,
                                 daemon,
                                 remote: false,
+                                graphics,
                             },
                         ),
                     ),
@@ -323,6 +341,7 @@ impl Connection {
                     self.wake.clone(),
                     self.daemon,
                     stream,
+                    self.graphics,
                 )?;
                 manager.install_metadata(&state.metadata, state.revision);
                 Ok((manager, state))

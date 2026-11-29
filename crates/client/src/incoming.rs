@@ -1,25 +1,35 @@
 //! Ordered stream backpressure bounded by retained bytes as well as packet count.
 use gmux_protocol::transport::Packet;
 use std::sync::{Arc, OnceLock, mpsc};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 pub const MAX_BYTES: usize = 64 * 1024 * 1024;
-pub const PROCESS_BYTES: usize = 128 * 1024 * 1024;
-
 const SMALL_BYTES: usize = 64 * 1024;
 const SMALL_PROCESS_BYTES: usize = 8 * 1024 * 1024;
+const BULK_PROCESS_BYTES: usize = gmux_protocol::transport::MAX_DECODE_BYTES;
+const IMAGE_PROCESS_BYTES: usize = gmux_protocol::transport::MAX_IMAGE_DECODE_BYTES;
+#[cfg(test)]
+pub const PROCESS_BYTES: usize = SMALL_PROCESS_BYTES + BULK_PROCESS_BYTES + IMAGE_PROCESS_BYTES;
 
 fn process_budget() -> Arc<Semaphore> {
     static BUDGET: OnceLock<Arc<Semaphore>> = OnceLock::new();
     BUDGET
-        .get_or_init(|| Arc::new(Semaphore::new(PROCESS_BYTES - SMALL_PROCESS_BYTES)))
+        .get_or_init(|| Arc::new(Semaphore::new(BULK_PROCESS_BYTES)))
         .clone()
 }
 
 struct Budget {
     limit: usize,
     ready: Arc<tokio::sync::Semaphore>,
+    images: watch::Sender<ImageProgress>,
 }
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ImageProgress {
+    pub ready: u64,
+    pub received: u64,
+}
+
 struct Message {
     item: Result<Packet, String>,
     reservation: Reservation,
@@ -27,6 +37,7 @@ struct Message {
 pub struct Reservation {
     _permit: OwnedSemaphorePermit,
     _shared: OwnedSemaphorePermit,
+    _images: Option<OwnedSemaphorePermit>,
 }
 fn packet_size(packet: &Packet) -> usize {
     packet.memory_size() + std::mem::size_of::<Message>() - std::mem::size_of::<Packet>()
@@ -35,11 +46,13 @@ fn packet_size(packet: &Packet) -> usize {
 pub struct Sender {
     sender: tokio::sync::mpsc::Sender<Message>,
     budget: Arc<Budget>,
+    decode_limit: usize,
     shared: Arc<Semaphore>,
     small: Arc<Semaphore>,
+    images: Arc<Semaphore>,
 }
 pub struct Receiver {
-    receiver: std::cell::RefCell<tokio::sync::mpsc::Receiver<Message>>,
+    receiver: std::cell::RefCell<Option<tokio::sync::mpsc::Receiver<Message>>>,
     budget: Arc<Budget>,
 }
 
@@ -60,14 +73,20 @@ impl std::error::Error for SendError {}
 
 pub fn channel(bytes: usize, packets: usize) -> (Sender, Receiver) {
     static SMALL: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    channel_with_pools(
+    static IMAGES: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    let (mut sender, receiver) = channel_with_pools(
         bytes,
         packets,
         process_budget(),
         SMALL
             .get_or_init(|| Arc::new(Semaphore::new(SMALL_PROCESS_BYTES)))
             .clone(),
-    )
+        IMAGES
+            .get_or_init(|| Arc::new(Semaphore::new(IMAGE_PROCESS_BYTES)))
+            .clone(),
+    );
+    sender.decode_limit = gmux_protocol::transport::MAX_DECODE_BYTES;
+    (sender, receiver)
 }
 
 #[cfg(test)]
@@ -76,7 +95,7 @@ pub(super) fn channel_with_budget(
     packets: usize,
     shared: Arc<Semaphore>,
 ) -> (Sender, Receiver) {
-    channel_with_pools(bytes, packets, shared.clone(), shared)
+    channel_with_pools(bytes, packets, shared.clone(), shared.clone(), shared)
 }
 
 pub(super) fn channel_with_pools(
@@ -84,41 +103,82 @@ pub(super) fn channel_with_pools(
     packets: usize,
     shared: Arc<Semaphore>,
     small: Arc<Semaphore>,
+    images: Arc<Semaphore>,
 ) -> (Sender, Receiver) {
     let (sender, receiver) = tokio::sync::mpsc::channel(packets);
     let budget = Arc::new(Budget {
         limit: bytes,
         ready: Arc::new(tokio::sync::Semaphore::new(bytes)),
+        images: watch::Sender::new(ImageProgress::default()),
     });
     (
         Sender {
             sender,
             budget: budget.clone(),
+            decode_limit: bytes,
             small,
             shared,
+            images,
         },
         Receiver {
-            receiver: std::cell::RefCell::new(receiver),
+            receiver: std::cell::RefCell::new(Some(receiver)),
             budget,
         },
     )
 }
 impl Sender {
+    pub(super) fn finish_image_chunk(&self, through: u64) {
+        self.budget
+            .images
+            .send_modify(|progress| progress.received = through);
+    }
+
+    pub(super) fn accept_image_offer(&self, id: u64) {
+        self.budget
+            .images
+            .send_modify(|progress| progress.ready = progress.ready.max(id));
+    }
+
+    pub(super) fn image_progress(&self) -> watch::Receiver<ImageProgress> {
+        self.budget.images.subscribe()
+    }
+
     #[cfg(test)]
     pub fn send(&self, item: Result<Packet, String>) -> Result<(), SendError> {
         crate::runtime::block_on(self.send_async(item))
     }
     pub async fn reserve_decode(&self, bytes: usize) -> Result<OwnedSemaphorePermit, SendError> {
-        if bytes > self.budget.limit {
+        if bytes > self.decode_limit {
             return Err(SendError::TooLarge);
         }
         self.acquire_shared(bytes).await
     }
+    pub(super) async fn reserve_images(
+        &self,
+        bytes: usize,
+    ) -> Result<OwnedSemaphorePermit, SendError> {
+        self.acquire(&self.images, bytes).await
+    }
     async fn acquire_shared(&self, bytes: usize) -> Result<OwnedSemaphorePermit, SendError> {
+        self.acquire(
+            if bytes <= SMALL_BYTES {
+                &self.small
+            } else {
+                &self.shared
+            },
+            bytes,
+        )
+        .await
+    }
+    async fn acquire(
+        &self,
+        pool: &Arc<Semaphore>,
+        bytes: usize,
+    ) -> Result<OwnedSemaphorePermit, SendError> {
         tokio::select! {
             biased;
             _ = self.sender.closed() => Err(SendError::Closed),
-            permit = (if bytes <= SMALL_BYTES { &self.small } else { &self.shared }).clone().acquire_many_owned(bytes as u32) => {
+            permit = pool.clone().acquire_many_owned(bytes as u32) => {
                 permit.map_err(|_| SendError::Closed)
             }
         }
@@ -135,21 +195,24 @@ impl Sender {
             Ok(packet) => packet_size(packet),
             Err(error) => std::mem::size_of::<Message>() + error.capacity(),
         };
-        self.send_sized(item, shared, bytes).await
+        self.send_sized(item, shared, None, bytes).await
     }
     pub(super) async fn send_decoded(
         &self,
         packet: Packet,
         shared: OwnedSemaphorePermit,
+        images: Option<OwnedSemaphorePermit>,
         retained: usize,
     ) -> Result<(), SendError> {
         let bytes = retained + size_of::<Message>() - size_of::<Packet>();
-        self.send_sized(Ok(packet), Some(shared), bytes).await
+        self.send_sized(Ok(packet), Some(shared), images, bytes)
+            .await
     }
     async fn send_sized(
         &self,
         item: Result<Packet, String>,
         shared: Option<OwnedSemaphorePermit>,
+        images: Option<OwnedSemaphorePermit>,
         bytes: usize,
     ) -> Result<(), SendError> {
         if bytes > self.budget.limit {
@@ -177,6 +240,7 @@ impl Sender {
                 reservation: Reservation {
                     _permit: permit,
                     _shared: shared,
+                    _images: images,
                 },
             })
             .await
@@ -184,9 +248,16 @@ impl Sender {
     }
 }
 impl Receiver {
+    pub fn close(&mut self) {
+        self.receiver.get_mut().take();
+        self.budget.ready.close();
+    }
+
     pub fn pending(&self) -> bool {
         let receiver = self.receiver.borrow();
-        !receiver.is_empty() || receiver.is_closed()
+        receiver
+            .as_ref()
+            .is_none_or(|queue| !queue.is_empty() || queue.is_closed())
     }
 
     #[cfg(test)]
@@ -203,6 +274,8 @@ impl Receiver {
         // Keep the reservation until the UI finishes applying the packet.
         self.receiver
             .borrow_mut()
+            .as_mut()
+            .ok_or(mpsc::TryRecvError::Disconnected)?
             .try_recv()
             .map(|message| (message.item, message.reservation))
             .map_err(|error| match error {
@@ -215,7 +288,7 @@ impl Receiver {
 }
 impl Drop for Receiver {
     fn drop(&mut self) {
-        self.budget.ready.close();
+        self.close();
     }
 }
 

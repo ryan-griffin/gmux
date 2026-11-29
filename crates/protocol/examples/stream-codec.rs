@@ -173,6 +173,7 @@ fn main() -> anyhow::Result<()> {
             name: "probe".into(),
             granted: false,
             epoch: None,
+            paste_serial: None,
         },
     };
     let git = gmux_protocol::transport::GitMetadata {
@@ -182,10 +183,7 @@ fn main() -> anyhow::Result<()> {
     };
     measure(
         "clipboard-read",
-        Packet::ClipboardRead(gmux_protocol::transport::ClipboardRead {
-            pane: 1,
-            event: read,
-        }),
+        Packet::ClipboardRead(gmux_protocol::transport::ClipboardRead::new(1, read)),
         10000,
     )?;
     measure("git", Packet::Git(git), 10000)?;

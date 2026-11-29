@@ -1,7 +1,10 @@
 //! Frontend socket buffering, terminal input, and viewport updates.
 use super::*;
+use crate::engine::{GraphicsLayout, ImageSource};
 use gmux_protocol::glyphs::{GlyphUpdate, Glyphs};
+use gmux_protocol::graphics::{GraphicsUpdate, Image};
 use gmux_protocol::transport::{KeyAction, PasteOptions, StreamCommand, StreamRequest};
+use std::sync::{Arc, Weak};
 
 type TerminalSize = (u16, u16, u32, u32, u16, u16);
 const READ_CHUNK: usize = 16 * 1024;
@@ -66,6 +69,118 @@ impl SentGlyphs {
         update
     }
 }
+#[derive(Default)]
+struct SentGraphics {
+    known: bool,
+    snapshot: Option<Weak<GraphicsLayout>>,
+    presented_layout: Option<Arc<GraphicsLayout>>,
+    offered: Option<(Arc<GraphicsLayout>, u64)>,
+    keys: Vec<u64>,
+    incomplete: bool,
+}
+
+impl SentGraphics {
+    fn missing_pixels(
+        &self,
+        current: &GraphicsLayout,
+        mut read_image: impl FnMut(ImageSource) -> Option<Arc<Image>>,
+    ) -> anyhow::Result<Vec<Arc<Image>>> {
+        current
+            .images
+            .iter()
+            .filter(|image| self.keys.binary_search(&image.key).is_err())
+            .map(|source| {
+                read_image(*source).ok_or_else(|| anyhow::anyhow!("Missing terminal image pixels"))
+            })
+            .collect()
+    }
+
+    fn update(
+        &mut self,
+        current: Option<&Arc<GraphicsLayout>>,
+        ready: Option<&[Arc<Image>]>,
+        history_generation: u64,
+        same_grid: bool,
+    ) -> Option<GraphicsUpdate> {
+        let offered = ready.and_then(|_| self.offered.take());
+        let same = match (&self.snapshot, current) {
+            (None, None) => self.known,
+            (Some(old), Some(current)) => std::ptr::eq(old.as_ptr(), Arc::as_ptr(current)),
+            _ => false,
+        };
+        if same && (!self.incomplete || ready.is_none()) {
+            return None;
+        }
+        self.snapshot = current.map(Arc::downgrade);
+        let Some(current) = current else {
+            self.keys.clear();
+            self.presented_layout = None;
+            self.incomplete = false;
+            return Some(GraphicsUpdate {
+                replace: !std::mem::replace(&mut self.known, true),
+                ..Default::default()
+            });
+        };
+        let ready = ready.unwrap_or_default();
+        // A frame can advance during delivery. An earlier sample is still
+        // drawable if its placements describe the same scene geometry.
+        let layout = offered
+            .as_ref()
+            .filter(|(layout, generation)| {
+                *generation == history_generation && layout.same_placement_geometry(current)
+            })
+            .map(|(layout, _)| layout)
+            .unwrap_or(current);
+        let mut images = Vec::new();
+        let mut keys = Vec::new();
+        for source in &layout.images {
+            let key = source.key;
+            if self.keys.binary_search(&key).is_ok() {
+                keys.push(key);
+            } else if let Ok(index) = ready.binary_search_by_key(&key, |image| image.key) {
+                images.push(ready[index].clone());
+                keys.push(key);
+            }
+        }
+        self.incomplete = keys.len() != current.images.len()
+            || current
+                .images
+                .iter()
+                .map(|image| image.key)
+                .ne(keys.iter().copied());
+        let complete_layout = keys.len() == layout.images.len();
+        if !complete_layout
+            && same_grid
+            && ready.is_empty()
+            && self
+                .presented_layout
+                .as_ref()
+                .is_some_and(|presented| presented.same_placement_geometry(current))
+        {
+            return None;
+        }
+        if keys.is_empty() && self.keys.is_empty() {
+            return None;
+        }
+        self.presented_layout = complete_layout.then(|| layout.clone());
+        self.keys = keys;
+        Some(GraphicsUpdate {
+            replace: !std::mem::replace(&mut self.known, true),
+            cell_pixels: layout.cell_pixels,
+            cell_subpixels: layout.cell_subpixels,
+            unicode_cell_pixels: layout.unicode_cell_pixels,
+            frozen_cell_pixels: layout.frozen_cell_pixels,
+            placements: layout
+                .placements
+                .iter()
+                .copied()
+                .filter(|placement| self.keys.binary_search(&placement.image).is_ok())
+                .collect(),
+            images,
+        })
+    }
+}
+
 struct SentSelection {
     range: Option<gmux_protocol::selection::Selection>,
     serial: u64,
@@ -77,6 +192,7 @@ struct PaneViewState {
     metadata: Option<Metadata>,
     presentation: Option<Box<PanePresentation>>,
     size: Option<TerminalSize>,
+    cell_subpixels: Option<[u32; 2]>,
     error: Option<String>,
     git_sent: Option<Box<transport::GitMetadata>>,
     git_subscribed: bool,
@@ -84,11 +200,13 @@ struct PaneViewState {
     changed: bool,
     metadata_changed: bool,
     terminal_changed: bool,
+    waiting_for_graphics: bool,
 }
 
 struct PanePresentation {
     view: crate::engine::EngineView,
     screen: Option<Box<SentScreen>>,
+    graphics: SentGraphics,
     find: Option<gmux_protocol::search::FindStatus>,
     selection: Option<SentSelection>,
     scroll_serial: u64,
@@ -101,6 +219,7 @@ impl PanePresentation {
         Self {
             view,
             screen: None,
+            graphics: SentGraphics::default(),
             find: None,
             selection: None,
             scroll_serial: 0,
@@ -117,9 +236,11 @@ impl PaneViewState {
         }
         self.visible = visible;
         self.changed |= visible;
+        self.waiting_for_graphics = false;
         if let Some(presentation) = &mut self.presentation {
             // Reattachment always needs a full viewport. Keep per-view state.
             presentation.screen = None;
+            presentation.graphics = SentGraphics::default();
             presentation.view.set_active(visible);
         }
     }
@@ -128,14 +249,30 @@ impl PaneViewState {
         &mut self,
         session: &TerminalSession,
         resources: &std::rc::Rc<crate::engine::ViewResources>,
+        graphics: bool,
     ) -> anyhow::Result<&mut PanePresentation> {
         if self.presentation.is_none() {
             let mut view = session.new_view_in(resources)?;
             view.set_active(self.visible);
+            if !graphics {
+                view.disable_graphics();
+            }
+            view.set_graphics_viewport(self.graphics_viewport());
             self.presentation = Some(Box::new(PanePresentation::new(view)));
         }
         self.presentation.as_ref().unwrap().view.check_resources()?;
         Ok(self.presentation.as_mut().unwrap())
+    }
+
+    fn graphics_viewport(&self) -> crate::engine::GraphicsViewport {
+        self.size
+            .map_or_else(Default::default, |(_, _, cw, ch, width, height)| {
+                crate::engine::GraphicsViewport {
+                    cell_pixels: [cw, ch],
+                    canvas_pixels: [width, height],
+                    cell_subpixels: self.cell_subpixels,
+                }
+            })
     }
 
     fn screen(&self) -> Option<&SentScreen> {
@@ -179,6 +316,8 @@ pub(super) struct Frontend {
     pub(super) discarding: bool,
     pub(super) paste: Option<Paste>,
     clipboard_writes: bool,
+    graphics: bool,
+    image_cursor: u64,
     pub(super) clipboard_reads: bool,
     pub(super) clipboard_epochs: [u64; 2],
     pub(super) paste_serial: u64,
@@ -235,13 +374,39 @@ impl Frontend {
         self.panes.values().any(|pane| pane.git_subscribed)
     }
 
+    fn pane_pending(&self, id: u64, pane: &PaneViewState) -> bool {
+        pane.pending()
+            || (pane.waiting_for_graphics && !self.output.images_pending())
+            || self.output.ready_pane() == Some(id)
+    }
+
+    pub(super) fn output_deadline(&self) -> Option<Instant> {
+        self.drain_deadline
+            .into_iter()
+            .chain(self.output.image_deadline())
+            .min()
+    }
+
     pub(super) fn pane_error(&mut self, pane: u64, error: String) {
         self.panes.entry(pane).or_default().error = Some(error);
+    }
+
+    pub(super) fn redraw_graphics(&mut self, id: u64, images: &[u32]) {
+        if let Some(pane) = self.panes.get_mut(&id)
+            && pane.visible
+            && pane
+                .presentation
+                .as_ref()
+                .is_some_and(|p| p.view.shows_images(images))
+        {
+            pane.changed = true;
+        }
     }
 
     /// Dropping the owner releases native views and every pane-local cache and
     /// subscription. Connection-level transfers need separate cancellation.
     pub(super) fn close_pane(&mut self, pane: u64) {
+        self.output.cancel_images(pane);
         self.panes.remove(&pane);
         // Release bucket capacity too once the last pane closes. Avoid keeping
         // a frontend's largest layout allocation for an empty connection.
@@ -253,6 +418,7 @@ impl Frontend {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn retained_output(&self) -> usize {
         self.output.capacity()
     }
@@ -270,6 +436,7 @@ impl Frontend {
             .map(|p| {
                 size_of::<PanePresentation>() - size_of::<crate::engine::EngineView>()
                     + p.view.memory_size()
+                    + p.graphics.keys.capacity() * size_of::<u64>()
             })
             .sum()
     }
@@ -295,6 +462,8 @@ impl Frontend {
             discarding: false,
             paste: None,
             clipboard_writes: false,
+            graphics: false,
+            image_cursor: 0,
             clipboard_reads: false,
             clipboard_epochs: [0; 2],
             paste_serial: 0,
@@ -312,6 +481,19 @@ impl Frontend {
     }
     pub(super) fn queue(&mut self, packet: Packet) -> anyhow::Result<()> {
         self.output.queue(packet)
+    }
+    pub(super) fn queue_notifications(
+        &mut self,
+        pane: u64,
+        messages: Vec<String>,
+    ) -> anyhow::Result<()> {
+        if !messages.is_empty() {
+            self.queue(Packet::PaneNotifications(transport::PaneNotifications {
+                pane,
+                messages,
+            }))?;
+        }
+        Ok(())
     }
     pub(super) fn queue_encoded(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
         self.output.queue_encoded(bytes)
@@ -335,10 +517,10 @@ impl Frontend {
     }
     pub(super) fn poll_events(&self) -> i16 {
         (if self.read_closed { 0 } else { libc::POLLIN })
-            | if self.output.is_empty() {
-                0
-            } else {
+            | if self.output.writable() {
                 libc::POLLOUT
+            } else {
+                0
             }
             | if self.drain_deadline.is_none() {
                 libc::POLLRDHUP
@@ -381,6 +563,7 @@ impl Frontend {
                 match result {
                     Ok(0) => {
                         self.read_closed = true;
+                        self.output.finish_input();
                         self.read_buffer.clear();
                         self.note_events(libc::POLLRDHUP);
                         break;
@@ -669,7 +852,12 @@ impl Daemon {
             self.changed.insert(pane);
         }
         let (cols, rows, cw, ch, width, height) = owner.panes[&pane].size.unwrap();
-        match session.resize(cols, rows, cw, ch, width, height) {
+        match session.resize(
+            (cols, rows),
+            (cw, ch),
+            (width, height),
+            owner.panes[&pane].cell_subpixels,
+        ) {
             Ok(true) => {
                 self.changed.insert(pane);
             }
@@ -683,12 +871,11 @@ impl Daemon {
 
     pub(super) fn flush_frontends_budgeted(&mut self, budget: &mut gmux_platform::work::Budget) {
         let before = self.frontends.len();
+        let now = Instant::now();
         self.frontends.retain(|_, frontend| {
             !frontend.output.closed()
                 && !frontend.socket.cancelled()
-                && !frontend
-                    .drain_deadline
-                    .is_some_and(|at| Instant::now() >= at)
+                && !frontend.output_deadline().is_some_and(|at| now >= at)
         });
         let mut ids: Vec<_> = self.frontends.keys().copied().collect();
         ids.sort_unstable();
@@ -722,6 +909,7 @@ impl Daemon {
                 version,
                 daemon,
                 remote,
+                graphics,
             } => {
                 anyhow::ensure!(!frontend.attached, "Frontend already attached");
                 anyhow::ensure!(
@@ -730,6 +918,7 @@ impl Daemon {
                 );
                 anyhow::ensure!(daemon == self.id, "Frontend attached to a different daemon");
                 frontend.attached = true;
+                frontend.graphics = graphics;
                 frontend.remote =
                     remote || matches!(frontend.socket, super::connection::Socket::Remote(_));
                 return Ok(());
@@ -742,7 +931,14 @@ impl Daemon {
         }
         anyhow::ensure!(frontend.attached, "Frontend must attach first");
         if let StreamCommand::Ping = command {
+            frontend.output.keep_image_offer_alive(Instant::now());
             return frontend.queue_encoded(transport::HEARTBEAT_REPLY);
+        }
+        if let StreamCommand::ImagesReceived { through } = command {
+            return frontend.output.acknowledge_images(through);
+        }
+        if let StreamCommand::ImagesReady { id } = command {
+            return frontend.output.accept_images(id);
         }
         if let StreamCommand::FrameInterval { micros } = command {
             anyhow::ensure!(
@@ -786,6 +982,11 @@ impl Daemon {
             return Ok(());
         }
         if let StreamCommand::Subscribe { panes } = command {
+            if let Some(pane) = frontend.output.image_pane()
+                && !panes.contains(&pane)
+            {
+                frontend.output.cancel_images(pane);
+            }
             for (&id, state) in &mut frontend.panes {
                 state.set_visible(panes.contains(&id));
             }
@@ -841,13 +1042,24 @@ impl Daemon {
             ch,
             width,
             height,
+            cell_subpixels,
         } = command
         {
             anyhow::ensure!(
-                gmux_protocol::viewport::valid(cols.into(), rows.into()),
+                gmux_protocol::viewport::valid(cols.into(), rows.into())
+                    && cell_subpixels.is_none_or(|size| !size.contains(&0)),
                 "Invalid terminal size"
             );
-            frontend.panes.entry(id).or_default().size = Some((cols, rows, cw, ch, width, height));
+            let pane = frontend.panes.entry(id).or_default();
+            let size = Some((cols, rows, cw, ch, width, height));
+            pane.changed |=
+                pane.visible && (pane.size != size || pane.cell_subpixels != cell_subpixels);
+            pane.size = size;
+            pane.cell_subpixels = cell_subpixels;
+            let geometry = pane.graphics_viewport();
+            if let Some(presentation) = &mut pane.presentation {
+                presentation.view.set_graphics_viewport(geometry);
+            }
             self.resize_session(id, Some((frontend_id, frontend)));
             return Ok(());
         }
@@ -970,7 +1182,8 @@ impl Daemon {
             return Ok(());
         }
         let pane = frontend.panes.entry(id).or_default();
-        let presentation = pane.presentation(session, &self.view_resources)?;
+        let cell_subpixels = pane.cell_subpixels;
+        let presentation = pane.presentation(session, &self.view_resources, frontend.graphics)?;
         if matches!(command, StreamCommand::Find { .. }) {
             // A new query can finish in one batch with identical counts but
             // different highlights. Its scalar summary cannot detect that.
@@ -1021,7 +1234,14 @@ impl Daemon {
                 mods,
                 pressed,
             } => {
-                let bytes = session.mouse(position, metrics, action, button, mods, pressed);
+                let bytes = session.mouse(
+                    position,
+                    (metrics, cell_subpixels.unwrap_or_default()),
+                    action,
+                    button,
+                    mods,
+                    pressed,
+                );
                 if !bytes.is_empty() {
                     session.send(&bytes)?;
                 }
@@ -1160,7 +1380,11 @@ impl Daemon {
                     || !self.metadata_changed.is_empty()
                     || !self.notifications.is_empty()
                     || !self.errors.is_empty()
-                    || frontend.panes.values().any(PaneViewState::pending)
+                    || frontend.output.ready_pane().is_some()
+                    || frontend
+                        .panes
+                        .iter()
+                        .any(|(&id, pane)| frontend.pane_pending(id, pane))
                     || frontend.state_revision != Some(self.revision)
                     || (frontend.has_git_subscriptions()
                         && frontend.git_revision
@@ -1200,6 +1424,7 @@ impl Daemon {
             .filter(|id| {
                 let frontend = &self.frontends[id];
                 frontend.attached
+                    && !self.notifications.is_empty()
                     && (metadata_due
                         || !frontend.frame_panes.is_empty()
                         || Instant::now() >= frontend.next_frame)
@@ -1338,6 +1563,11 @@ impl Daemon {
         budget: &mut gmux_platform::work::Budget,
     ) -> anyhow::Result<()> {
         let mut frame_activity = false;
+        if let Some(pane) = frontend.output.ready_pane()
+            && (!frontend.is_visible(pane) || !self.sessions.contains_key(&pane))
+        {
+            frontend.output.cancel_images(pane);
+        }
         if frontend.frame_panes.is_empty() {
             let _cost = profile::scope(
                 profile::Stage::FramePlan,
@@ -1349,16 +1579,19 @@ impl Daemon {
                 .sessions
                 .keys()
                 .filter(|id| {
-                    notifications.contains_key(id)
+                    let pane = frontend.panes.get(id);
+                    let git_changed = pane.is_some_and(|pane| pane.git_subscribed)
+                        && frontend.git_revision != git_revision;
+                    git_changed
+                        || notifications.contains_key(id)
                         || self.errors.contains_key(id)
-                        || frontend.panes.get(id).is_none_or(|pane| {
-                            pane.pending()
+                        || pane.is_none_or(|pane| {
+                            frontend.pane_pending(**id, pane)
                                 || pane.metadata.is_none()
                                 || (pane.visible && pane.screen().is_none())
                                 || pane.screen().is_some_and(|screen| {
                                     screen.prefetch_at.is_some_and(|at| at <= now)
                                 })
-                                || (pane.git_subscribed && frontend.git_revision != git_revision)
                         })
                 })
                 // Normally closure removes the pane state too. A queued frame
@@ -1374,7 +1607,18 @@ impl Daemon {
             // Only actual work occupies the cooperative pane budget or keeps a
             // frame continuation alive. Idle topology must not create frames
             // which in turn perpetually schedule more idle frames.
-            ids.sort_unstable();
+            ids.sort_unstable_by_key(|id| {
+                let waiting = frontend
+                    .panes
+                    .get(id)
+                    .is_some_and(|pane| pane.waiting_for_graphics);
+                (
+                    frontend.output.ready_pane() != Some(*id),
+                    !waiting,
+                    waiting && *id <= frontend.image_cursor,
+                    *id,
+                )
+            });
             frontend.frame_panes.extend(ids);
             frontend.frame_git_revision = self.git.as_ref().map(crate::branch::Service::revision);
             frontend.frame_started = Some(Instant::now());
@@ -1407,22 +1651,45 @@ impl Daemon {
                 .messages
                 .into_iter()
                 .collect();
+            let ready = frontend.output.ready_images(id);
+            let images_pending = frontend.output.images_pending();
+            let notify = if images_pending && !notify.is_empty() {
+                frontend.queue_notifications(id, notify)?;
+                Vec::new()
+            } else {
+                notify
+            };
             let pane = frontend.panes.entry(id).or_default();
             let error = pane.error.take().or_else(|| self.errors.get(&id).cloned());
             let terminal_changed = std::mem::take(&mut pane.terminal_changed);
             let requested = std::mem::take(&mut pane.changed);
             let metadata_changed = std::mem::take(&mut pane.metadata_changed);
+            let graphics_work = ready.is_some() || (pane.waiting_for_graphics && !images_pending);
             let changed = terminal_changed
                 || requested
                 || pane.screen().is_some_and(|screen| {
                     screen.prefetch_at.is_some_and(|at| at <= Instant::now())
                 })
                 || pane.find_pending();
-            let first_frame = pane.visible && pane.screen().is_none();
-            let screen = first_frame || (pane.visible && changed);
+            let awaiting_first_frame = pane.visible && pane.screen().is_none();
+            let screen_work = awaiting_first_frame || changed;
+            let graphics_visible = frontend.graphics && pane.visible;
+            let uncaptured_hold = graphics_visible
+                && (screen_work || graphics_work)
+                && session.held_graphics()
+                && !pane
+                    .presentation(session, &self.view_resources, frontend.graphics)?
+                    .view
+                    .render_captured();
+            let screen = pane.visible && screen_work && !uncaptured_hold;
+            let update_graphics = graphics_visible
+                && !uncaptured_hold
+                && (screen || (graphics_work && pane.screen().is_some()));
+            let first_frame = awaiting_first_frame && screen;
             if !metadata_changed
                 && !changed
                 && !screen
+                && !graphics_work
                 && notify.is_empty()
                 && error.is_none()
                 && pane.metadata.is_some()
@@ -1432,6 +1699,7 @@ impl Daemon {
             let meta = Self::metadata(session, self.unread.get(&id).copied().unwrap_or(0));
             if !screen
                 && !changed
+                && !graphics_work
                 && notify.is_empty()
                 && error.is_none()
                 && pane.metadata.as_ref() == Some(&meta)
@@ -1462,10 +1730,13 @@ impl Daemon {
             let mut cache_invalidated = false;
             let mut hyperlinks = None;
             let mut glyphs = None;
-            let (frame, find, selection, selection_origin) = if screen
-                || pane.presentation.is_some()
-            {
-                let presentation = pane.presentation(session, &self.view_resources)?;
+            let mut graphics = None;
+            let mut image_batch = Vec::new();
+            let mut waiting_for_graphics = pane.waiting_for_graphics && !uncaptured_hold;
+            let mut newly_visible_images = false;
+            let viewport = if screen || pane.presentation.is_some() {
+                let presentation =
+                    pane.presentation(session, &self.view_resources, frontend.graphics)?;
                 let view = &mut presentation.view;
                 if terminal_changed {
                     view.invalidate();
@@ -1484,6 +1755,71 @@ impl Daemon {
                         // changing their final cells. Coalesce that work too.
                         let _cost = profile::scope(profile::Stage::Snapshot, 1);
                         frame_activity |= active.snapshot()?;
+                    }
+                    if update_graphics {
+                        let (visible, history_generation, same_grid) = if screen {
+                            let (visible, newly_visible) = active.graphics();
+                            newly_visible_images = newly_visible;
+                            let frame = active.frame();
+                            let history = active.history();
+                            let same_grid = presentation.screen.as_ref().is_some_and(|old| {
+                                old.frame.cols == frame.cols
+                                    && old.frame.rows == frame.rows
+                                    && old.frame.scrollback.offset == frame.scrollback.offset
+                                    && old.history_generation == history.generation
+                                    && old.cache_origin == history.origin
+                            });
+                            (visible, history.generation, same_grid)
+                        } else {
+                            (
+                                presentation
+                                    .graphics
+                                    .snapshot
+                                    .as_ref()
+                                    .and_then(Weak::upgrade),
+                                presentation.screen.as_ref().unwrap().history_generation,
+                                true,
+                            )
+                        };
+                        if screen
+                            && ready.is_none()
+                            && frontend.output.cancel_images_unless(id, |pending| {
+                                visible.as_ref().is_some_and(|layout| {
+                                    pending.iter().any(|image| {
+                                        layout
+                                            .images
+                                            .binary_search_by_key(&image.key, |source| source.key)
+                                            .is_ok()
+                                    }) || presentation.graphics.offered.as_ref().is_some_and(
+                                        |(offered, generation)| {
+                                            *generation == history_generation
+                                                && offered.same_placement_geometry(layout)
+                                        },
+                                    )
+                                })
+                            })
+                        {
+                            presentation.graphics.offered = None;
+                        }
+                        graphics = presentation.graphics.update(
+                            visible.as_ref(),
+                            ready.as_deref(),
+                            history_generation,
+                            same_grid,
+                        );
+                        waiting_for_graphics = presentation.graphics.incomplete;
+                        if !images_pending
+                            && waiting_for_graphics
+                            && let Some(layout) = visible.as_ref()
+                        {
+                            image_batch = presentation
+                                .graphics
+                                .missing_pixels(layout, |source| active.graphics_image(source))?;
+                            presentation.graphics.offered =
+                                Some((layout.clone(), history_generation));
+                        }
+                    } else if ready.is_some() {
+                        presentation.graphics.offered = None;
                     }
                     let frame = if screen {
                         let frame = active.frame();
@@ -1619,6 +1955,7 @@ impl Daemon {
                         }
                         let send = hyperlinks.is_some()
                             || glyphs.is_some()
+                            || graphics.is_some()
                             || full
                             || !rows.is_empty()
                             || old.frame != frame
@@ -1647,6 +1984,21 @@ impl Daemon {
                     None,
                 )
             };
+            if newly_visible_images {
+                session.resume_graphics();
+            }
+            let (frame, find, selection, selection_origin) = viewport;
+            pane.waiting_for_graphics = waiting_for_graphics;
+            let uses_ready = graphics
+                .as_ref()
+                .is_some_and(|graphics| !graphics.images.is_empty());
+            if ready.is_some() && !uses_ready {
+                frontend.output.finish_images(id, false)?;
+            }
+            if !image_batch.is_empty() {
+                frontend.output.start_images(id, image_batch)?;
+                frontend.image_cursor = id;
+            }
             let presentation = pane.presentation.as_mut();
             // Highlights travel with viewport changes and completed rescans.
             // Retain only the scalar summary, not another highlight vector.
@@ -1663,6 +2015,7 @@ impl Daemon {
                 sent.serial != selection_serial
             });
             if frame.is_none()
+                && graphics.is_none()
                 && !cache_invalidated
                 && cache_valid_before.is_none()
                 && !find_changed
@@ -1689,7 +2042,8 @@ impl Daemon {
                 previous.progress != meta.progress || previous.program_status != meta.program_status
             });
             pane.metadata = Some(meta.clone());
-            let viewport_changed = screen && (frame.is_some() || find_changed || selection_changed);
+            let viewport_changed = graphics.is_some()
+                || (screen && (frame.is_some() || find_changed || selection_changed));
             if screen {
                 trim_screen_caches(frontend, &mut self.frontends, resources::MAX_SCREEN_CACHES);
             }
@@ -1699,6 +2053,7 @@ impl Daemon {
                     frame,
                     hyperlinks,
                     glyphs,
+                    graphics,
                     scroll_serial,
                     generation,
                     cache_origin,
@@ -1720,6 +2075,9 @@ impl Daemon {
                 },
                 cells,
             }))?;
+            if uses_ready {
+                frontend.output.finish_images(id, true)?;
+            }
             frame_activity |= viewport_changed || status_changed;
         }
         frontend.frame_activity |= frame_activity;
@@ -2188,6 +2546,11 @@ mod tests {
             let engine = crate::engine::Engine::new().unwrap();
             let mut presentation = PanePresentation::new(engine.new_view().unwrap());
             presentation.screen = Some(Box::new(screen));
+            presentation.graphics = SentGraphics {
+                known: true,
+                keys: vec![15],
+                ..SentGraphics::default()
+            };
             frontend.panes.entry(1).or_default().presentation = Some(Box::new(presentation));
         }
         let limit = focused.retained_screens();
@@ -2200,6 +2563,9 @@ mod tests {
         assert_eq!(screen.generation, 7);
         assert!(screen.cache_active);
         assert_eq!(screen.cached, 10..20);
+        let presentation = others[&2].panes[&1].presentation.as_ref().unwrap();
+        assert!(presentation.graphics.known);
+        assert_eq!(presentation.graphics.keys, [15]);
         trim_screen_caches(&mut focused, &mut others, 0);
         assert_eq!(focused.retained_screens(), 0);
         assert_eq!(focused.panes[&1].screen().unwrap().memory_size(), 0);
@@ -2275,7 +2641,7 @@ mod tests {
     fn same_count_rescans_send_highlights_without_a_viewport_change() {
         let mut daemon = Daemon::empty_for_test();
         let mut session = session(1);
-        session.resize(10, 4, 8, 16, 80, 64).unwrap();
+        session.resize((10, 4), (8, 16), (80, 64), None).unwrap();
         session.feed(b"zero\r\nfirst\r\nsecond\r\nthird\r\n         abc");
         daemon.sessions.insert(1, session);
         let (mut frontend, peer) = client((10, 4, 8, 16, 80, 64));
@@ -2366,6 +2732,237 @@ mod tests {
         frontend.close_pane(1);
         assert_eq!(daemon.view_resources.count(), 0);
         assert_eq!(daemon.view_resources.native_reserved(), 0);
+    }
+
+    #[test]
+    fn completed_static_images_survive_an_unfinished_replacement() {
+        let mut session = session(1);
+        session.resize((12, 4), (8, 16), (96, 64), None).unwrap();
+        let mut view = session.new_view().unwrap();
+        let mut draw = |output: &[u8]| {
+            session.feed(output);
+            session
+                .with_view(&mut view, |active| {
+                    active.snapshot().unwrap();
+                    let layout = active.graphics().0.unwrap();
+                    let pixels: Vec<_> = layout
+                        .images
+                        .iter()
+                        .map(|source| active.graphics_image(*source).unwrap())
+                        .collect();
+                    (layout, pixels)
+                })
+                .unwrap()
+        };
+        let (initial, pixels) = draw(b"\x1b_Ga=T,i=1,f=24,s=1,v=1,c=1,r=1,C=1,q=2;/wAA\x1b\\");
+        let mut graphics = SentGraphics::default();
+        assert!(
+            graphics
+                .update(Some(&initial), Some(&pixels), 1, true)
+                .is_some()
+        );
+        let (offered, pixels) = draw(
+            concat!(
+                "\x1b_Ga=d,d=I,i=1,q=2;\x1b\\",
+                "\x1b[1;1H\x1b_Ga=T,i=2,f=24,s=1,v=1,c=1,r=1,C=1,q=2;AP8A\x1b\\",
+                "\x1b[1;3H\x1b_Ga=T,i=3,f=24,s=1,v=1,c=1,r=1,C=1,q=2;AAD/\x1b\\",
+            )
+            .as_bytes(),
+        );
+        let cleared = graphics.update(Some(&offered), None, 1, true).unwrap();
+        assert!(cleared.placements.is_empty());
+        graphics.offered = Some((offered, 1));
+        let (latest, _) = draw(b"\x1b[1;5H\x1b_Ga=T,i=3,f=24,s=1,v=1,c=2,r=1,C=1,q=2;/wAA\x1b\\");
+        let update = graphics
+            .update(Some(&latest), Some(&pixels), 1, true)
+            .unwrap();
+        assert_eq!(update.placements.len(), 1);
+        assert_eq!(update.placements[0].cell, [0, 0]);
+        assert_eq!(update.images.len(), 1);
+        assert_eq!(update.images[0].pixels, [0, 255, 0]);
+        assert!(graphics.incomplete);
+
+        let (old, pixels) = draw(b"\x1bc\x1b_Ga=T,i=1,f=24,s=1,v=1,c=1,r=1,C=1,q=2;/wAA\x1b\\");
+        let (new, _) = draw(b"\x1b_Ga=T,i=1,f=24,s=1,v=1,c=1,r=1,C=1,q=2;AAD/\x1b\\");
+        assert!(!old.same_placement_geometry(&new));
+        let mut repeated = SentGraphics {
+            offered: Some((old, 1)),
+            ..Default::default()
+        };
+        assert!(
+            repeated
+                .update(Some(&new), Some(&pixels), 1, true)
+                .is_none()
+        );
+        assert!(repeated.incomplete);
+    }
+
+    #[test]
+    fn viewport_updates_continue_while_image_credit_is_paused() {
+        use gmux_protocol::graphics::PixelFormat;
+
+        let mut daemon = Daemon::empty_for_test();
+        daemon.sessions.insert(1, session(1));
+        let (mut frontend, mut peer) = connection();
+        peer.set_nonblocking(true).unwrap();
+        frontend.attached = true;
+        frontend.state_revision = Some(daemon.revision);
+        frontend.panes.entry(1).or_default().set_visible(true);
+        frontend
+            .output
+            .start_images(
+                1,
+                vec![Arc::new(Image {
+                    key: 1,
+                    width: 512,
+                    height: 512,
+                    format: PixelFormat::Rgba,
+                    pixels: vec![255; 512 * 512 * 4],
+                })],
+            )
+            .unwrap();
+        let wake = gmux_platform::unix::ipc::Wake::new().unwrap();
+        let mut git = crate::branch::Service::new(wake);
+        git.sync(HashMap::from([(1, PathBuf::from("/tmp"))]));
+        frontend.git_revision = Some(git.revision());
+        let pane = frontend.panes.get_mut(&1).unwrap();
+        pane.git_subscribed = true;
+        pane.git_sent = git.metadata(1).map(Box::new);
+        let directory = PathBuf::from("/var/tmp");
+        git.sync(HashMap::from([(1, directory.clone())]));
+        daemon.git = Some(git);
+
+        daemon.frontends.insert(1, frontend);
+        daemon.sessions.get_mut(&1).unwrap().feed(b"echo");
+        daemon.changed.insert(1);
+        daemon.updates(false);
+        let pane = &daemon.frontends[&1].panes[&1];
+        assert!(daemon.frontends[&1].output.images_pending());
+        assert!(!pane.terminal_changed);
+        assert_eq!(pane.git_sent.as_ref().unwrap().directory, directory);
+        assert!(
+            pane.screen()
+                .unwrap()
+                .cells
+                .iter()
+                .any(|cell| cell.text() == "e")
+        );
+        assert!(daemon.next_update().is_none());
+        assert_eq!(daemon.snapshots, 1);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let frontend = daemon.frontends.get_mut(&1).unwrap();
+        frontend.output.accept_images(1).unwrap();
+        let mut bytes = [0; 64 * 1024];
+        let mut through = 0;
+        while frontend.output.ready_pane().is_none() {
+            assert!(Instant::now() < deadline);
+            while peer.read(&mut bytes).is_ok_and(|len| len != 0) {}
+            frontend.flush().unwrap();
+            if !frontend.output.writable() && frontend.output.ready_pane().is_none() {
+                through += transport::IMAGE_WINDOW;
+                frontend.output.acknowledge_images(through).unwrap();
+            }
+        }
+        frontend.next_frame = Instant::now();
+        assert!(daemon.next_update().is_some());
+        daemon.updates(false);
+        assert!(!daemon.frontends[&1].output.images_pending());
+        assert!(!daemon.frontends[&1].panes[&1].terminal_changed);
+    }
+
+    #[test]
+    fn a_waiting_image_viewport_shares_the_stream_with_text_updates() {
+        let mut daemon = Daemon::empty_for_test();
+        let (mut frontend, _peer) = connection();
+        frontend.graphics = true;
+        frontend.attached = true;
+        for id in 1..=3 {
+            let mut session = session(id);
+            session.resize((12, 4), (8, 16), (96, 64), None).unwrap();
+            if id <= 2 {
+                session.feed(b"\x1b_Ga=T,i=1,f=24,s=1,v=1,c=1,r=1,C=1,q=2;/wAA\x1b\\");
+                if id == 2 {
+                    session.feed(b"\x1b[1;3H\x1b_Ga=T,i=2,f=24,s=1,v=1,c=1,r=1,C=1,q=2;AP8A\x1b\\");
+                }
+            } else {
+                session.feed(b"text viewport");
+            }
+            daemon.sessions.insert(id, session);
+            let pane = frontend.panes.entry(id).or_default();
+            pane.size = Some((12, 4, 8, 16, 96, 64));
+            pane.set_visible(true);
+        }
+        let mut notifications = HashMap::new();
+        daemon
+            .update_frontend(&mut frontend, false, &mut notifications)
+            .unwrap();
+        assert!(frontend.output.images_pending());
+        assert!(frontend.panes[&2].waiting_for_graphics);
+        assert!(frontend.panes[&2].screen().is_some());
+        assert!(frontend.panes[&3].screen().is_some());
+
+        frontend.pane_error(2, "metadata-only error".into());
+        daemon
+            .update_frontend(&mut frontend, false, &mut notifications)
+            .unwrap();
+        assert!(frontend.panes[&2].waiting_for_graphics);
+
+        frontend.output.accept_images(1).unwrap();
+        frontend.flush().unwrap();
+        assert_eq!(frontend.output.ready_pane(), Some(1));
+        daemon
+            .update_frontend(&mut frontend, false, &mut notifications)
+            .unwrap();
+        assert!(!frontend.output.images_pending());
+
+        daemon
+            .view_resources
+            .set_graphics_hold_bytes(crate::engine::MAX_GRAPHICS_HOLD_BYTES);
+        let held = daemon.sessions.get_mut(&2).unwrap();
+        held.feed(b"\x1b_Ga=d,d=I,i=1,q=2;\x1b\\\x1b[?2026h");
+        assert!(held.held_graphics());
+        frontend.panes.get_mut(&2).unwrap().terminal_changed = true;
+        daemon
+            .update_frontend(&mut frontend, false, &mut notifications)
+            .unwrap();
+        assert!(!frontend.output.images_pending());
+        assert!(!frontend.pane_pending(2, &frontend.panes[&2]));
+
+        daemon.view_resources.set_graphics_hold_bytes(0);
+        daemon.sessions.get_mut(&2).unwrap().feed(b"\x1b[?2026l");
+        frontend.panes.get_mut(&2).unwrap().terminal_changed = true;
+        daemon
+            .update_frontend(&mut frontend, false, &mut notifications)
+            .unwrap();
+        assert!(frontend.output.images_pending());
+        assert!(frontend.panes[&2].waiting_for_graphics);
+        frontend.flush().unwrap();
+        frontend.output.accept_images(2).unwrap();
+        frontend.flush().unwrap();
+        assert_eq!(frontend.output.ready_pane(), Some(2));
+        let ready = frontend.output.ready_images(2).unwrap();
+        assert_eq!(ready.len(), 1);
+        let layout = frontend.panes[&2]
+            .presentation
+            .as_ref()
+            .unwrap()
+            .graphics
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .upgrade()
+            .unwrap();
+        let [remaining] = layout.images.as_slice() else {
+            panic!("Expected the remaining image");
+        };
+        assert_eq!(layout.placements[0].cell, [2, 0]);
+        assert_eq!(ready[0].key, remaining.key);
+        daemon
+            .update_frontend(&mut frontend, false, &mut notifications)
+            .unwrap();
+        assert!(!frontend.panes[&2].waiting_for_graphics);
+        assert!(!frontend.output.images_pending());
     }
 
     #[test]

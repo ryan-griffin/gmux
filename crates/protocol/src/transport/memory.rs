@@ -24,7 +24,23 @@ impl Packet {
                         .map_or(0, crate::clipboard::Offer::memory_size);
             }
             Self::ClipboardRead(read) => return size_of::<Self>() + read.event.memory_size(),
-            Self::WindowResize(_) => return size_of::<Self>(),
+            Self::WindowResize(_) | Self::ImageOffer(_) | Self::ImageDiscard(_) => {
+                return size_of::<Self>();
+            }
+            Self::PaneNotifications(notifications) => {
+                return size_of::<Self>()
+                    + notifications.messages.capacity() * size_of::<String>()
+                    + notifications
+                        .messages
+                        .iter()
+                        .map(String::capacity)
+                        .sum::<usize>();
+            }
+            Self::ImageStart(start) => {
+                return size_of::<Self>()
+                    + crate::graphics::image_memory_size(&start.images, start.images.capacity());
+            }
+            Self::ImageChunk(chunk) => return size_of::<Self>() + chunk.capacity(),
             Self::Pane(update) => update,
         };
         let header = &update.header;
@@ -45,6 +61,10 @@ impl Packet {
                 .glyphs
                 .as_ref()
                 .map_or(0, crate::glyphs::GlyphUpdate::memory_size)
+            + header
+                .graphics
+                .as_ref()
+                .map_or(0, crate::graphics::GraphicsUpdate::memory_size)
             + header.row_flags.capacity()
             + header
                 .cache

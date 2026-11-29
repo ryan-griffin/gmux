@@ -155,9 +155,10 @@ password. The application's follow-up data read needs no additional prompt while
 its five-second paste authorization remains valid. A targets listing preserves
 that authorization. A clipboard change, a new paste, detach, recipient change,
 or pane exit revokes it. The authorization belongs to that pane, window,
-destination, connection, and clipboard generation. GTK independently checks its
-own recent paste gesture before honoring a daemon's grant. Scripted paste, CLI input, IME input,
-and program-supplied names or passwords do not create user-paste authorization.
+destination, connection, and clipboard generation. The client library checks
+that a daemon grant matches a recent local paste. GTK owns desktop clipboard
+access and consent. Scripted paste, CLI input, IME input, and program-supplied
+names or passwords do not create user-paste authorization.
 Ordinary text paste continues to use native terminal-mode handling. A deliberate
 paste supersedes unanswered clipboard work in its window, including consent
 pending in another split pane. A response already encoding finishes its ordered

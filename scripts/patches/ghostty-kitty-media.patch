@@ -1,0 +1,530 @@
+Defer Kitty filesystem transfers to the embedding application.
+
+Upstream base: 0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec (vt-1.0.0)
+
+--- a/src/terminal/kitty/graphics_command.zig
++++ b/src/terminal/kitty/graphics_command.zig
+@@ -384,6 +384,7 @@
+     control: Control,
+     quiet: Quiet = .no,
+     data: []const u8 = "",
++    media: ?@import("graphics_image.zig").Media = null,
+
+     pub const Action = enum {
+         query, // q
+--- a/src/terminal/kitty/graphics_image.zig
++++ b/src/terminal/kitty/graphics_image.zig
+@@ -23,6 +23,64 @@
+ /// Maximum bytes buffered or inflated for one transfer.
+ const max_size = if (build_options.artifact == .lib) 34 * 1024 * 1024 else 400 * 1024 * 1024;
+
++pub const Media = union(enum) {
++    defer_to: *?*MediaRequest,
++    result: *MediaResult,
++    read: *const std.atomic.Value(bool),
++};
++
++pub const MediaError = error{ MediaPending, MediaBusy, MediaTimeout, MediaCancelled };
++
++pub const MediaRequest = struct {
++    const worker_alloc = std.heap.c_allocator;
++
++    cmd: command.Command,
++    limits: LoadingImage.Limits,
++    cancelled: std.atomic.Value(bool) = .init(false),
++
++    fn create(cmd: *const command.Command, limits: LoadingImage.Limits) !*MediaRequest {
++        if (cmd.data.len > std.Io.Dir.max_path_bytes) return error.FilePathTooLong;
++        const request = try worker_alloc.create(MediaRequest);
++        errdefer worker_alloc.destroy(request);
++        const path = try worker_alloc.dupe(u8, cmd.data);
++        errdefer worker_alloc.free(path);
++        var owned_limits = limits;
++        if (limits.temporary_file == .enabled) {
++            owned_limits.temporary_file.enabled.directory =
++                try worker_alloc.dupe(u8, limits.temporary_file.enabled.directory);
++        }
++        request.* = .{ .cmd = cmd.*, .limits = owned_limits };
++        request.cmd.data = path;
++        request.cmd.media = null;
++        return request;
++    }
++
++    pub fn run(self: *const MediaRequest, io: std.Io) ?*MediaResult {
++        const result = worker_alloc.create(MediaResult) catch return null;
++        var cmd = self.cmd;
++        cmd.media = .{ .read = &self.cancelled };
++        result.* = .{ .loading = LoadingImage.init(io, worker_alloc, &cmd, self.limits) };
++        return result;
++    }
++
++    pub fn free(self: *MediaRequest) void {
++        self.cmd.deinit(worker_alloc);
++        if (self.limits.temporary_file == .enabled) {
++            worker_alloc.free(self.limits.temporary_file.enabled.directory);
++        }
++        worker_alloc.destroy(self);
++    }
++};
++
++pub const MediaResult = struct {
++    loading: (Image.Error || MediaError || Allocator.Error)!LoadingImage,
++
++    pub fn free(self: *MediaResult) void {
++        if (self.loading) |*loading| loading.deinit(MediaRequest.worker_alloc) else |_| {}
++        MediaRequest.worker_alloc.destroy(self);
++    }
++};
++
+ /// An image that is still being loaded. The image should be initialized
+ /// using init on the first chunk and then addData for each subsequent
+ /// chunk. Once all chunks have been added, complete should be called
+@@ -56,6 +114,7 @@
+     /// The temporary directory for file transmission (null means that
+     /// temporary directory transmission is disabled).
+     temporary_directory: ?[]const u8,
++    media_cancelled: ?*const std.atomic.Value(bool) = null,
+
+     pub const FrameContext = struct {
+         /// The frame parameters from the initial a=f command. Chunked
+@@ -181,6 +240,30 @@
+             }
+         }
+
++        if (cmd.media) |media| switch (media) {
++            .defer_to => |slot| {
++                assert(slot.* == null);
++                slot.* = try MediaRequest.create(cmd, limits);
++                return error.MediaPending;
++            },
++            .result => |result_media| {
++                var loaded = try result_media.loading;
++                if (alloc.vtable == MediaRequest.worker_alloc.vtable) {
++                    result_media.loading = error.InvalidData;
++                } else {
++                    // A restored terminal retains its snapshot allocator.
++                    loaded.data = .fromOwnedSlice(try alloc.dupe(u8, loaded.data.items));
++                }
++                loaded.temporary_directory = result.temporary_directory;
++                loaded.media_cancelled = null;
++                return loaded;
++            },
++            .read => |cancelled| {
++                result.media_cancelled = cancelled;
++                if (result.mediaCancelled()) return error.MediaTimeout;
++            },
++        };
++
+         // Depending on the medium, load the data from the path.
+         switch (t.medium) {
+             .direct => unreachable, // handled above
+@@ -190,6 +273,10 @@
+         }
+
+         return result;
++    }
++
++    fn mediaCancelled(self: *const LoadingImage) bool {
++        return if (self.media_cancelled) |cancelled| cancelled.load(.acquire) else false;
+     }
+
+     /// Reads the data from a shared memory segment.
+@@ -250,7 +337,14 @@
+         if (comptime nonblocking) {
+             if (stat.kind != .file) return error.InvalidData;
+         }
+-        defer _ = std.c.shm_unlink(pathz);
++        defer if (!self.mediaCancelled()) {
++            if (comptime nonblocking) {
++                self.deleteSharedMemory(io, file, pathz, flags);
++            } else {
++                _ = std.c.shm_unlink(pathz);
++            }
++        };
++        if (self.mediaCancelled()) return error.MediaTimeout;
+
+         // The size from stat may be rounded up to a whole page.
+         if (stat.size == 0) return error.InvalidData;
+@@ -265,11 +359,7 @@
+             // reports a short buffer in that case instead of faulting on a mapping.
+             const data = try alloc.alloc(u8, range.end - range.start);
+             errdefer alloc.free(data);
+-            const len = file.readPositionalAll(io, data, range.start) catch |err| {
+-                log.warn("unable to read shared memory {s}: {}", .{ path, err });
+-                return error.InvalidData;
+-            };
+-            if (len != data.len) return error.InvalidData;
++            try self.readMediaExact(io, file, data, range.start);
+
+             assert(self.data.items.len == 0);
+             self.data = .fromOwnedSlice(data);
+@@ -292,6 +382,22 @@
+         }
+     }
+
++    fn deleteSharedMemory(
++        self: *const LoadingImage,
++        io: std.Io,
++        file: std.Io.File,
++        name: [:0]const u8,
++        flags: std.c.O,
++    ) void {
++        const fd = std.c.shm_open(name, @as(c_int, @bitCast(flags)), @as(u16, 0));
++        if (std.posix.errno(fd) != .SUCCESS) return;
++        const current: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
++        defer current.close(io);
++        if (sameLinuxFile(file.handle, current.handle, null) and !self.mediaCancelled()) {
++            _ = std.c.shm_unlink(name);
++        }
++    }
++
+     const SharedMemoryRange = struct {
+         start: usize,
+         end: usize,
+@@ -397,14 +503,20 @@
+
+         // We'll populate a delete path if this is a temporary file.
+         var delete_path: ?[]const u8 = null;
++        var delete_parent: ?std.Io.File = null;
+         defer {
++            if (delete_parent) |parent| parent.close(io);
+             file.close(io);
+-            if (delete_path) |p| {
++        }
++        defer if (delete_path) |p| if (!self.mediaCancelled()) {
++            if (comptime inspect_first) {
++                if (delete_parent) |parent| self.deleteTemporaryFile(io, file, parent, p);
++            } else {
+                 std.Io.Dir.cwd().deleteFile(io, p) catch |err| {
+                     log.warn("failed to delete temporary file: {}", .{err});
+                 };
+             }
+-        }
++        };
+
+         // Derive the path from the open handle so the file we validate is the
+         // exact file we read. Resolving a path before opening it would allow a
+@@ -458,7 +570,22 @@
+             file = readable;
+         }
+
+-        if (medium == .temporary_file) delete_path = abs_path;
++        if (self.mediaCancelled()) return error.MediaTimeout;
++        if (medium == .temporary_file) {
++            delete_path = abs_path;
++            if (comptime inspect_first) {
++                const parent_path = std.fs.path.dirname(abs_path) orelse unreachable;
++                delete_parent = std.Io.Dir.cwd().openFile(io, parent_path, .{
++                    .path_only = true,
++                    .follow_symlinks = false,
++                }) catch null;
++            }
++        }
++
++        if (self.media_cancelled != null) {
++            self.data = try self.readMediaFile(io, alloc, file, t);
++            return;
++        }
+
+         var buf: [4096]u8 = undefined;
+         var buf_reader = file.reader(io, &buf);
+@@ -499,6 +626,79 @@
+         // Set our data
+         assert(self.data.items.len == 0);
+         self.data = managed;
++    }
++
++    fn deleteTemporaryFile(
++        self: *const LoadingImage,
++        io: std.Io,
++        file: std.Io.File,
++        parent: std.Io.File,
++        path: []const u8,
++    ) void {
++        const basename = std.fs.path.basename(path);
++        const name = std.posix.toPosixPath(basename) catch return;
++
++        // Resolve the leaf relative to the retained directory, then check that
++        // it still names the file we read before attempting to unlink it.
++        if (!sameLinuxFile(file.handle, parent.handle, &name) or self.mediaCancelled()) return;
++
++        const dir: std.Io.Dir = .{ .handle = parent.handle };
++        dir.deleteFile(io, basename) catch |err| {
++            log.warn("failed to delete temporary file: {}", .{err});
++        };
++    }
++
++    fn sameLinuxFile(original_fd: posix.fd_t, current_fd: posix.fd_t, current_name: ?[*:0]const u8) bool {
++        const linux = std.os.linux;
++        var original: linux.Statx = undefined;
++        var current: linux.Statx = undefined;
++        const mask: linux.STATX = .{ .INO = true };
++        const flags: u32 = if (current_name == null) linux.AT.EMPTY_PATH else linux.AT.SYMLINK_NOFOLLOW;
++        if (linux.errno(linux.statx(original_fd, "", linux.AT.EMPTY_PATH, mask, &original)) != .SUCCESS or
++            linux.errno(linux.statx(current_fd, current_name orelse "", flags, mask, &current)) != .SUCCESS)
++            return false;
++        return original.mask.INO and current.mask.INO and original.ino == current.ino and
++            original.dev_major == current.dev_major and original.dev_minor == current.dev_minor;
++    }
++
++    fn readMediaAt(self: *const LoadingImage, io: std.Io, file: std.Io.File, buf: []u8, offset: u64) !usize {
++        if (self.mediaCancelled()) return error.MediaTimeout;
++        return file.readPositional(io, &.{buf}, offset) catch error.InvalidData;
++    }
++
++    fn readMediaExact(self: *const LoadingImage, io: std.Io, file: std.Io.File, data: []u8, offset: u64) !void {
++        var read: usize = 0;
++        while (read < data.len) {
++            const len = try self.readMediaAt(io, file, data[read..], offset + read);
++            if (len == 0) return error.InvalidData;
++            read += len;
++        }
++    }
++
++    fn readMediaFile(self: *const LoadingImage, io: std.Io, alloc: Allocator, file: std.Io.File, t: command.Transmission) !std.ArrayList(u8) {
++        if (t.size != 0) {
++            if (t.size > max_size) return error.InvalidData;
++            const data = try alloc.alloc(u8, t.size);
++            errdefer alloc.free(data);
++            try self.readMediaExact(io, file, data, t.offset);
++            return .fromOwnedSlice(data);
++        }
++
++        var buffer: [16 * 1024]u8 = undefined;
++        var data: std.ArrayList(u8) = .empty;
++        errdefer data.deinit(alloc);
++        while (true) {
++            const available = max_size - data.items.len;
++            const len = try self.readMediaAt(
++                io,
++                file,
++                buffer[0..@min(buffer.len, available + 1)],
++                @as(u64, t.offset) + data.items.len,
++            );
++            if (len == 0) return data;
++            if (len > available) return error.InvalidData;
++            try data.appendSlice(alloc, buffer[0..len]);
++        }
+     }
+
+     /// Returns the canonical path of an open file after applying the file
+--- a/src/terminal/kitty/graphics_exec.zig
++++ b/src/terminal/kitty/graphics_exec.zig
+@@ -1043,7 +1043,8 @@
+     } else loading: {
+         // Reusing a specific image ID deletes the old image and all of its
+         // placements when the new transmission begins, not when it completes.
+-        if (t.image_id > 0) {
++        const resumed = if (cmd.media) |media| media == .result else false;
++        if (t.image_id > 0 and !resumed) {
+             storage.delete(io, alloc, terminal, .{ .id = .{
+                 .image_id = t.image_id,
+                 .delete = true,
+@@ -1098,11 +1099,15 @@
+     return .{ .image = img, .display = display_ };
+ }
+
+-const EncodeableError = Image.Error || Allocator.Error || error{ ImageStorageFull, PlacementStorageFull };
++const EncodeableError = Image.Error || image.MediaError || Allocator.Error || error{ ImageStorageFull, PlacementStorageFull };
+
+ /// Encode an error code into a message for a response.
+ fn encodeError(r: *Response, err: EncodeableError) void {
+     switch (err) {
++        error.MediaPending => r.* = .{},
++        error.MediaBusy => r.message = "EBUSY: image media workers busy",
++        error.MediaCancelled => r.message = "ECANCELED: image media read cancelled",
++        error.MediaTimeout => r.message = "ETIMEDOUT: image media read timed out",
+         error.OutOfMemory => r.message = "ENOMEM: out of memory",
+         error.ImageStorageFull => r.message = "ENOSPC: image storage full",
+         error.PlacementStorageFull => r.message = "ENOSPC: placement storage full",
+--- a/src/terminal/stream_terminal.zig
++++ b/src/terminal/stream_terminal.zig
+@@ -18,6 +18,8 @@
+ const osc_color = @import("osc/parsers/color.zig");
+ const kitty_clipboard = @import("kitty/clipboard.zig");
+ const kitty_color = @import("kitty/color.zig");
++const kitty_command = @import("kitty/graphics_command.zig");
++const kitty_image = @import("kitty/graphics_image.zig");
+ const paste_pkg = @import("paste.zig");
+ const kitty_dnd = @import("kitty/dnd.zig");
+ const lib = @import("lib.zig");
+@@ -58,6 +60,8 @@
+     semantic_failure: bool = false,
+     pending_read: ?*PendingRead = null,
+     cell_subpixels: [2]u32 = .{ 0, 0 },
++    defer_kitty_media: bool = false,
++    pending_kitty_media: ?*kitty_image.MediaRequest = null,
+
+     /// Callbacks for certain effects that handlers may have. These
+     /// may or may not fully replace internal handling of certain effects,
+@@ -710,6 +714,7 @@
+
+     pub fn deinit(self: *Handler) void {
+         if (self.pending_read) |p| self.freePendingRead(p);
++        if (self.pending_kitty_media) |media| media.free();
+
+         self.kittyClipboardAbort();
+         self.kitty_clipboard_grants.deinit(self.terminal.gpa());
+@@ -2117,6 +2122,18 @@
+         self.writePty(buf[0..writer.end :0]);
+     }
+
++    pub fn executeKitty(self: *Handler, io: std.Io, cmd: *kitty_command.Command) void {
++        if (comptime !build_options.kitty_graphics) return;
++        const resp = self.terminal.kittyGraphics(io, self.terminal.gpa(), cmd) orelse return;
++        if (self.effects.write_pty == null) return;
++        var buf: [1024]u8 = undefined;
++        var writer: std.Io.Writer = .fixed(&buf);
++        resp.encode(&writer) catch return;
++        writer.writeByte(0) catch return;
++        const final = writer.buffered();
++        if (final.len > 3) self.writePty(final[0 .. final.len - 1 :0]);
++    }
++
+     fn windowTitle(self: *Handler, title_raw: []const u8) !void {
+         // Prevent DoS attacks by limiting title length.
+         const max_title_len = 1024;
+@@ -2525,23 +2542,8 @@
+                 } });
+             },
+             .kitty => |*kitty_cmd| if (comptime build_options.kitty_graphics) {
+-                if (self.terminal.kittyGraphics(
+-                    io,
+-                    alloc,
+-                    kitty_cmd,
+-                )) |resp| resp: {
+-                    // Don't waste time encoding if we can't write responses
+-                    // anyways.
+-                    if (self.effects.write_pty == null) break :resp;
+-
+-                    // Encode and write the response if we have one.
+-                    var buf: [1024]u8 = undefined;
+-                    var writer: std.Io.Writer = .fixed(&buf);
+-                    resp.encode(&writer) catch return;
+-                    writer.writeByte(0) catch return;
+-                    const final = writer.buffered();
+-                    if (final.len > 3) self.writePty(final[0 .. final.len - 1 :0]);
+-                }
++                if (self.defer_kitty_media) kitty_cmd.media = .{ .defer_to = &self.pending_kitty_media };
++                self.executeKitty(io, kitty_cmd);
+             },
+
+             .glyph => |*glyph_req| if (comptime build_options.glyph_protocol) {
+--- a/src/terminal/c/terminal.zig
++++ b/src/terminal/c/terminal.zig
+@@ -33,6 +33,7 @@
+ const color = @import("../color.zig");
+ const clipboard = @import("../clipboard.zig");
+ const kitty_clipboard = @import("../kitty/clipboard.zig");
++const kitty_image = @import("../kitty/graphics_image.zig");
+ const c_io = @import("io.zig");
+ const snapshot_core = @import("../snapshot/main.zig");
+ const terminal_mem = @import("../mem.zig");
+@@ -895,17 +896,16 @@
+                 .advance = entry.design.advance_width,
+                 .line_height = entry.design.line_height,
+                 .ymin = entry.ymin,
+-                .width = @intFromEnum(entry.width),
+-                .size = @intFromEnum(entry.size),
+-                .horizontal = @intFromEnum(entry.alignment.horizontal),
+-                .vertical = @intFromEnum(entry.alignment.vertical),
++                .width = @backingInt(entry.width),
++                .size = @backingInt(entry.size),
++                .horizontal = @backingInt(entry.alignment.horizontal),
++                .vertical = @backingInt(entry.alignment.vertical),
+                 .declared_extent = entry.declared_extent,
+             });
+         }
+     };
+     return glossary.revision;
+ }
+-
+
+ /// Attach the persistent C stream and I/O owner to a heap-stable terminal.
+ /// The caller retains ownership of both inputs if wrapper allocation fails.
+@@ -2005,6 +2005,53 @@
+     return .success;
+ }
+
++pub fn gmux_kitty_media_enable(terminal_: Terminal) callconv(lib.calling_conv) void {
++    const wrapper = terminal_ orelse return;
++    wrapper.stream.handler.defer_kitty_media = true;
++}
++
++pub fn gmux_kitty_media_take(terminal_: Terminal) callconv(lib.calling_conv) ?*kitty_image.MediaRequest {
++    const wrapper = terminal_ orelse return null;
++    const handler = &wrapper.stream.handler;
++    const request = handler.pending_kitty_media;
++    handler.pending_kitty_media = null;
++    return request;
++}
++
++pub fn gmux_kitty_media_read(request: *const kitty_image.MediaRequest) callconv(lib.calling_conv) ?*kitty_image.MediaResult {
++    return request.run(Io.init.io());
++}
++
++pub fn gmux_kitty_media_cancel(request: *kitty_image.MediaRequest) callconv(lib.calling_conv) void {
++    request.cancelled.store(true, .release);
++}
++
++pub fn gmux_kitty_media_request_free(request: *kitty_image.MediaRequest) callconv(lib.calling_conv) void {
++    request.free();
++}
++
++pub fn gmux_kitty_media_result_free(result: *kitty_image.MediaResult) callconv(lib.calling_conv) void {
++    result.free();
++}
++
++pub fn gmux_kitty_media_complete(
++    terminal_: Terminal,
++    request: *const kitty_image.MediaRequest,
++    result: ?*kitty_image.MediaResult,
++    status: u8,
++) callconv(lib.calling_conv) void {
++    const wrapper = terminal_ orelse return;
++    var failure: kitty_image.MediaResult = .{ .loading = switch (status) {
++        1 => error.MediaBusy,
++        2 => error.MediaTimeout,
++        3 => error.MediaCancelled,
++        else => error.OutOfMemory,
++    } };
++    var cmd = request.cmd;
++    cmd.media = .{ .result = result orelse &failure };
++    wrapper.stream.handler.executeKitty(wrapper.io.io(), &cmd);
++}
++
+ pub fn reset(terminal_: Terminal) callconv(lib.calling_conv) void {
+     const wrapper = terminal_ orelse return;
+     if (wrapper.active_clipboard_read != null) return;
+--- a/src/terminal/c/main.zig
++++ b/src/terminal/c/main.zig
+@@ -201,6 +201,13 @@
+ pub const terminal_free = terminal.free;
+ pub const terminal_reset = terminal.reset;
+ pub const terminal_resize = terminal.resize;
++pub const terminal_gmux_kitty_media_enable = terminal.gmux_kitty_media_enable;
++pub const terminal_gmux_kitty_media_take = terminal.gmux_kitty_media_take;
++pub const terminal_gmux_kitty_media_read = terminal.gmux_kitty_media_read;
++pub const terminal_gmux_kitty_media_cancel = terminal.gmux_kitty_media_cancel;
++pub const terminal_gmux_kitty_media_request_free = terminal.gmux_kitty_media_request_free;
++pub const terminal_gmux_kitty_media_result_free = terminal.gmux_kitty_media_result_free;
++pub const terminal_gmux_kitty_media_complete = terminal.gmux_kitty_media_complete;
+ pub const terminal_gmux_resize_with_cell_subpixels = terminal.resizeWithCellSubpixels;
+ pub const terminal_set = terminal.set;
+ pub const terminal_clipboard_read_defer = terminal.clipboard_read_defer;
+--- a/src/lib_vt.zig
++++ b/src/lib_vt.zig
+@@ -319,6 +319,13 @@
+         @export(&c.terminal_free, .{ .name = "ghostty_terminal_free" });
+         @export(&c.terminal_reset, .{ .name = "ghostty_terminal_reset" });
+         @export(&c.terminal_resize, .{ .name = "ghostty_terminal_resize" });
++        @export(&c.terminal_gmux_kitty_media_enable, .{ .name = "ghostty_terminal_gmux_kitty_media_enable" });
++        @export(&c.terminal_gmux_kitty_media_take, .{ .name = "ghostty_terminal_gmux_kitty_media_take" });
++        @export(&c.terminal_gmux_kitty_media_read, .{ .name = "ghostty_terminal_gmux_kitty_media_read" });
++        @export(&c.terminal_gmux_kitty_media_cancel, .{ .name = "ghostty_terminal_gmux_kitty_media_cancel" });
++        @export(&c.terminal_gmux_kitty_media_request_free, .{ .name = "ghostty_terminal_gmux_kitty_media_request_free" });
++        @export(&c.terminal_gmux_kitty_media_result_free, .{ .name = "ghostty_terminal_gmux_kitty_media_result_free" });
++        @export(&c.terminal_gmux_kitty_media_complete, .{ .name = "ghostty_terminal_gmux_kitty_media_complete" });
+         @export(&c.terminal_gmux_resize_with_cell_subpixels, .{ .name = "ghostty_terminal_gmux_resize_with_cell_subpixels" });
+         @export(&c.terminal_set, .{ .name = "ghostty_terminal_set" });
+         @export(&c.terminal_clipboard_read_defer, .{ .name = "ghostty_terminal_clipboard_read_defer" });

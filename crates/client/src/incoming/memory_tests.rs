@@ -147,9 +147,9 @@ fn git_and_clipboard_read_events_charge_spare_capacity_before_queue_admission() 
             directory: "/tmp".into(),
             branch,
         }),
-        Packet::ClipboardRead(ClipboardRead {
-            pane: 1,
-            event: ReadEvent::Request {
+        Packet::ClipboardRead(ClipboardRead::new(
+            1,
+            ReadEvent::Request {
                 request: ReadRequest {
                     id: 1,
                     destination: Destination::Clipboard,
@@ -158,9 +158,10 @@ fn git_and_clipboard_read_events_charge_spare_capacity_before_queue_admission() 
                     name,
                     granted: false,
                     epoch: None,
+                    paste_serial: None,
                 },
             },
-        }),
+        )),
     ] {
         let mut wire = Vec::new();
         packet.encode_into(&mut wire).unwrap();

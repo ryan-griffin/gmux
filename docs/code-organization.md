@@ -9,7 +9,9 @@ The Cargo workspace separates shared protocol, client behavior, and execution:
   serialization dependencies and has no platform I/O or native build dependencies.
   Wire cache limits reserve encoded bytes without depending on Rust cell layout.
 - `gmux-client`, in `crates/client`, owns outgoing connections, local daemon
-  acquisition and shutdown, retries, terminal caches, and bounded queues.
+  acquisition and shutdown, retries, terminal caches, and bounded queues. It
+  assembles image records into complete viewport snapshots and correlates paste
+  requests with local user intents.
   Its `unix` module contains client platform adapters.
 - `gmux-platform`, in `crates/platform`, provides shared platform services.
   `paths` formats paths against an explicit home directory, and `tcp` applies
@@ -34,7 +36,7 @@ independently in both modes so GTK dependency features cannot change the shipped
 artifact. `scripts/check.py` enforces the package dependency boundaries.
 
 Stream replies use `transport::Packet`, whose variants carry pane updates,
-execution snapshots, Git metadata, clipboard writes/clears, or clipboard reads.
+image chunks, execution snapshots, Git metadata, and clipboard events.
 `PaneHeader` holds fields that can change together in a pane update, including
 Find state and selection. `transport/record.rs` selects the payload from framing
 before deserialization and audits JSON allocation bounds. `transport/memory.rs`

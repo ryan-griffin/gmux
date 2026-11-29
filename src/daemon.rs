@@ -44,8 +44,7 @@ pub use event_loop::run;
 use frontend::Frontend;
 use mutation::{Completion, Effects, Mutation, PendingEffects, Progress};
 
-const MAX_NOTIFICATIONS: usize = 64;
-const MAX_NOTIFICATION_BYTES: usize = 512 * 1024;
+use gmux_protocol::transport::{MAX_NOTIFICATION_BYTES, MAX_NOTIFICATIONS};
 
 #[derive(Default)]
 struct NotificationQueue {
@@ -96,6 +95,8 @@ fn creation_timestamp(previous: u64, now: SystemTime) -> u64 {
 
 struct Daemon {
     sessions: HashMap<u64, TerminalSession>,
+    kitty_media: Option<crate::engine::kitty_media::Loader>,
+    graphics_budget: std::rc::Rc<crate::engine::GraphicsBudget>,
     id: DaemonId,
     remote_access: remote_access::RemoteAccess,
     state: SavedExecution,
@@ -147,7 +148,7 @@ impl Daemon {
                 .sync(wanted);
         }
     }
-    fn new() -> anyhow::Result<Self> {
+    fn new(kitty_media: Option<crate::engine::kitty_media::Loader>) -> anyhow::Result<Self> {
         let limits =
             storage::load::<gmux_protocol::retention::ScrollbackLimits>("daemon-settings.json")?
                 .resolve()?;
@@ -165,6 +166,8 @@ impl Daemon {
         let saved = execution;
         let mut daemon = Self {
             sessions: HashMap::new(),
+            kitty_media,
+            graphics_budget: Default::default(),
             limits,
             id,
             remote_access: Default::default(),
@@ -254,7 +257,7 @@ impl Daemon {
                     {
                         daemon.state.scrollback.insert(*id, name.clone());
                     }
-                    daemon.sessions.insert(*id, session);
+                    daemon.insert_session(session);
                     spawned.push(*id);
                 }
                 Ok(())
@@ -315,6 +318,11 @@ impl Daemon {
         // Persist the high-water mark across restarts, too.
         reserve_id_range(&mut self.state.last_id, count)
     }
+    fn insert_session(&mut self, mut session: TerminalSession) {
+        session.attach_graphics_budget(self.graphics_budget.clone());
+        self.sessions.insert(session.id(), session);
+    }
+
     fn close(&mut self, id: u64) {
         self.git_dirty |= self.git.is_some();
         self.sessions.remove(&id);
@@ -400,7 +408,7 @@ impl Daemon {
                 warnings.push("Further panes omitted: checkpoint byte budget reached".into());
                 break;
             }
-            session.poll();
+            session.poll_for_checkpoint(self.kitty_media.as_ref());
             match session.checkpoint(remaining) {
                 Ok((snapshot, omitted_images)) => {
                     bytes += snapshot.snapshot.len();
@@ -424,6 +432,8 @@ impl Daemon {
         Self {
             clipboard: Default::default(),
             sessions: HashMap::new(),
+            kitty_media: None,
+            graphics_budget: Default::default(),
             limits: Default::default(),
             id: gmux_platform::unix::identity::daemon_id().unwrap(),
             remote_access: Default::default(),

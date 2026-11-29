@@ -44,6 +44,8 @@ def build_artifacts(profile="debug", *, target=None, examples=False, headless=Fa
     # additional features on shared dependencies; building it alongside the
     # daemon would otherwise produce a different daemon artifact.
     selections = [["-p", "gmux-daemon", "-p", "gmux"]]
+    if examples:
+        selections[0].extend(["-p", "gmux-client"])
     if not headless:
         selections.append(["-p", "gmux-gtk"])
     output = ""

@@ -6,54 +6,21 @@ use gmux_protocol::{
     clipboard::{
         Destination, ReadDescriptor, ReadEvent, ReadRequest, ReadResult, ReadStatus, Representation,
     },
-    transport::StreamCommand,
 };
 use gtk::gio;
 use gtk::{gdk, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
     rc::{Rc, Weak},
-    time::Instant,
 };
 
 /// One operation per desktop window. Clipboard bytes are never prefetched.
 pub(crate) struct Desktop {
     clipboards: [gdk::Clipboard; 2],
     epochs: [Cell<u64>; 2],
-    serial: Cell<u64>,
-    pastes: RefCell<HashMap<PaneRef, LocalPaste>>,
     sessions: RefCell<Vec<Weak<RefCell<RemoteSession>>>>,
     active: RefCell<Option<Operation>>,
     handlers: RefCell<Vec<(gdk::Clipboard, glib::SignalHandlerId)>>,
-}
-struct LocalPaste {
-    serial: u64,
-    destination: Destination,
-    epoch: u64,
-    expires: Instant,
-    session: Weak<RefCell<RemoteSession>>,
-}
-fn consume_paste(
-    pastes: &mut HashMap<PaneRef, LocalPaste>,
-    pane: PaneRef,
-    destination: Destination,
-    epoch: u64,
-    serial: Option<u64>,
-    session: &Weak<RefCell<RemoteSession>>,
-    now: Instant,
-) -> bool {
-    let valid = pastes.get(&pane).is_some_and(|p| {
-        p.destination == destination
-            && p.session.ptr_eq(session)
-            && p.epoch == epoch
-            && p.expires > now
-            && serial.is_none_or(|serial| serial == p.serial)
-    });
-    if valid {
-        pastes.remove(&pane);
-    }
-    valid
 }
 struct Operation {
     pane: PaneRef,
@@ -80,8 +47,6 @@ impl Desktop {
         let desktop = Rc::new(Self {
             clipboards: [standard.clone(), primary.clone()],
             epochs: [Cell::new(1), Cell::new(1)],
-            serial: Cell::new(0),
-            pastes: RefCell::default(),
             sessions: RefCell::default(),
             active: RefCell::default(),
             handlers: RefCell::default(),
@@ -94,10 +59,6 @@ impl Desktop {
                     return;
                 };
                 let epoch = &desktop.epochs[destination as usize];
-                desktop
-                    .pastes
-                    .borrow_mut()
-                    .retain(|_, p| p.destination != destination);
                 epoch.set(
                     epoch
                         .get()
@@ -166,63 +127,15 @@ impl Desktop {
         terminal: &Rc<crate::terminal::Terminal>,
         destination: Destination,
     ) -> anyhow::Result<()> {
-        self.pastes.borrow_mut().remove(&terminal.id);
-        // A deliberate paste takes precedence over unanswered clipboard work
-        // anywhere in this window, including a prompt in another split pane.
         self.finish(ReadStatus::Busy, true);
-        let serial = self
-            .serial
-            .get()
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("Paste sequence exhausted"))?;
-        self.serial.set(serial);
-        terminal
-            .session
-            .borrow()
-            .clipboard_command(StreamCommand::Scroll {
-                delta: 0,
-                bottom: true,
-            })?;
-        let now = Instant::now();
-        let epoch = self.epochs[destination as usize].get();
-        {
-            let mut pastes = self.pastes.borrow_mut();
-            pastes.retain(|_, p| p.expires > now);
-            if pastes.len() >= 16
-                && let Some(oldest) = pastes
-                    .iter()
-                    .min_by_key(|(_, p)| p.expires)
-                    .map(|(&id, _)| id)
-            {
-                pastes.remove(&oldest);
-            }
-            pastes.insert(
-                terminal.id,
-                LocalPaste {
-                    serial,
-                    destination,
-                    epoch,
-                    expires: now + protocol::TRANSFER_TIMEOUT,
-                    session: Rc::downgrade(&terminal.session),
-                },
-            );
-        }
-        let result = terminal
-            .session
-            .borrow()
-            .clipboard_command(StreamCommand::UserPaste {
-                serial,
-                destination,
-                epoch,
-                mimes: self.targets(destination),
-            });
-        if result.is_err() {
-            self.pastes.borrow_mut().remove(&terminal.id);
-        }
-        result
+        terminal.session.borrow().begin_clipboard_paste(
+            destination,
+            self.epochs[destination as usize].get(),
+            self.targets(destination),
+        )
     }
-    pub(crate) fn cancel_pane(&self, pane: PaneRef) {
-        self.pastes.borrow_mut().remove(&pane);
+    pub(crate) fn cancel_pane(&self, pane: PaneRef, session: &SessionHandle) {
+        session.borrow().cancel_clipboard_paste();
         if self
             .active
             .borrow()
@@ -295,15 +208,6 @@ impl Desktop {
             } => {
                 if epoch != self.epochs[destination as usize].get()
                     || self.active.borrow().is_some()
-                    || !consume_paste(
-                        &mut self.pastes.borrow_mut(),
-                        terminal.id,
-                        destination,
-                        epoch,
-                        Some(serial),
-                        &Rc::downgrade(&terminal.session),
-                        Instant::now(),
-                    )
                 {
                     return;
                 }
@@ -327,6 +231,7 @@ impl Desktop {
                         name: String::new(),
                         granted: true,
                         epoch: Some(epoch),
+                        paste_serial: Some(serial),
                     },
                     true,
                 );
@@ -363,16 +268,7 @@ impl Desktop {
                     return;
                 }
                 if request.granted
-                    && (request.epoch != Some(self.epochs[request.destination as usize].get())
-                        || !consume_paste(
-                            &mut self.pastes.borrow_mut(),
-                            terminal.id,
-                            request.destination,
-                            self.epochs[request.destination as usize].get(),
-                            None,
-                            &Rc::downgrade(&terminal.session),
-                            Instant::now(),
-                        ))
+                    && request.epoch != Some(self.epochs[request.destination as usize].get())
                 {
                     Self::fail(&terminal.session, request.id, ReadStatus::Denied);
                     return;
@@ -544,11 +440,7 @@ impl Desktop {
                         terminal
                             .session
                             .borrow()
-                            .clipboard_command(StreamCommand::UserPasteText {
-                                serial: request.id,
-                                epoch,
-                                text,
-                            })
+                            .reply_clipboard_paste_text(request.id, epoch, text)
                     } else {
                         let result = ReadResult {
                             id: request.id,
@@ -587,127 +479,5 @@ impl Desktop {
                 }
             }
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn p(id: u64) -> PaneRef {
-        PaneRef {
-            daemon: crate::model::DaemonId::from_bytes([1; 16]),
-            id,
-        }
-    }
-
-    #[test]
-    fn remote_claims_require_a_local_one_use_paste_with_matching_scope() {
-        let now = Instant::now();
-        let mut pastes = HashMap::new();
-        let session = Weak::new();
-        assert!(!consume_paste(
-            &mut pastes,
-            p(7),
-            Destination::Clipboard,
-            3,
-            None,
-            &session,
-            now
-        ));
-        pastes.insert(
-            p(7),
-            LocalPaste {
-                serial: 42,
-                destination: Destination::Clipboard,
-                epoch: 3,
-                expires: now + protocol::TRANSFER_TIMEOUT,
-                session: session.clone(),
-            },
-        );
-        assert!(!consume_paste(
-            &mut pastes,
-            PaneRef {
-                daemon: crate::model::DaemonId::from_bytes([2; 16]),
-                id: 7
-            },
-            Destination::Clipboard,
-            3,
-            Some(42),
-            &session,
-            now
-        ));
-        assert!(!consume_paste(
-            &mut pastes,
-            p(8),
-            Destination::Clipboard,
-            3,
-            None,
-            &session,
-            now
-        ));
-        assert!(!consume_paste(
-            &mut pastes,
-            p(7),
-            Destination::Primary,
-            3,
-            None,
-            &session,
-            now
-        ));
-        assert!(!consume_paste(
-            &mut pastes,
-            p(7),
-            Destination::Clipboard,
-            4,
-            None,
-            &session,
-            now
-        ));
-        assert!(!consume_paste(
-            &mut pastes,
-            p(7),
-            Destination::Clipboard,
-            3,
-            Some(41),
-            &session,
-            now
-        ));
-        assert!(consume_paste(
-            &mut pastes,
-            p(7),
-            Destination::Clipboard,
-            3,
-            Some(42),
-            &session,
-            now
-        ));
-        assert!(!consume_paste(
-            &mut pastes,
-            p(7),
-            Destination::Clipboard,
-            3,
-            None,
-            &session,
-            now
-        ));
-        pastes.insert(
-            p(7),
-            LocalPaste {
-                serial: 43,
-                destination: Destination::Primary,
-                epoch: 4,
-                expires: now,
-                session: session.clone(),
-            },
-        );
-        assert!(!consume_paste(
-            &mut pastes,
-            p(7),
-            Destination::Primary,
-            4,
-            Some(43),
-            &session,
-            now
-        ));
     }
 }
