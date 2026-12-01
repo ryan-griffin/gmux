@@ -36,6 +36,9 @@ pub fn run() -> anyhow::Result<()> {
     anyhow::ensure!(signal_fd >= 0, "Could not create signal descriptor");
     let signal_fd = unsafe { OwnedFd::from_raw_fd(signal_fd) };
     let wake = gmux_platform::unix::ipc::Wake::new()?;
+    let media = crate::engine::kitty_media::enabled()
+        .then(|| crate::engine::kitty_media::Loader::new(wake.clone()))
+        .transpose()?;
     let server = gmux_platform::unix::ipc::Server::start_at(path, wake.clone())?;
     let stream_path = gmux_platform::unix::ipc::companion_path(".stream");
     if stream_path.exists() {
@@ -58,7 +61,7 @@ pub fn run() -> anyhow::Result<()> {
         }
     }
     let _cleanup = SocketCleanup(stream_path);
-    let mut daemon = Daemon::new()?;
+    let mut daemon = Daemon::new(media)?;
     let (dispatch, incoming) = network::Dispatch::new(wake.clone(), server.admission.clone());
     daemon.remote_access = remote_access::RemoteAccess::start(daemon.id, dispatch)?;
     let mut persistence = Worker::new(wake.clone());
@@ -169,7 +172,7 @@ pub fn run() -> anyhow::Result<()> {
             daemon
                 .frontends
                 .values()
-                .filter_map(|f| f.drain_deadline)
+                .filter_map(Frontend::output_deadline)
                 .min(),
             (!ready.is_empty() || !frontend_ready.is_empty() || control_pending).then_some(now),
             daemon
@@ -193,7 +196,16 @@ pub fn run() -> anyhow::Result<()> {
             daemon
                 .sessions
                 .values()
-                .filter_map(TerminalSession::progress_deadline)
+                .filter_map(|session| {
+                    [
+                        session.progress_deadline(),
+                        session.graphics_deadline(),
+                        session.kitty_media_deadline(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                })
                 .min(),
             held.then_some(next_held),
             daemon
@@ -410,13 +422,20 @@ pub fn run() -> anyhow::Result<()> {
                 ready.push(id);
             }
         }
-        let held_due = Instant::now() >= next_held;
+        let timer_now = Instant::now();
+        let held_due = timer_now >= next_held;
         for (&id, session) in &daemon.sessions {
             if (held_due && session.render_held())
                 || session
                     .progress_deadline()
-                    .is_some_and(|at| Instant::now() >= at)
+                    .is_some_and(|at| timer_now >= at)
+                || session
+                    .graphics_deadline()
+                    .is_some_and(|at| timer_now >= at)
                 || session.needs_output_poll()
+                || session
+                    .kitty_media_deadline()
+                    .is_some_and(|at| timer_now >= at)
             {
                 ready.push(id);
             }
@@ -435,7 +454,8 @@ pub fn run() -> anyhow::Result<()> {
                 continue;
             };
             session.set_read_enabled(read_recipient.is_some());
-            let (update, clipboard) = session.poll_with_clipboard(recipient.is_some());
+            let (update, clipboard) =
+                session.poll_with_clipboard(recipient.is_some(), daemon.kitty_media.as_ref());
             session.set_read_enabled(false);
             let read = session.take_read_request();
             let resize = session.take_resize_request();
@@ -445,6 +465,10 @@ pub fn run() -> anyhow::Result<()> {
             daemon.git_dirty |= update.directory_changed && daemon.git.is_some();
             if update.changed {
                 daemon.changed.insert(id);
+            } else if !update.graphics_changed.is_empty() {
+                for frontend in daemon.frontends.values_mut().filter(|f| f.attached) {
+                    frontend.redraw_graphics(id, &update.graphics_changed);
+                }
             }
             if let Some(error) = update.error {
                 daemon.errors.insert(id, error);

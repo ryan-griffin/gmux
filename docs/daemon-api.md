@@ -78,10 +78,10 @@ port. Omitting the port uses `network::DEFAULT_PORT`, which is `7331`. Use
 `server:8400` or `[::1]:8400` to override it.
 
 TCP listening is opt-in. The connection begins with one newline-terminated JSON
-handshake. The current protocol version is 47:
+handshake. The current protocol version is 48.
 
 ```json
-{"version":47,"channel":"control","token":"shared-token","daemon":"expected-identity"}
+{"version":48,"channel":"control","token":"shared-token","daemon":"expected-identity"}
 ```
 
 Choose `control` or `stream` for `channel`. Omit `token` for a listener configured
@@ -178,7 +178,7 @@ when no daemon is running, so local execution can be disabled after a failed sta
 After a successful TCP stream handshake, send:
 
 ```json
-{"method":"attach","version":47,"daemon":"returned-identity"}
+{"method":"attach","version":48,"daemon":"returned-identity"}
 {"method":"subscribe","panes":[2]}
 {"method":"resize","pane":2,"cols":80,"rows":24}
 ```
@@ -281,16 +281,21 @@ with connection order as the fallback. Detached writes are dropped immediately.
 Replies are binary records. Each starts with five little-endian `u32` values:
 remaining record length, JSON header length, event kind, JSON decode allowance,
 and cell count. The remaining length includes the last four prefix fields. The
-prefix is followed by UTF-8 JSON and binary cell or clipboard bytes.
+prefix is followed by UTF-8 JSON and binary cell, image, or clipboard bytes.
 
 | Kind | Rust payload | JSON header | Binary payload |
 | --- | --- | --- | --- |
-| `1` pane update | `PaneUpdate` | `PaneHeader` with `meta`, optional `frame`, changed `rows`, notifications, Find state, selection, errors, and cache information | Changed viewport cells followed by supplemental cache cells |
+| `1` pane update | `PaneUpdate` | `PaneHeader` with `meta`, optional `frame`, changed `rows`, notifications, Find state, selection, errors, cache information, and graphics | Changed viewport cells, then supplemental cache cells |
 | `2` execution | `CommandReply` | Execution reply directly, including `revision`, `execution`, and `metadata` | None |
 | `3` clipboard write/clear | `clipboard::Write` | `destination` and `content` descriptors | Representation bytes in descriptor order |
 | `4` Git metadata | `GitMetadata` | `id`, `directory`, and `branch` | None |
 | `5` clipboard read | `ClipboardRead` | `pane` and `event` | None |
 | `6` window resize | `WindowResize` | `pane`, `cols`, and `rows` | None |
+| `7` image start | `ImageStart` | `pane` and image descriptors | None |
+| `8` image chunk | `ImageChunk` | None | Up to 32 KiB of pixels |
+| `9` image offer | `ImageOffer` | `id` and decode allowance in `bytes` | None |
+| `10` pane notifications | `PaneNotifications` | `pane` and `messages` | None |
+| `11` discard staged images | `ImageDiscard` | Image offer `id` | None |
 
 `transport::Packet` is an enum of these payloads. Readers select the concrete JSON
 schema from the record kind before decoding. Unknown kinds, fields from another
@@ -351,10 +356,9 @@ An event accepts only the fields for its selected kind. Extra fields are invalid
 even when their value is null.
 
 Request IDs identify a transient native request, independently of the program's
-Kitty `id`. A true `granted` is a hint, not desktop authority. The frontend must
-independently match it to a recent local user-paste gesture for the same pane,
-connection, destination, and clipboard epoch, and consume that authorization
-once. It must also validate `paste_text` against its own gesture serial. A server
+Kitty `id`. A granted request carries `paste_serial` and `epoch`. The frontend
+must match either paste event to a recent local gesture with the same serial,
+pane, connection, destination, and clipboard epoch, and consume that gesture once. A server
 flag or program-supplied name cannot authorize reading the desktop. Targets-only requests do not read
 content and do not consume the one-use paste authorization. All other data reads
 require explicit consent. `SessionManager::poll_with_clipboard_events` delivers
@@ -379,6 +383,8 @@ binary extension to the frontend command stream; attach, authentication,
 heartbeats, and other commands retain their existing framing. Partial binary
 chunks and result assembly have five-second deadlines. Invalid transfers can
 detach the frontend. Late or foreign request IDs never complete another read.
+The daemon allows 15 seconds for the initial result and adds 30 seconds when
+an image offer or transfer is pending.
 
 A genuine desktop paste uses `user-paste` with a new connection-wide `serial`,
 `destination`, `epoch`, and bounded `mimes`. It supersedes unanswered reads routed
@@ -391,6 +397,11 @@ then ordinary `paste-data` chunks and `paste-end`. Scripted `paste` always inser
 text and cannot create clipboard grants. A client claiming desktop capability
 is a trusted clipboard broker within the existing socket/authentication boundary;
 a JSON field cannot prove a physical gesture.
+
+The frontend matches a paste event to a local gesture for up to 30 seconds.
+The daemon allows 30 seconds for the ordinary text reply and up to five seconds
+to finish a chunked reply once it begins. A Kitty program has five seconds to
+use its native paste grant to initiate a clipboard read.
 
 `generation` identifies cached history for this pane and view. Clears, reflow,
 screen switches, and resolved palette or appearance changes advance it. Discard
@@ -505,7 +516,7 @@ three RGB foreground bytes, three RGB background bytes, one flags byte, one
 decoration byte, and three RGB underline-color bytes. The complete UTF-8 text
 immediately follows, without zero padding or a terminator. Length zero represents
 an empty cell. Lengths above 260, malformed UTF-8, embedded NUL, truncated cells, and trailing
-cell data are rejected. This is stream protocol version 47; clients must match
+cell data are rejected. This is stream protocol version 48. Clients must match
 the daemon's version.
 
 Flag bits 0-5 mean bold, italic, faint, blink, strike, and invisible.
@@ -513,7 +524,8 @@ Bits 6 and 7 mark wide-character spacer tails and heads. These native layout
 flags determine occupied columns, independently of the text's byte or codepoint
 count. Decoration bits 0-2 encode no underline, single, double, curly,
 dotted, or dashed as 0-5. Bit 3 enables overline. Bit 4 selects the independent
-underline color; otherwise the underline follows the displayed text color.
+underline color. The underline uses the displayed text color by default.
+Bit 5 marks an explicit cell background.
 
 A viewport header may carry a `glyphs` update for the pane. A `replace` array
 sets the complete glossary on attachment. A `patch` object supplies `defined`
@@ -522,6 +534,65 @@ glyph contains its codepoint, placement parameters, and a base64 outline. An out
 point contains signed little-endian 32-bit X and Y coordinates and one flag byte.
 Bit 0 marks on-curve points and bit 1 marks the last point in a contour.
 Cached rows use the same glossary as the viewport.
+
+A `graphics` update replaces the viewport's image placements. Its `cell_pixels`
+contains the owner's nominal cell width and height. Each placement is an array
+`[image, layer, [column, row], [dx, dy], [width, height], [x, y, w, h], source_subpixels, fit_rows, sizing]`.
+Clients can provide `cell_subpixels` with `resize` to report the viewport's
+physical cell size in 16.16 pixels for clipping and text-area size reports.
+`cw` and `ch` provide the integer cell metrics and serve as the fallback for
+clients that omit `cell_subpixels`.
+The optional `graphics.cell_subpixels` gives the owner's exact 16.16 cell size.
+Use it to project non-Unicode `dx` and `dy` from physical pixels into the
+viewer’s cell geometry. For a cell-sized axis, recover its cell span by adding
+the offset capped at the nominal cell size minus one to the nominal extent
+and dividing by the nominal cell size. Fit within that span minus the projected offset.
+The image is a generation key. The `[x, y, w, h]` array is the source rectangle.
+Unicode placements supply a fractional source rectangle in 16.16 pixels in
+`source_subpixels`. Other placements set this field to `null`.
+Unicode crops use logical columns. Relative placements use visual columns.
+An optional `unicode_cell_pixels` pair gives the geometry basis for Unicode
+crops when it differs from `cell_pixels`. Unicode placement offsets and sizes
+use the same units as this basis, including 16.16 pixels for fractional cells.
+When `frozen_cell_pixels` is present, lay out the placement using those cell
+metrics in device pixels, including fractional values, then scale the result to
+the current viewport's cells.
+For a sizing box or a vertically clipped image, `fit_rows` gives the
+`[top trim, row limit]`. Size the image, subtract the top trim in cell
+heights from its drawing origin, and clip to that many rows starting at the
+placement's cell. Other placements set this field to `null`.
+`sizing` is `columns` or `rows` when only one axis is specified, and `native`
+for unscaled pixels. Two-axis boxes and Unicode crops set it to `null`.
+Placements are listed in paint order and may begin outside the viewport.
+The `images` list describes new payloads as `[image, width, height, format]`.
+Request graphics with `"graphics": true` in `attach`. A kind 9 offer announces
+the decode allowance before the transfer. Continue reading regular records
+while reserving that allowance, then send `{"method":"images-ready","id":1}`
+with the offer's ID. IDs count from one on each stream. Kind 7 starts the
+accepted transfer and declares the pane and image descriptors. Kind 8 records
+carry the pixels in descriptor order, with packed
+rows and no padding. Their JSON header length, decode allowance, and cell count
+are zero. Count image chunks from one on each stream and send
+`{"method":"images-received","through":12}` after reading their payloads. At most
+eight image chunks can be outstanding. A kind 1 viewport update can use any
+subset of the completed transfer's descriptors. Apply the referenced pixels
+with that update and release the entire transfer. A kind 11 record discards
+the most recent image offer or batch by its offer ID. It may follow any
+complete record in that transfer. The stream stages
+one transfer at a time. Regular records, including text and resize updates
+for the pane receiving images, can interleave with the chunks.
+An update containing only graphics uses the pane's last received frame.
+The daemon allows up to 30 seconds of inactivity while waiting for admission.
+Keep sending heartbeats while waiting for decode capacity. Accepted payloads
+have 30 seconds plus time at 128 KiB/s for the image and any interleaved
+regular records before the daemon closes a stalled stream.
+After a write half-close, the daemon drains accepted transfers within the
+connection deadline. Pending offers without acceptance are dropped. A pane
+notification can arrive in its own record during a transfer or before the pane
+closes.
+Unless `replace` is true, a placement can reuse pixels from the previous
+viewport. An empty placement list clears displayed images. Omitting
+`graphics` keeps the preceding placement list.
 
 Frames include `cursor_blink`, the effective Ghostty blink state, and `mouse_shape`,
 the pinned Ghostty W3C pointer-shape enum. Shape 8 is text and shape 0 is the

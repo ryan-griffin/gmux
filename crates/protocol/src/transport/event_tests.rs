@@ -44,10 +44,7 @@ fn events() -> Vec<Packet> {
             directory: "/tmp".into(),
             branch: "main".into(),
         }),
-        Packet::ClipboardRead(ClipboardRead {
-            pane: 7,
-            event: ReadEvent::Cancel { id: 8 },
-        }),
+        Packet::ClipboardRead(ClipboardRead::new(7, ReadEvent::Cancel { id: 8 })),
         Packet::WindowResize(WindowResize {
             pane: 7,
             cols: 80,

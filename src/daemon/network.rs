@@ -311,6 +311,7 @@ fn serve(
                     version,
                     daemon: id,
                     remote,
+                    ..
                 } => {
                     anyhow::ensure!(
                         *version == transport::VERSION && *id == daemon,

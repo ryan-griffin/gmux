@@ -153,6 +153,15 @@ impl Daemon {
         let mut changed = false;
         for pane in panes {
             if self.sessions.contains_key(&pane) {
+                if let Some(notifications) = self.notifications.remove(&pane)
+                    && let Some((_, frontend)) = self
+                        .frontends
+                        .iter_mut()
+                        .filter(|(_, frontend)| frontend.attached && !frontend.output.closed())
+                        .min_by_key(|(id, frontend)| (!frontend.focused, **id))
+                {
+                    let _ = frontend.queue_notifications(pane, notifications.messages.into());
+                }
                 self.close(pane);
                 changed = true;
             }

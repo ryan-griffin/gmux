@@ -217,7 +217,9 @@ class DelayedViewport:
             elif len(self._reply_prefix) == 20:
                 header = int.from_bytes(self._reply_prefix[4:8], "little")
                 assert 16 <= size <= 64 * 1024 * 1024 and header <= size - 16
-                self.reply_cell_bytes += size - 16 - header
+                kind = int.from_bytes(self._reply_prefix[8:12], "little")
+                if kind == 1:
+                    self.reply_cell_bytes += size - 16 - header
                 self._reply_remaining = size - 16
                 self._reply_prefix.clear()
 

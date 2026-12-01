@@ -1,0 +1,330 @@
+Drive Kitty animations for visible images and report changed frames.
+
+Upstream base: 0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec (vt-1.0.0)
+
+--- a/src/terminal/kitty/graphics_storage.zig
++++ b/src/terminal/kitty/graphics_storage.zig
+@@ -140,6 +140,7 @@
+     /// reasons an image doesn't animate go away just because time
+     /// passes.
+     animation_idle_generation: ?u64 = null,
++    animation_tick: u64 = 0,
+
+     /// This is the next automatically assigned image ID for images
+     /// transmitted without an ID or number. We start mid-way through
+@@ -275,6 +276,7 @@
+             if (data.len != frame.pending_len) return false;
+
+             frame.* = .{ .data = data, .gap_ms = frame.gap_ms };
++            anim.playable = null;
+             if (anim.current_index == number - 1) {
+                 storage.markImageContentChanged(io, img);
+             } else {
+@@ -1255,21 +1257,47 @@
+     /// the last tick, this returns null right away instead of looking
+     /// at every image.
+     pub fn animationTick(self: *ImageStorage, io: std.Io, now_ms: u64) ?u64 {
++        return self.animationTickVisible(io, now_ms, null);
++    }
++
++    pub const AnimationImages = struct {
++        next: *const fn (?*anyopaque) callconv(.c) u32,
++        changed: ?*const fn (?*anyopaque, u32) callconv(.c) void,
++        userdata: ?*anyopaque,
++    };
++
++    pub fn animationTickVisible(
++        self: *ImageStorage,
++        io: std.Io,
++        now_ms: u64,
++        visible: ?AnimationImages,
++    ) ?u64 {
+         // Nothing changed since the last tick found nothing to play,
+         // so there is still nothing to play. See
+         // animation_idle_generation.
+-        if (self.animation_idle_generation == self.generation) return null;
+-
++        if (visible == null and self.animation_idle_generation == self.generation) return null;
++
++        if (visible != null) self.animation_tick +%= 1;
+         var min_delay: ?u64 = null;
+
+         var it = self.images.iterator();
+-        while (it.next()) |entry| {
+-            const img: *Image = entry.value_ptr;
++        while (true) {
++            const img: *Image = if (visible) |images| img: {
++                const id = images.next(images.userdata);
++                if (id == 0) break;
++                break :img self.images.getPtr(id) orelse continue;
++            } else (it.next() orelse break).value_ptr;
+
+             // The gates below mirror Kitty's image_is_animatable.
+
+             // No animation state was ever attached (plain image).
+             const anim = img.animation orelse continue;
++
++            // Multiple views can show the same animation.
++            if (visible != null) {
++                if (anim.last_tick == self.animation_tick) continue;
++                anim.last_tick = self.animation_tick;
++            }
+
+             // Stopped is the initial state of every animation: frames
+             // then only change client-driven (a=a c=N), never by time.
+@@ -1289,15 +1317,16 @@
+             // restored from a snapshot); nothing can be displayed.
+             if (img.data.isPending()) continue;
+
+-            // For the same reason, playback waits until every frame's
+-            // pixels have arrived.
+-            if (anim.hasPendingFrames()) continue;
+-
+-            // A zero total duration means every frame is gapless and
+-            // no frame can ever be displayed, so the animation can
+-            // never advance. This also guards the gapless-skip loop
+-            // below from never terminating.
+-            if (anim.durationMs() == 0) continue;
++            var still_frame: ?u32 = null;
++            if (visible != null) {
++                switch (anim.playableFrames()) {
++                    .none => continue,
++                    .one => |frame| {
++                        if (anim.max_loops == 0) still_frame = frame;
++                    },
++                    .multiple => {},
++                }
++            } else if (anim.hasPendingFrames() or anim.durationMs() == 0) continue;
+
+             // A finite loop budget (a=a v=N) that ran out on an
+             // earlier tick froze playback on the last frame for good.
+@@ -1318,6 +1347,8 @@
+                 break :shown_at at;
+             };
+             anim.frame_shown_at_ms = shown_at;
++            // A sole displayed frame needs no timer unless counting finite loops.
++            if (still_frame == anim.current_index) continue;
+
+             // The current frame is replaced once its gap has elapsed.
+             // We advance at most one displayed frame per tick with no
+@@ -1351,11 +1382,17 @@
+                 }
+
+                 // Show the chosen frame: restart its gap timer and
+-                // stamp a fresh generation so consumers (the renderer
+-                // texture cache, the C API) pick up the new pixels.
++                // stamp a fresh generation when consumers need new pixels.
++                const changed_frame = anim.current_index != idx;
+                 anim.current_index = idx;
+                 anim.frame_shown_at_ms = now_ms;
+-                self.markImageContentChanged(io, img);
++                if (changed_frame or visible == null) {
++                    self.markImageContentChanged(io, img);
++                    if (visible) |images| {
++                        if (images.changed) |changed| changed(images.userdata, img.id);
++                    }
++                }
++                if (still_frame == idx) continue;
+                 next_at = now_ms +| anim.gapAt(idx);
+             }
+
+@@ -1369,14 +1406,10 @@
+             }
+         }
+
+-        // Remember the generation only when nothing is playing. We
+-        // read it after the loop because showing a new frame above
+-        // changes it. That case always schedules another tick, so it
+-        // never records a stale value here.
+-        self.animation_idle_generation = if (min_delay == null)
+-            self.generation
+-        else
+-            null;
++        // The unfiltered idle result applies only to the full storage.
++        if (visible == null) {
++            self.animation_idle_generation = if (min_delay == null) self.generation else null;
++        }
+
+         return min_delay;
+     }
+@@ -1766,6 +1799,7 @@
+             alloc.free(removed.data);
+         }
+
++        anim.playable = null;
+         if (anim.frames.items.len == 0) {
+             anim.frames.clearAndFree(alloc);
+         } else if (anim.frames.items.len < anim.frames.capacity / 4) {
+--- a/src/terminal/kitty/graphics_animation.zig
++++ b/src/terminal/kitty/graphics_animation.zig
+@@ -60,6 +60,14 @@
+     /// ImageStorage.animationTick) when the current frame was shown.
+     /// Null means "not yet shown"; the next tick stamps it.
+     frame_shown_at_ms: ?u64 = null,
++    last_tick: u64 = 0,
++    playable: ?PlayableFrames = null,
++
++    pub const PlayableFrames = union(enum) {
++        none,
++        one: u32,
++        multiple,
++    };
+
+     pub const State = enum {
+         /// Not advancing; frames change only via a=a c=N (client-driven).
+@@ -135,11 +143,28 @@
+
+     /// Set the gap of the frame at the given zero-based index.
+     pub fn setGapAt(self: *Animation, index: u32, gap_ms: u32) void {
++        self.playable = null;
+         if (index == 0) {
+             self.root_gap_ms = gap_ms;
+         } else {
+             self.frames.items[index - 1].gap_ms = gap_ms;
+         }
++    }
++
++    pub fn playableFrames(self: *Animation) PlayableFrames {
++        if (self.playable) |cached| return cached;
++        var result: PlayableFrames = if (self.root_gap_ms != 0) .{ .one = 0 } else .none;
++        for (self.frames.items, 1..) |frame, index| {
++            if (frame.isPending()) {
++                result = .none;
++                break;
++            }
++            if (frame.gap_ms != 0) {
++                result = if (result == .none) .{ .one = @intCast(index) } else .multiple;
++            }
++        }
++        self.playable = result;
++        return result;
+     }
+
+     /// The sum of all frame gaps. An animation with a zero duration
+--- a/src/terminal/kitty/graphics_exec.zig
++++ b/src/terminal/kitty/graphics_exec.zig
+@@ -712,6 +712,8 @@
+             result.message = "ENOMEM: out of memory";
+             return result;
+         };
++
++        anim.playable = null;
+
+         // A new frame never changes the displayed frame (playback
+         // reaches it later), but the storage content changed.
+--- a/src/terminal/c/kitty_graphics.zig
++++ b/src/terminal/c/kitty_graphics.zig
+@@ -222,6 +222,17 @@
+     now_ms: u64,
+     next_ms: ?*u64,
+ ) callconv(lib.calling_conv) Result {
++    return gmux_animation_tick(graphics_, now_ms, next_ms, null, null, null);
++}
++
++pub fn gmux_animation_tick(
++    graphics_: ?KittyGraphics,
++    now_ms: u64,
++    next_ms: ?*u64,
++    next_image: ?*const fn (?*anyopaque) callconv(.c) u32,
++    changed: ?*const fn (?*anyopaque, u32) callconv(.c) void,
++    userdata: ?*anyopaque,
++) callconv(lib.calling_conv) Result {
+     if (comptime !lib.feature(.kitty_graphics)) return .unsupported;
+
+     const out = next_ms orelse return .invalid_value;
+@@ -230,9 +241,10 @@
+     // The tick needs an Io only to hand out new generation numbers.
+     // The storage handle doesn't carry one, but TinyIo has no state,
+     // so a fresh one works just as well as the terminal's.
+-    const delay = storage.animationTick(
++    const delay = storage.animationTickVisible(
+         terminal_c.Io.init.io(),
+         now_ms,
++        if (next_image) |next| .{ .next = next, .changed = changed, .userdata = userdata } else null,
+     ) orelse return .no_value;
+     // The Zig tick returns a delay. The C API returns the absolute
+     // time instead, so callers don't have to remember when they
+--- a/src/terminal/c/main.zig
++++ b/src/terminal/c/main.zig
+@@ -16,6 +16,7 @@
+ pub const kitty_graphics = @import("kitty_graphics.zig");
+ pub const kitty_graphics_get = kitty_graphics.get;
+ pub const kitty_graphics_animation_tick = kitty_graphics.animation_tick;
++pub const kitty_graphics_gmux_animation_tick = kitty_graphics.gmux_animation_tick;
+ pub const kitty_graphics_image = kitty_graphics.image_get_handle;
+ pub const kitty_graphics_image_get = kitty_graphics.image_get;
+ pub const kitty_graphics_image_get_multi = kitty_graphics.image_get_multi;
+--- a/src/lib_vt.zig
++++ b/src/lib_vt.zig
+@@ -380,6 +380,7 @@
+         @export(&c.snapshot_decoder_decode, .{ .name = "ghostty_snapshot_decoder_decode" });
+         @export(&c.kitty_graphics_get, .{ .name = "ghostty_kitty_graphics_get" });
+         @export(&c.kitty_graphics_animation_tick, .{ .name = "ghostty_kitty_graphics_animation_tick" });
++        @export(&c.kitty_graphics_gmux_animation_tick, .{ .name = "ghostty_kitty_graphics_gmux_animation_tick" });
+         @export(&c.kitty_graphics_image, .{ .name = "ghostty_kitty_graphics_image" });
+         @export(&c.kitty_graphics_image_get, .{ .name = "ghostty_kitty_graphics_image_get" });
+         @export(&c.kitty_graphics_image_get_multi, .{ .name = "ghostty_kitty_graphics_image_get_multi" });
+--- a/src/terminal/kitty/graphics_image.zig
++++ b/src/terminal/kitty/graphics_image.zig
+@@ -64,11 +64,9 @@
+         /// protocol's requirement that chunks repeat a=f.
+         cmd: command.AnimationFrameLoading,
+
+-        /// The generation of the target image when the load began.
+-        /// A different generation at completion means the image was
+-        /// replaced or evicted mid-transmission and the frame must be
+-        /// discarded rather than composed onto the wrong image.
+-        image_generation: u64,
++        /// The transmission that created the target image. Playback can
++        /// change its rendered generation while the frame is loading.
++        image_transmission: u64,
+     };
+
+     /// The limits of the Kitty Graphics protocol we should allow.
+--- a/src/terminal/kitty/graphics_exec.zig
++++ b/src/terminal/kitty/graphics_exec.zig
+@@ -536,7 +536,7 @@
+     };
+     loading.frame = .{
+         .cmd = f,
+-        .image_generation = img.generation,
++        .image_transmission = img.transmission,
+     };
+     loading.response.id = img.id;
+
+@@ -577,7 +577,7 @@
+
+     // Re-resolve the image: it may have been deleted, evicted, or
+     // replaced while the frame data was being transmitted. The saved
+-    // generation pins the exact image the load started against.
++    // transmission identifies that image for its entire lifetime.
+     var img = storage.imagePtrByIdOrNumber(
+         loading.image.id,
+         loading.image.number,
+@@ -585,7 +585,7 @@
+         result.message = "ENOENT: image not found";
+         return result;
+     };
+-    if (img.generation != loading.frame.?.image_generation) {
++    if (img.transmission != loading.frame.?.image_transmission) {
+         result.message = "ENOENT: image not found";
+         return result;
+     }
+--- a/src/terminal/snapshot/kitty.zig
++++ b/src/terminal/snapshot/kitty.zig
+@@ -1799,12 +1799,12 @@
+     errdefer loading.deinit(alloc);
+
+     // A frame load completes only against the image it started on, which
+-    // is identified by its generation. Stamps are process-local, so use
++    // is identified by its transmission. Stamps are process-local, so use
+     // the restored image's fresh one.
+     if (frame) |f| loading.frame = .{
+         .cmd = f,
+-        .image_generation = if (storage.imagePtrByIdOrNumber(id, number)) |img|
+-            img.generation
++        .image_transmission = if (storage.imagePtrByIdOrNumber(id, number)) |img|
++            img.transmission
+         else
+             0,
+     };

@@ -251,6 +251,7 @@ fn outgoing_capacity_is_shared_and_failed_or_canceled_work_releases_it() {
                 pending_bytes: Arc::new(AtomicUsize::new(0)),
                 socket: socket.into(),
                 clipboard_epochs: Default::default(),
+                pastes: Default::default(),
             },
             queue,
             peer,
@@ -289,6 +290,7 @@ fn bulk_input_leaves_queue_slots_for_keys_and_control() {
         pending_bytes: Arc::new(AtomicUsize::new(0)),
         socket: socket.into(),
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
     };
     for _ in 0..14 {
         connection
@@ -348,6 +350,7 @@ fn paste_queue_limits_count_bytes_and_failed_enqueues_release_the_reservation() 
     let (commands, mut receiver) = tokio::sync::mpsc::channel(2);
     let connection = Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -393,6 +396,7 @@ fn aborting_a_blocked_write_releases_in_flight_and_queued_byte_reservations() {
     let (commands, mut queue) = tokio::sync::mpsc::channel(2);
     let connection = Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -410,6 +414,7 @@ fn aborting_a_blocked_write_releases_in_flight_and_queued_byte_reservations() {
         write_commands(
             writer,
             &mut queue,
+            watch::Sender::new(incoming::ImageProgress::default()).subscribe(),
             &gmux_platform::unix::ipc::Wake::new().unwrap(),
             HEARTBEAT_INTERVAL,
             RESPONSE_TIMEOUT,
@@ -441,6 +446,7 @@ fn oversized_commands_fail_before_enqueue_and_leave_later_input_usable() {
     let (commands, mut receiver) = tokio::sync::mpsc::channel(2);
     let connection = Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -478,6 +484,7 @@ fn ordinary_commands_share_the_outgoing_byte_budget_with_pastes() {
     let (commands, mut receiver) = tokio::sync::mpsc::channel(16);
     let connection = Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),

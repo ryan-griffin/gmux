@@ -21,6 +21,56 @@ changes. On Cairo it also caches up to 2 MiB of glyph textures per renderer.
 A pane can hold 512 KiB of decoded outlines, with up to 64 KiB of points
 per glyph. Registrations may be replaced or cleared to free space.
 
+## Kitty graphics
+
+The GTK terminal supports [Kitty graphics](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
+over direct PTY transfers, including chunked RGB, RGBA and PNG data, zlib
+compression, animations, and Unicode and relative placements. Use
+`kitten icat --transfer-mode=stream image.png` to display an image. GTK renders
+the PNG samples from the daemon's Wuffs decoder as sRGB.
+
+The daemon accepts inline data from local or remote shells. Start it with
+`GMUX_KITTY_LOCAL_TRANSFERS=1 gmux serve --background` to also accept file,
+temporary-file, and POSIX shared-memory transfers. libghostty accepts temporary
+files marked `tty-graphics-protocol` under `TMPDIR`, `/tmp`, or `/dev/shm`.
+With this setting, pane output can ask the daemon to read files and consume
+temporary files and shared-memory objects on its host. The sending application
+and daemon need access to the same transfer files or shared-memory objects.
+Give each transfer its own name and leave it in place until the daemon has
+processed the request. Temporary-file and shared-memory cleanup unlinks by name.
+The daemon reads these inputs on two workers. Each read pauses output from its
+own PTY until it finishes or times out after 30 seconds. If both workers are
+occupied, the terminal returns an image transfer error. Viewers receive the
+resulting images through their usual graphics stream.
+
+The GTK frontend reports pane and cell sizes in device pixels. Native-size
+placements use one device pixel per source pixel at any display scale.
+Fractional cell metrics are used for clipping and SGR pixel mouse reports.
+
+Images follow their placements when scrolling and switching screens. An explicit
+row and column box fits the source aspect ratio. When margins clip an image,
+the terminal keeps its column span and surviving rows across font changes
+and restart. Each viewer projects the original image using its cell metrics
+and clips it to the surviving rows. Animations advance while visible in a
+subscribed viewport. During synchronized output, resizing an existing viewport
+can expose more of its frozen frame. Placement sizing uses the captured cell
+metrics until the hold ends. A new viewport waits for a complete frame when it
+joins a hold with image placements.
+Cached scroll previews show text until the daemon sends the requested viewport.
+Text and viewport sizing can update while an image transfer is in flight.
+New image placements become visible once their pixels arrive.
+Each screen can retain 32 MiB of pixels, enough for a 3840×2160 RGBA frame,
+along with up to 4,096 images, 4,096 placements, and
+32,768 additional animation frames. When images exceed the pixel or image count
+limit, unused images are evicted first. The daemon shares a 256 MiB retained
+pixel budget across all screens and makes room within the requesting screen.
+Each transfer can buffer or inflate up
+to 34 MiB. Each viewport draws up to 4,096 regions, giving fixed and
+relative placements priority over Unicode placeholder runs. A frontend receives
+pixel data only when a visible image generation is absent from its previous
+viewport. The GTK renderer reuses textures for retained generations and draws
+placements at their protocol layer and z-index.
+
 ## Implementation
 
 `crates/gtk/src/renderer.rs` retains row nodes and shapes text through Pango. Compatible

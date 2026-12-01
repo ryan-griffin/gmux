@@ -7,7 +7,7 @@ connections and GTK windows. These limits are internal defaults.
 
 | Storage | Process allowance | Local ceiling |
 | --- | --- | --- |
-| Incoming packets, including decode reservations | 128 MiB | 64 MiB and 64 packets queued per stream |
+| Incoming packets, including decode reservations | 140 MiB | 64 MiB of queued records and 64 packets per stream. Image pixels use the shared image pool. |
 | Scroll prediction rows and displayed prediction copies | 32 MiB | 2 MiB and 512 cached rows per pane view |
 | Outgoing bulk input and clipboard replies | 32 MiB | 8 MiB of queued/in-flight payload per connection |
 | Small outgoing commands, including keys and clipboard read chunks | 4 MiB | 64 KiB of additional payload headroom per connection |
@@ -21,18 +21,21 @@ commands when bulk work fills the queue. Outgoing admission failures are reporte
 to the caller; accepted commands retain their order and reservations through the
 socket write. Input cannot bypass an earlier paste on the same stream.
 
-Protocol 46 records start with five little-endian u32 values: the remaining
+Stream records start with five little-endian u32 values: the remaining
 wire length, JSON header length, record kind, JSON decode allowance, and cell
 count. Kinds distinguish pane updates, execution snapshots, Git metadata, clipboard
-writes/clears, clipboard reads, and window resize requests.
+writes/clears, clipboard reads, window resize requests, image offers, image
+starts, and image chunks.
 A four-byte zero remains a heartbeat acknowledgement and needs no reservation.
 Readers validate the fixed framing before allocating the header. JSON headers
-are limited to 16 MiB, clipboard headers to 16 KiB, and window resize headers
-to 256 bytes. Complete records are limited to
-64 MiB on the wire and 64 MiB of decode credit.
+are limited to 16 MiB, image start headers to 256 KiB, clipboard headers to
+16 KiB, and window resize headers to 256 bytes. Complete records are limited
+to 64 MiB on the wire. Pane records have up to 96 MiB of decode credit for large
+viewports with text and search highlights. Image start records have up to
+36 MiB, including pixel capacity. Other records have up to 64 MiB.
 
 Admission charges each record for its validated JSON allowance, cell vector,
-overflow text and Arc counters, binary clipboard payload, and queue transfer
+overflow text and Arc counters, binary clipboard and image payloads, and queue transfer
 storage. Encoded length alone does not bound decoded storage. Before typed JSON
 parsing, an allocation-free scan checks a conservative bound for the current
 stream payload schemas. It charges encoded strings, escape scratch, typed
@@ -46,8 +49,9 @@ Cell counts must match validated viewport rows before cell allocation. Changes
 to payload types must preserve or revise the allocation-bound audit in
 `crates/protocol/src/transport/record.rs`.
 
-The process allowance has two independent FIFO pools. Records needing at most
-64 KiB use an 8 MiB pool; larger records use a 120 MiB pool. Bulk readers waiting
+The process allowance has three independent FIFO pools. Image transfers use
+36 MiB. Other records needing at most 64 KiB use an 8 MiB pool, and larger
+records use a 96 MiB pool. Bulk readers waiting
 for credit, slow bulk payloads, and paused bulk consumers cannot block small
 record admission. Exhausting the small pool still backpressures small readers.
 The reservation keeps its original pool when it shrinks, so transferring a bulk
@@ -71,6 +75,31 @@ admission waiters. Cancellation and deadlines release queued and in-flight
 reservations; a running blocking worker keeps its reservation until its work and
 result are destroyed. Blocking JSON parsing cannot be interrupted once started.
 
+A transfer reserves pixel capacity from the image pool before it starts.
+Pending offers leave the stream available for ordinary records. Image chunks fill the
+reserved buffers directly. The following pane update reserves its own decode
+allowance. Both reservations stay with the viewport while it is queued.
+The client's viewports retain up to 32 MiB of source pixels per pane and
+128 MiB across connections. A pane that reaches the shared limit keeps serving
+text and retries graphics when resubscribed. Unsubscribing releases its source
+pixel reservation. GTK caches up to 10 MB of cropped texture data per renderer.
+When that cache fills, it draws from the original texture and shares
+one-pixel edge strips across crops. Distinct column strips can copy at most the
+size of the retained source pixels. GTK drops image textures when the pane
+unmaps. The daemon allows up to eight unacknowledged 32 KiB image chunks per
+connection. It schedules regular records between chunks and gives images a
+corresponding share of bytes when both have data ready.
+Each frontend queues one image transfer at a time. Viewport text can advance
+while pixels are in flight. Placements reference only completed pixels.
+The daemon shares up to 128 MiB of staging
+storage for pixels captured at synchronized-output boundaries. Native screens
+share a 256 MiB retained pixel budget, with a 32 MiB limit per screen.
+They also share a limit of 262,144 additional animation frames. At most
+two opt-in filesystem media requests can retain transfer buffers at once.
+A timed-out request releases its pane. Its slot remains occupied until the
+filesystem call returns.
+Unfinished inline commands and chunked uploads share a separate 128 MiB pool.
+
 The prediction pool evicts whole row caches from unfocused windows first, then
 least recently used caches at the same priority. Hidden tabs release their rows
 and displayed predictions immediately. A displayed prediction remains reserved
@@ -88,7 +117,8 @@ These allowances are not an RSS cap. They exclude allocator bookkeeping and
 retained allocator arenas, queue bookkeeping, each socket reader's 8 KiB buffer,
 canonical per-view viewport/state snapshots, UI-owned clipboard contents, and kernel socket buffers. Decode credit covers JSON input
 and scratch while a record is processing. An admitted record has a 30 second
-decode/read deadline. Waiting for admission or queue space suspends the reader;
+decode/read deadline, plus time for image payloads at 128 KiB/s. Waiting for
+admission or queue space suspends the reader;
 writers and heartbeats continue independently. Deadlines can cancel a worker's
 caller but do not interrupt a running parse. The bound limits that parse's input,
 nesting, and storage. Admission limits are conservative and can reject records
@@ -116,12 +146,13 @@ authenticated TCP streams serviced directly by its frontend loop:
 
 | Resource | Daemon allowance | Per-stream ceiling |
 | --- | --- | --- |
-| Retained encoded output buffer capacity | 128 MiB | 64 MiB |
+| Queued output buffers and image pixels | 128 MiB | 64 MiB of unsent records plus one image transfer |
 | Optional sent-screen snapshots for delta generation | 32 MiB | Shared allowance |
 | Admitted frontend streams, including unattached peers | 64 | One slot |
 
 Output accounting charges allocated capacity, including consumed prefixes and
-spare space. A drained buffer retains at most 256 KiB for reuse. Larger drained
+spare space. Streams referencing the same image generation share its pixel
+allocation. A drained buffer retains at most 256 KiB for reuse. Larger drained
 buffers release their allocation. On aggregate exhaustion, the daemon first
 releases idle output allocations, then disconnects the stream with the largest
 unsent backlog. Capacity breaks ties. Local and remote streams use the same

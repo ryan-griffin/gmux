@@ -10,14 +10,15 @@ pub(crate) const MAX_PANE_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_PANES: usize = 128;
 const MAGIC: &[u8; 8] = b"GMUXSNP\0";
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 const SOURCE: &str = env!("GMUX_GHOSTTY_REVISION");
-const HEADER: usize = 8 + 4 + 40 + 8 + 8 + 2 + 2 + 4 + 4;
+const HEADER: usize = 8 + 4 + 40 + 8 + 8 + 2 + 2 + 4 + 4 + 4 + 4;
 
 pub(crate) struct PaneCheckpoint {
     pub(crate) snapshot: Vec<u8>,
     pub(crate) pixel_size: (u16, u16),
     pub(crate) cell_size: (u32, u32),
+    pub(crate) cell_subpixels: Option<[u32; 2]>,
 }
 
 pub(crate) struct Checkpoint {
@@ -144,6 +145,9 @@ fn header(id: u64, pane: &PaneCheckpoint) -> anyhow::Result<[u8; HEADER]> {
     header[70..72].copy_from_slice(&pane.pixel_size.1.to_le_bytes());
     header[72..76].copy_from_slice(&pane.cell_size.0.to_le_bytes());
     header[76..80].copy_from_slice(&pane.cell_size.1.to_le_bytes());
+    let [width, height] = pane.cell_subpixels.unwrap_or_default();
+    header[80..84].copy_from_slice(&width.to_le_bytes());
+    header[84..88].copy_from_slice(&height.to_le_bytes());
     Ok(header)
 }
 fn payload_len(id: u64, header: &[u8], max_bytes: usize) -> anyhow::Result<usize> {
@@ -208,6 +212,10 @@ fn load_at(id: u64, name: &str, path: &Path, max_bytes: usize) -> anyhow::Result
     bytes.resize(len, 0);
     file.read_exact(&mut bytes)?;
     anyhow::ensure!(file.read(&mut [0])? == 0, "Trailing snapshot bytes");
+    let cell_subpixels = [
+        u32::from_le_bytes(header[80..84].try_into()?),
+        u32::from_le_bytes(header[84..88].try_into()?),
+    ];
     Ok(PaneCheckpoint {
         snapshot: bytes,
         pixel_size: (
@@ -218,6 +226,7 @@ fn load_at(id: u64, name: &str, path: &Path, max_bytes: usize) -> anyhow::Result
             u32::from_le_bytes(header[72..76].try_into()?),
             u32::from_le_bytes(header[76..80].try_into()?),
         ),
+        cell_subpixels: (!cell_subpixels.contains(&0)).then_some(cell_subpixels),
     })
 }
 
@@ -321,6 +330,7 @@ mod tests {
             snapshot,
             pixel_size: (341, 205),
             cell_size: (120_000_000, 400_000_000),
+            cell_subpixels: Some([819_200, 1_064_960]),
         }
     }
 
@@ -351,6 +361,7 @@ mod tests {
                             assert!(pane.snapshot.len() == 1 && pane.snapshot[0] < 4);
                             assert_eq!(pane.pixel_size, (341, 205));
                             assert_eq!(pane.cell_size, (120_000_000, 400_000_000));
+                            assert_eq!(pane.cell_subpixels, Some([819_200, 1_064_960]));
                             Ok(())
                         })
                         .unwrap();

@@ -136,8 +136,9 @@ identities. Gmux does not remember approvals, prefetch clipboard content, or sav
 requests, grants, or clipboard bytes. History checkpoints omit unfinished parser
 input as well, so partial clipboard control strings are never saved. Deny
 suppresses unsolicited data reads from the pane for 30 seconds. A genuine user
-paste still authorizes its one-use follow-up. Requests expire
-after 15 seconds without an answer; content transfer has a five-second deadline.
+paste still authorizes its one-use follow-up. GTK allows 15 seconds to answer a
+request and five seconds to read its content. The daemon adds up to 30 seconds
+for request delivery while an image offer or transfer is pending.
 
 A targets-only Kitty request is allowed without a content prompt. A request for
 both targets and data still requires permission. Target discovery reads format
@@ -155,13 +156,15 @@ password. The application's follow-up data read needs no additional prompt while
 its five-second paste authorization remains valid. A targets listing preserves
 that authorization. A clipboard change, a new paste, detach, recipient change,
 or pane exit revokes it. The authorization belongs to that pane, window,
-destination, connection, and clipboard generation. GTK independently checks its
-own recent paste gesture before honoring a daemon's grant. Scripted paste, CLI input, IME input,
-and program-supplied names or passwords do not create user-paste authorization.
-Ordinary text paste continues to use native terminal-mode handling. A deliberate
-paste supersedes unanswered clipboard work in its window, including consent
-pending in another split pane. A response already encoding finishes its ordered
-PTY-input transaction.
+destination, connection, and clipboard generation. The client library checks
+that a daemon grant matches a recent local paste. GTK owns desktop clipboard
+access and consent. Scripted paste, CLI input, IME input, and program-supplied
+names or passwords do not create user-paste authorization.
+The frontend allows up to 30 seconds for delivery of the matching daemon
+event. Ordinary text paste uses the same allowance for the reply and applies
+native terminal-mode handling. A deliberate paste supersedes unanswered
+clipboard work in its window, including consent pending in another split pane.
+A response already encoding finishes its ordered PTY-input transaction.
 
 A pending read pauses only its pane's output. The daemon continues polling other
 PTYs and serving windows. GTK obtains permission and reads clipboard streams

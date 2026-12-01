@@ -7,7 +7,8 @@ use gmux_protocol::{
     session::{ScreenSnapshot, SessionUpdate},
     theme::Theme,
     transport::{
-        self, KeyAction, KeyLayout, Metadata, Packet, PasteOptions, StreamCommand, StreamRequest,
+        self, KeyAction, KeyLayout, Metadata, Packet, PasteOptions, RESPONSE_TIMEOUT,
+        StreamCommand, StreamRequest,
     },
 };
 #[cfg(test)]
@@ -24,14 +25,16 @@ use std::{
     },
     time::{Duration, Instant},
 };
+mod images;
+mod paste;
 mod viewport;
 use viewport::Viewport;
 
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::watch;
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default for tests that do not report a display interval.
 #[cfg(test)]
 const SCROLL_CADENCE: Duration = transport::DEFAULT_FRAME_INTERVAL;
@@ -95,6 +98,7 @@ struct Connection {
     pending_bytes: Arc<AtomicUsize>,
     socket: ipc::Stream,
     clipboard_epochs: [ValueCell<u64>; 2],
+    pastes: paste::Pastes,
 }
 struct Queued {
     outgoing: Outgoing,
@@ -277,6 +281,7 @@ impl Connection {
     ) -> anyhow::Result<()> {
         // Every pane in a window reports through this connection. Serialize a
         // generation once, and allow retries if the outgoing queue was full.
+        self.pastes.changed(destination, epoch);
         let sent = &self.clipboard_epochs[destination as usize];
         if sent.get() == epoch {
             return Ok(());
@@ -410,6 +415,7 @@ impl Drop for Connection {
 }
 
 pub struct SessionManager {
+    pub(crate) graphics: bool,
     endpoint: ipc::Endpoint,
     daemon: gmux_protocol::model::DaemonId,
     connection: Rc<Connection>,
@@ -441,12 +447,20 @@ async fn read_packets(
 ) -> anyhow::Result<()> {
     use tokio::io::AsyncReadExt;
     let mut reader = tokio::io::BufReader::new(reader);
+    let mut chunks_received = 0;
+    let mut image_id = 0;
+    let mut offer: Option<images::Admission> = None;
+    let mut staged: Option<images::Transfer> = None;
     loop {
         // Read the fixed prefix before admission. Idle/partial prefixes and
         // heartbeat acknowledgements need no allocation or decode reservation.
         // BufReader retains at most its fixed 8 KiB outside the packet budget.
         let mut prefix = [0; 4];
-        runtime::deadline(Instant::now() + timeout, async {
+        let record_deadline = Instant::now() + timeout;
+        let deadline = staged
+            .as_ref()
+            .map_or(record_deadline, |stage| record_deadline.min(stage.deadline));
+        runtime::deadline(deadline, async {
             reader.read_exact(&mut prefix).await?;
             Ok(())
         })
@@ -454,7 +468,6 @@ async fn read_packets(
         if transport::Record::is_heartbeat(prefix)? {
             continue;
         }
-        let deadline = Instant::now() + timeout;
         let mut framing = [0; transport::RECORD_PREFIX_BYTES];
         framing[..4].copy_from_slice(&prefix);
         runtime::deadline(deadline, async {
@@ -463,8 +476,48 @@ async fn read_packets(
         })
         .await?;
         let record = transport::Record::decode(framing)?;
-        let reservation = sender.reserve_decode(record.decode_bytes()).await?;
-        let (packet, reservation, retained) = runtime::deadline(Instant::now() + timeout, async {
+        if let Some(bytes) = record.image_chunk_size() {
+            let staged_transfer = staged
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("Unexpected image chunk"))?;
+            runtime::deadline(deadline, staged_transfer.read_chunk(&mut reader, bytes)).await?;
+            chunks_received += 1;
+            sender.finish_image_chunk(chunks_received);
+            continue;
+        }
+        // Regular records share the stream and retain their own timeout.
+        if let Some(stage) = &mut staged {
+            stage.deadline += transport::image_transfer_allowance(record.wire_size());
+        }
+        let deadline = staged
+            .as_ref()
+            .map_or(record_deadline, |stage| record_deadline.min(stage.deadline));
+        let streaming = record.kind() == transport::RecordKind::ImageStart;
+        anyhow::ensure!(
+            !streaming || staged.is_none(),
+            "Overlapping streamed viewports"
+        );
+        let admission = async {
+            let bytes = record.decode_bytes();
+            Ok(if streaming {
+                offer
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("Missing terminal image offer"))?
+                    .take(bytes)?
+            } else {
+                sender.reserve_decode(bytes).await?
+            })
+        };
+        let reservation = if staged.is_some() {
+            runtime::deadline(deadline, admission).await?
+        } else {
+            admission.await?
+        };
+        let deadline = staged.as_ref().map_or_else(
+            || Instant::now() + timeout,
+            |stage| deadline.min(stage.deadline),
+        );
+        let (header, reservation) = runtime::deadline(deadline, async {
             // read_buf initializes only bytes received. Avoid clearing large
             // header allocations immediately before the socket overwrites them.
             let mut bytes = Vec::with_capacity(record.header_size());
@@ -486,8 +539,12 @@ async fn read_packets(
             } else {
                 (record.parse_header(&bytes), reservation)
             };
+            Ok((decoded?, reservation))
+        })
+        .await?;
+        let (mut packet, reservation, retained) = runtime::deadline(deadline, async {
             let packet =
-                Packet::read_body_async(&mut (&mut reader).compat(), record, decoded?).await?;
+                Packet::read_body_async(&mut (&mut reader).compat(), record, header).await?;
             let (result, packet, reservation) = if record.decode_bytes() > 64 * 1024 {
                 runtime::blocking(move || (record.validate_packet(&packet), packet, reservation))
                     .await
@@ -497,7 +554,57 @@ async fn read_packets(
             Ok((packet, reservation, result?))
         })
         .await?;
-        sender.send_decoded(packet, reservation, retained).await?;
+        if let Packet::ImageOffer(next) = packet {
+            anyhow::ensure!(
+                offer.is_none() && staged.is_none(),
+                "Overlapping terminal image offers"
+            );
+            anyhow::ensure!(
+                next.id == image_id + 1,
+                "Invalid terminal image offer sequence"
+            );
+            image_id = next.id;
+            offer = Some(images::Admission::new(next, sender));
+            continue;
+        }
+        if let Packet::ImageStart(start) = packet {
+            let bytes = start.payload_len()?;
+            staged = Some(images::Transfer::new(
+                start,
+                reservation,
+                retained,
+                bytes,
+                timeout,
+            ));
+            continue;
+        }
+        if let Packet::ImageDiscard(discard) = packet {
+            anyhow::ensure!(
+                discard.id == image_id && (offer.is_some() || staged.is_some()),
+                "Invalid image discard"
+            );
+            offer = None;
+            staged = None;
+            continue;
+        }
+        let images = match &mut packet {
+            Packet::Pane(update)
+                if update
+                    .header
+                    .graphics
+                    .as_ref()
+                    .is_some_and(|g| !g.images.is_empty()) =>
+            {
+                let transfer = staged
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("Missing terminal image transfer"))?;
+                Some(transfer.finish(update)?)
+            }
+            _ => None,
+        };
+        sender
+            .send_decoded(packet, reservation, images, retained)
+            .await?;
         wake.notify();
     }
 }
@@ -505,18 +612,19 @@ async fn read_packets(
 async fn write_commands(
     mut writer: impl AsyncWrite + Unpin,
     queue: &mut tokio::sync::mpsc::Receiver<Queued>,
+    mut images: watch::Receiver<incoming::ImageProgress>,
     wake: &gmux_platform::unix::ipc::Wake,
     interval: Duration,
     timeout: Duration,
 ) -> anyhow::Result<()> {
     let mut heartbeat = Heartbeat::new(interval);
+    let mut last_images = incoming::ImageProgress::default();
     loop {
-        match tokio::time::timeout(heartbeat.remaining(), queue.recv()).await {
-            Ok(None) => return Ok(()),
-            Ok(Some(Queued {
-                outgoing,
-                reservation,
-            })) => {
+        tokio::select! {
+            command = queue.recv() => {
+                let Some(Queued { outgoing, reservation }) = command else {
+                    return Ok(());
+                };
                 runtime::deadline(
                     Instant::now() + timeout,
                     outgoing.write_async(&mut writer, &mut heartbeat),
@@ -525,8 +633,27 @@ async fn write_commands(
                 drop(reservation);
                 wake.notify();
             }
-            Err(_) => {
-                runtime::deadline(Instant::now() + timeout, heartbeat.check(&mut writer)).await?
+            Ok(()) = images.changed() => {
+                let progress = *images.borrow_and_update();
+                runtime::deadline(Instant::now() + timeout, async {
+                    if progress.received != last_images.received {
+                        write_command(
+                            &mut writer,
+                            &StreamRequest::connection(StreamCommand::ImagesReceived { through: progress.received }),
+                        ).await?;
+                    }
+                    if progress.ready != last_images.ready {
+                        write_command(
+                            &mut writer,
+                            &StreamRequest::connection(StreamCommand::ImagesReady { id: progress.ready }),
+                        ).await?;
+                    }
+                    heartbeat.check(&mut writer).await
+                }).await?;
+                last_images = progress;
+            }
+            () = tokio::time::sleep(heartbeat.remaining()) => {
+                runtime::deadline(Instant::now() + timeout, heartbeat.check(&mut writer)).await?;
             }
         }
     }
@@ -536,8 +663,17 @@ impl SessionManager {
     /// Connect to an existing daemon without starting a local process or reading
     /// its execution files. Remote tunnels can supply their own endpoint.
     pub fn connect_at(
+        endpoint: ipc::Endpoint,
+        wake: gmux_platform::unix::ipc::Wake,
+    ) -> anyhow::Result<Self> {
+        Self::connect_at_with_graphics(endpoint, wake, true)
+    }
+
+    /// Connect to an existing daemon with control over image delivery.
+    pub fn connect_at_with_graphics(
         mut endpoint: ipc::Endpoint,
         wake: gmux_platform::unix::ipc::Wake,
+        graphics: bool,
     ) -> anyhow::Result<Self> {
         let hello = endpoint.call(InternalRequest::<u64, u64>::Hello)?;
         anyhow::ensure!(
@@ -547,7 +683,7 @@ impl SessionManager {
         let daemon = serde_json::from_value(hello["daemon"].clone())?;
         endpoint.pin(daemon);
         let socket = endpoint.connect_stream()?;
-        Self::from_stream(endpoint, wake, daemon, socket)
+        Self::from_stream_with_graphics(endpoint, wake, daemon, socket, graphics)
     }
     pub fn endpoint(&self) -> &ipc::Endpoint {
         &self.endpoint
@@ -558,13 +694,25 @@ impl SessionManager {
         daemon: gmux_protocol::model::DaemonId,
         socket: impl Into<ipc::Stream>,
     ) -> anyhow::Result<Self> {
+        Self::from_stream_with_graphics(endpoint, wake, daemon, socket, true)
+    }
+
+    /// Attach a viewport consumer with or without image delivery.
+    pub fn from_stream_with_graphics(
+        endpoint: ipc::Endpoint,
+        wake: gmux_platform::unix::ipc::Wake,
+        daemon: gmux_protocol::model::DaemonId,
+        socket: impl Into<ipc::Stream>,
+        graphics: bool,
+    ) -> anyhow::Result<Self> {
         let mut socket = socket.into();
-        Self::attach_stream(&mut socket, daemon)?;
-        Self::from_attached_stream(endpoint, wake, daemon, socket)
+        Self::attach_stream(&mut socket, daemon, graphics)?;
+        Self::from_attached_stream(endpoint, wake, daemon, socket, graphics)
     }
     pub(crate) fn attach_stream(
         socket: &mut ipc::Stream,
         daemon: gmux_protocol::model::DaemonId,
+        graphics: bool,
     ) -> anyhow::Result<()> {
         runtime::block_on(async {
             let mut socket = crate::io::Socket::from_std(socket.try_clone()?)?;
@@ -576,6 +724,7 @@ impl SessionManager {
                         version: transport::VERSION,
                         daemon,
                         remote: false,
+                        graphics,
                     }),
                 ),
             )
@@ -590,15 +739,18 @@ impl SessionManager {
         wake: gmux_platform::unix::ipc::Wake,
         daemon: gmux_protocol::model::DaemonId,
         socket: ipc::Stream,
+        graphics: bool,
     ) -> anyhow::Result<Self> {
-        Self::with_heartbeat(
+        let mut manager = Self::with_heartbeat(
             endpoint,
             wake,
             daemon,
             socket,
             HEARTBEAT_INTERVAL,
             RESPONSE_TIMEOUT,
-        )
+        )?;
+        manager.graphics = graphics;
+        Ok(manager)
     }
     fn with_heartbeat(
         endpoint: ipc::Endpoint,
@@ -612,6 +764,7 @@ impl SessionManager {
         let (commands, mut queue) = tokio::sync::mpsc::channel::<Queued>(128);
         let pending_bytes = Arc::new(AtomicUsize::new(0));
         let (sender, receiver) = incoming::channel(incoming::MAX_BYTES, 64);
+        let images = sender.image_progress();
         let task_wake = wake.clone();
         let task = runtime::spawn(async move {
             let result = async {
@@ -620,7 +773,7 @@ impl SessionManager {
                     let (reader, writer) = socket.split();
                     tokio::select! {
                         result = read_packets(reader, &sender, &task_wake, timeout) => result,
-                        result = write_commands(writer, &mut queue, &task_wake, interval, timeout) => result,
+                        result = write_commands(writer, &mut queue, images, &task_wake, interval, timeout) => result,
                     }
                 };
                 // Cached views can retain the UI's descriptor after a failure.
@@ -642,10 +795,12 @@ impl SessionManager {
             }
         });
         Ok(Self {
+            graphics: true,
             endpoint,
             daemon,
             connection: Rc::new(Connection {
                 clipboard_epochs: Default::default(),
+                pastes: Default::default(),
                 commands,
                 task: Some(task.abort_handle()),
                 pending_bytes,
@@ -757,6 +912,7 @@ impl SessionManager {
         if self.visible != ids {
             for (id, session) in &self.sessions {
                 if !ids.contains(id) {
+                    self.connection.pastes.revoke(*id);
                     session.borrow_mut().viewport.clear_cache();
                 }
             }
@@ -796,6 +952,11 @@ impl SessionManager {
                     panes: self.visible.clone(),
                 }))?;
             self.subscription_pending = false;
+            for (id, session) in &self.sessions {
+                if !self.visible.contains(id) {
+                    session.borrow_mut().viewport.suspend_graphics();
+                }
+            }
         }
         if self.git_subscription_pending {
             self.connection
@@ -902,6 +1063,28 @@ impl SessionManager {
                             continue;
                         }
                         Packet::ClipboardRead(read) => {
+                            if !self.connection.pastes.accept(
+                                read.pane,
+                                &read.event,
+                                Instant::now(),
+                            ) {
+                                if let gmux_protocol::clipboard::ReadEvent::Request { request } =
+                                    read.event
+                                    && let Some(session) = self.sessions.get(&read.pane)
+                                {
+                                    let _ = session.borrow().clipboard_reply(
+                                        gmux_protocol::clipboard::ReadResult {
+                                            id: request.id,
+                                            status: gmux_protocol::clipboard::ReadStatus::Denied,
+                                            epoch: 0,
+                                            available: vec![],
+                                            contents: vec![],
+                                        },
+                                        vec![],
+                                    );
+                                }
+                                continue;
+                            }
                             clipboard(gmux_protocol::clipboard::Event::Read {
                                 pane: read.pane,
                                 event: read.event,
@@ -943,6 +1126,20 @@ impl SessionManager {
                                 self.state = Some(state);
                             }
                             continue;
+                        }
+                        Packet::PaneNotifications(notice) => {
+                            updates
+                                .entry(notice.pane)
+                                .or_default()
+                                .notifications
+                                .extend(notice.messages);
+                            continue;
+                        }
+                        Packet::ImageOffer(_)
+                        | Packet::ImageStart(_)
+                        | Packet::ImageChunk(_)
+                        | Packet::ImageDiscard(_) => {
+                            unreachable!("image packets are assembled by the reader")
                         }
                         Packet::Pane(update) => update,
                     };
@@ -1003,8 +1200,11 @@ impl SessionManager {
         self.disconnect_error.as_ref()
     }
     pub fn close(&mut self, id: u64) {
+        self.connection.pastes.revoke(id);
         if let Some(session) = self.sessions.remove(&id) {
-            session.borrow_mut().viewport.clear_cache();
+            let mut session = session.borrow_mut();
+            session.viewport.clear_cache();
+            session.viewport.suspend_graphics();
         }
         self.metadata.remove(&id);
         self.git.remove(&id);
@@ -1016,11 +1216,14 @@ impl SessionManager {
             let mut session = session.borrow_mut();
             session.git = None;
             session.viewport.clear_cache();
+            session.viewport.suspend_graphics();
         }
         self.git.clear();
         self.git_panes.clear();
         self.sessions.clear();
         self.connection.close();
+        self.receiver.close();
+        self.disconnected = true;
     }
 }
 impl Drop for SessionManager {
@@ -1094,9 +1297,55 @@ impl RemoteSession {
     ) -> anyhow::Result<()> {
         self.connection.clipboard_changed(destination, epoch)
     }
-    pub fn clipboard_command(&self, command: StreamCommand) -> anyhow::Result<()> {
+    /// Begin a user-authorized paste from the frontend's current clipboard.
+    pub fn begin_clipboard_paste(
+        &self,
+        destination: gmux_protocol::clipboard::Destination,
+        epoch: u64,
+        mimes: Vec<String>,
+    ) -> anyhow::Result<()> {
+        let pane = self.id();
+        self.connection.pastes.revoke(pane);
+        let serial = self.connection.pastes.next()?;
+        self.connection.send(StreamRequest::pane(
+            pane,
+            StreamCommand::Scroll {
+                delta: 0,
+                bottom: true,
+            },
+        ))?;
+        let now = Instant::now();
+        self.connection.send(StreamRequest::pane(
+            pane,
+            StreamCommand::UserPaste {
+                serial,
+                destination,
+                epoch,
+                mimes,
+            },
+        ))?;
         self.connection
-            .send(StreamRequest::pane(self.id(), command))
+            .pastes
+            .remember(pane, serial, destination, epoch, now);
+        Ok(())
+    }
+    pub fn cancel_clipboard_paste(&self) {
+        self.connection.pastes.revoke(self.id());
+    }
+    pub fn reply_clipboard_paste_text(
+        &self,
+        serial: u64,
+        epoch: u64,
+        text: String,
+    ) -> anyhow::Result<()> {
+        self.connection.send(StreamRequest::pane(
+            self.id(),
+            StreamCommand::UserPasteText {
+                serial,
+                epoch,
+                text,
+            },
+        ))
     }
     pub fn clipboard_reply(
         &self,
@@ -1327,6 +1576,17 @@ impl RemoteSession {
         width: u16,
         height: u16,
     ) -> anyhow::Result<()> {
+        self.resize_with_cell_subpixels((cols, rows), (cw, ch), (width, height), None)
+    }
+
+    /// Set the viewport size and optional 16.16 device-pixel cell metrics.
+    pub fn resize_with_cell_subpixels(
+        &mut self,
+        (cols, rows): (u16, u16),
+        (cw, ch): (u32, u32),
+        (width, height): (u16, u16),
+        cell_subpixels: Option<[u32; 2]>,
+    ) -> anyhow::Result<()> {
         self.command(StreamCommand::Resize {
             cols,
             rows,
@@ -1334,6 +1594,7 @@ impl RemoteSession {
             ch,
             width,
             height,
+            cell_subpixels,
         })?;
         self.viewport.resized(cols, rows);
         Ok(())

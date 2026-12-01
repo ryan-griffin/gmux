@@ -3,7 +3,9 @@ use super::{CELL_PREFIX_BYTES, MAX_PACKET, Packet, PaneHeader, PaneUpdate};
 
 pub const RECORD_PREFIX_BYTES: usize = 20;
 pub(super) const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
+const STANDARD_DECODE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_IMAGE_DECODE_BYTES: usize = crate::graphics::MAX_PIXEL_BYTES + 4 * 1024 * 1024;
+pub const MAX_DECODE_BYTES: usize = 96 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -14,13 +16,21 @@ pub enum RecordKind {
     Git = 4,
     ClipboardRead = 5,
     WindowResize = 6,
+    ImageStart = 7,
+    ImageChunk = 8,
+    ImageOffer = 9,
+    PaneNotifications = 10,
+    ImageDiscard = 11,
 }
 impl RecordKind {
     pub(super) fn header_limit(self) -> usize {
         match self {
             Self::Clipboard | Self::ClipboardRead => crate::clipboard::MAX_HEADER_BYTES,
-            Self::WindowResize => 256,
+            Self::WindowResize | Self::ImageOffer | Self::ImageDiscard => 256,
             Self::Pane | Self::Execution | Self::Git => MAX_HEADER_BYTES,
+            Self::ImageStart => 256 * 1024,
+            Self::PaneNotifications => 6 * super::MAX_NOTIFICATION_BYTES + 1024,
+            Self::ImageChunk => 0,
         }
     }
 }
@@ -70,6 +80,11 @@ impl Record {
             4 => RecordKind::Git,
             5 => RecordKind::ClipboardRead,
             6 => RecordKind::WindowResize,
+            7 => RecordKind::ImageStart,
+            8 => RecordKind::ImageChunk,
+            9 => RecordKind::ImageOffer,
+            10 => RecordKind::PaneNotifications,
+            11 => RecordKind::ImageDiscard,
             _ => anyhow::bail!("Unknown record kind"),
         };
         Self::new(values[0], values[1], kind, values[3], values[4])
@@ -97,8 +112,17 @@ impl Record {
                 && self.header <= self.size - (RECORD_PREFIX_BYTES - 4),
             "Invalid record header size"
         );
+        if self.kind == RecordKind::ImageChunk {
+            anyhow::ensure!(
+                self.json == 0
+                    && self.cells == 0
+                    && (1..=super::IMAGE_CHUNK_BYTES).contains(&self.payload_size()),
+                "Invalid image chunk"
+            );
+            return Ok(());
+        }
         anyhow::ensure!(
-            self.json >= 4096 + 4 * self.header && self.json <= MAX_DECODE_BYTES,
+            self.json >= 4096 + 4 * self.header && self.json <= STANDARD_DECODE_BYTES,
             "Invalid JSON decode allowance"
         );
         anyhow::ensure!(
@@ -113,14 +137,24 @@ impl Record {
             RecordKind::ClipboardRead
             | RecordKind::Git
             | RecordKind::Execution
+            | RecordKind::ImageStart
+            | RecordKind::ImageOffer
+            | RecordKind::ImageDiscard
+            | RecordKind::PaneNotifications
             | RecordKind::WindowResize => anyhow::ensure!(
                 self.cells == 0 && self.payload_size() == 0,
                 "Unexpected binary payload"
             ),
             RecordKind::Pane => {}
+            RecordKind::ImageChunk => unreachable!(),
         }
+        let decode_limit = match self.kind {
+            RecordKind::Pane => MAX_DECODE_BYTES,
+            RecordKind::ImageStart => MAX_IMAGE_DECODE_BYTES,
+            _ => STANDARD_DECODE_BYTES,
+        };
         anyhow::ensure!(
-            self.decode_bytes() <= MAX_DECODE_BYTES,
+            self.decode_bytes() <= decode_limit,
             "Record exceeds decoded-size limit"
         );
         Ok(())
@@ -128,8 +162,14 @@ impl Record {
     pub fn kind(self) -> RecordKind {
         self.kind
     }
+    pub fn wire_size(self) -> usize {
+        self.size + 4
+    }
     pub fn header_size(self) -> usize {
         self.header
+    }
+    pub fn image_chunk_size(self) -> Option<usize> {
+        (self.kind == RecordKind::ImageChunk).then(|| self.payload_size())
     }
     pub(super) fn cell_count(self) -> usize {
         self.cells
@@ -148,17 +188,28 @@ impl Record {
     /// until read_body; clipboard buffers are allocated only after descriptors
     /// match framing. No untyped JSON tree or trial enum decoding is involved.
     pub fn parse_header(self, bytes: &[u8]) -> anyhow::Result<Packet> {
+        if self.kind == RecordKind::ImageChunk {
+            anyhow::ensure!(bytes.is_empty(), "Image chunks have no header");
+            return Ok(Packet::ImageChunk(Vec::new()));
+        }
+        let budget = json_budget(bytes)?;
         anyhow::ensure!(
-            bytes.len() == self.header && json_budget(bytes)? <= self.json,
+            bytes.len() == self.header && budget <= self.json,
             "JSON exceeds declared decode allowance"
         );
         let mut de = serde_json::Deserializer::from_slice(bytes);
         use serde::{Deserialize, de::DeserializeSeed};
         let packet = match self.kind {
-            RecordKind::Pane => Packet::Pane(PaneUpdate {
-                header: PaneHeader::deserialize(&mut de)?,
-                cells: Vec::new(),
-            }),
+            RecordKind::Pane => {
+                let header = PaneHeader::deserialize(&mut de)?;
+                if let Some(graphics) = &header.graphics {
+                    graphics.payload_len()?;
+                }
+                Packet::Pane(PaneUpdate {
+                    header,
+                    cells: Vec::new(),
+                })
+            }
             RecordKind::Execution => {
                 Packet::Execution(crate::control::CommandReply::deserialize(&mut de)?)
             }
@@ -182,12 +233,41 @@ impl Record {
                 );
                 Packet::WindowResize(size)
             }
+            RecordKind::ImageStart => {
+                let start = super::ImageStart::deserialize(&mut de)?;
+                anyhow::ensure!(
+                    budget + start.payload_len()? <= self.json,
+                    "Invalid staged image allowance"
+                );
+                Packet::ImageStart(start)
+            }
+            RecordKind::ImageOffer => {
+                let offer = super::ImageOffer::deserialize(&mut de)?;
+                offer.validate()?;
+                Packet::ImageOffer(offer)
+            }
+            RecordKind::ImageDiscard => {
+                Packet::ImageDiscard(super::ImageDiscard::deserialize(&mut de)?)
+            }
+            RecordKind::PaneNotifications => {
+                let notifications = super::PaneNotifications::deserialize(&mut de)?;
+                notifications.validate()?;
+                Packet::PaneNotifications(notifications)
+            }
+            RecordKind::ImageChunk => unreachable!(),
         };
         de.end()?;
         Ok(packet)
     }
     pub fn validate_packet(self, packet: &Packet) -> anyhow::Result<usize> {
         let bytes = packet.memory_size();
+        if let Packet::ImageChunk(chunk) = packet {
+            anyhow::ensure!(
+                self.kind == RecordKind::ImageChunk && chunk.len() == self.payload_size(),
+                "Invalid image chunk payload"
+            );
+            return Ok(bytes);
+        }
         anyhow::ensure!(
             packet.kind() == self.kind
                 && packet.as_pane().map_or(0, |p| p.cells.len()) == self.cells
@@ -202,8 +282,9 @@ impl Record {
 }
 
 /// Allocation bound for the stream payload schemas, computed without allocating
-/// or decoding strings. Numeric values never control allocation, except clipboard
-/// lengths checked separately above. Strings use at most their encoded length.
+/// or decoding strings. Clipboard lengths and image dimensions are checked
+/// against the framed payload before allocating their binary buffers. Strings
+/// use at most their encoded length.
 /// Four times the input covers the input itself, serde's geometrically grown
 /// escape scratch and owned strings. Each object gets 2048 bytes for typed
 /// structs, Vec minimum capacity and tree boxes. Arrays
@@ -258,7 +339,7 @@ pub(super) fn json_budget(bytes: &[u8]) -> anyhow::Result<usize> {
         index += 1;
     }
     anyhow::ensure!(
-        budget <= MAX_DECODE_BYTES,
+        budget <= STANDARD_DECODE_BYTES,
         "JSON exceeds decoded-size limit"
     );
     Ok(budget)
