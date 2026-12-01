@@ -8,6 +8,7 @@ pub const MAX_MIMES: usize = 4;
 pub const MAX_TARGETS: usize = 16;
 pub const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 pub const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const DELIVERY_TIMEOUT: std::time::Duration = crate::transport::RESPONSE_TIMEOUT;
 
 pub fn valid_mime(mime: &str) -> bool {
     !mime.is_empty()

@@ -242,7 +242,10 @@ impl Daemon {
             request: request.clone(),
         };
         let frontend = self.frontends.get_mut(&frontend_id).unwrap();
-        let deadline = now + clipboard::READ_TIMEOUT;
+        let mut deadline = now + clipboard::READ_TIMEOUT;
+        if frontend.output.image_delivery_pending() {
+            deadline += clipboard::DELIVERY_TIMEOUT;
+        }
         if frontend.queue_read(pane, event).is_err() {
             self.reject_read(pane, request.id, ReadStatus::Busy);
             return;
@@ -305,8 +308,12 @@ impl Daemon {
                 let session = self.sessions.get_mut(&pane).unwrap();
                 anyhow::ensure!(!session.exited(), "Session is closed");
                 let rich = session.mode(5522);
-                let now = Instant::now();
-                let expires = now + clipboard::TRANSFER_TIMEOUT;
+                let expires = Instant::now()
+                    + if rich {
+                        clipboard::TRANSFER_TIMEOUT
+                    } else {
+                        clipboard::DELIVERY_TIMEOUT
+                    };
                 let lease = PasteLease {
                     frontend: frontend_id,
                     destination: *destination,
@@ -331,7 +338,7 @@ impl Daemon {
             }
             StreamCommand::UserPasteBegin { serial, epoch, .. } => {
                 let now = Instant::now();
-                let valid = self.clipboard.leases.get(&pane).is_some_and(|p| {
+                let lease = self.clipboard.leases.get_mut(&pane).filter(|p| {
                     !p.rich
                         && p.frontend == frontend_id
                         && p.serial == *serial
@@ -339,7 +346,10 @@ impl Daemon {
                         && p.expires > now
                         && *epoch == frontend.clipboard_epochs[p.destination as usize]
                 });
-                anyhow::ensure!(valid, "Expired desktop paste");
+                let Some(lease) = lease else {
+                    anyhow::bail!("Expired desktop paste");
+                };
+                lease.expires = lease.expires.min(now + clipboard::TRANSFER_TIMEOUT);
                 return Ok(false);
             }
             StreamCommand::UserPasteText {

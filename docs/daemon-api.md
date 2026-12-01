@@ -383,7 +383,8 @@ binary extension to the frontend command stream; attach, authentication,
 heartbeats, and other commands retain their existing framing. Partial binary
 chunks and result assembly have five-second deadlines. Invalid transfers can
 detach the frontend. Late or foreign request IDs never complete another read.
-The daemon allows 15 seconds for the initial result.
+The daemon allows 15 seconds for the initial result and adds 30 seconds when
+an image offer or transfer is pending.
 
 A genuine desktop paste uses `user-paste` with a new connection-wide `serial`,
 `destination`, `epoch`, and bounded `mimes`. It supersedes unanswered reads routed
@@ -397,8 +398,10 @@ text and cannot create clipboard grants. A client claiming desktop capability
 is a trusted clipboard broker within the existing socket/authentication boundary;
 a JSON field cannot prove a physical gesture.
 
-Paste gestures and the native authorization for a Kitty program to initiate
-its clipboard read expire after five seconds.
+The frontend matches a paste event to a local gesture for up to 30 seconds.
+The daemon allows 30 seconds for the ordinary text reply and up to five seconds
+to finish a chunked reply once it begins. A Kitty program has five seconds to
+use its native paste grant to initiate a clipboard read.
 
 `generation` identifies cached history for this pane and view. Clears, reflow,
 screen switches, and resolved palette or appearance changes advance it. Discard

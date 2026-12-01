@@ -208,7 +208,7 @@ while True:
         for peer in peers:
             assert len(graphics(peer)["placements"]) == 1
             assert "HELD" in peer.text()
-        assert graphics(attached)["images"][0]["pixels"] == png_pixel
+        assert graphics(attached, lambda g: g["images"])["images"][0]["pixels"] == png_pixel
         assert "HELD" in attached.text()
         exchange(b"\x1b[?2026l")
         attached.close()
@@ -672,7 +672,7 @@ while True:
         attached.barrier("await-frozen-image")
         assert attached.frame is None
         exchange(b"\x1b[?2026l")
-        assert graphics(attached)["placements"][0]["cell"] == [0, -3]
+        assert graphics(attached, lambda g: g["placements"])["placements"][0]["cell"] == [0, -3]
         assert "HELD" in attached.text()
         attached.close()
         remote.send("resize", cols=12, rows=4, cw=8, ch=16)

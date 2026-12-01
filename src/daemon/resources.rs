@@ -493,6 +493,10 @@ impl Output {
     pub(super) fn images_pending(&self) -> bool {
         self.storage.borrow().graphics.is_some()
     }
+    pub(super) fn image_delivery_pending(&self) -> bool {
+        let storage = self.storage.borrow();
+        storage.graphics.is_some() || storage.chunks_written != storage.chunks_received
+    }
     pub(super) fn image_pane(&self) -> Option<u64> {
         self.storage
             .borrow()
@@ -879,7 +883,7 @@ mod tests {
             output.start_images(0, images.clone()).unwrap();
             output.queue_encoded(transport::HEARTBEAT_REPLY).unwrap();
             output.queue_encoded(transport::HEARTBEAT_REPLY).unwrap();
-            assert!(output.images_pending());
+            assert!(output.image_delivery_pending());
             assert!(output.acknowledge_images(1).is_err());
         }
         for (index, output) in outputs.iter_mut().enumerate() {
@@ -912,7 +916,10 @@ mod tests {
             }
             assert_eq!(bytes, wire);
             assert!(!output.images_pending());
+            assert!(output.image_delivery_pending());
             assert!(output.acknowledge_images(2).is_err());
+            output.acknowledge_images(1).unwrap();
+            assert!(!output.image_delivery_pending());
             if index < 2 {
                 assert!(used(&budget) >= 8192);
             }
@@ -925,7 +932,6 @@ mod tests {
         output.start_images(0, images.clone()).unwrap();
         output.flush(&mut Vec::new(), 16 * 1024).unwrap();
         output.accept_images(2).unwrap();
-        output.acknowledge_images(1).unwrap();
         output.flush(&mut Vec::new(), 16 * 1024).unwrap();
         output.acknowledge_images(2).unwrap();
         output.finish_images(0, false).unwrap();

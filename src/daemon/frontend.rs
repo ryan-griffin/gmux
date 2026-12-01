@@ -159,13 +159,15 @@ impl SentGraphics {
         {
             return None;
         }
-        if keys.is_empty() && self.keys.is_empty() {
+        let replace = self.keys.is_empty();
+        if keys.is_empty() && replace && self.known {
             return None;
         }
         self.presented_layout = complete_layout.then(|| layout.clone());
         self.keys = keys;
+        self.known = true;
         Some(GraphicsUpdate {
-            replace: !std::mem::replace(&mut self.known, true),
+            replace,
             cell_pixels: layout.cell_pixels,
             cell_subpixels: layout.cell_subpixels,
             unicode_cell_pixels: layout.unicode_cell_pixels,
@@ -376,7 +378,7 @@ impl Frontend {
 
     fn pane_pending(&self, id: u64, pane: &PaneViewState) -> bool {
         pane.pending()
-            || (pane.waiting_for_graphics && !self.output.images_pending())
+            || (pane.waiting_for_graphics && !self.read_closed && !self.output.images_pending())
             || self.output.ready_pane() == Some(id)
     }
 
@@ -1653,6 +1655,7 @@ impl Daemon {
                 .collect();
             let ready = frontend.output.ready_images(id);
             let images_pending = frontend.output.images_pending();
+            let can_offer_images = !frontend.read_closed && !images_pending;
             let notify = if images_pending && !notify.is_empty() {
                 frontend.queue_notifications(id, notify)?;
                 Vec::new()
@@ -1664,7 +1667,7 @@ impl Daemon {
             let terminal_changed = std::mem::take(&mut pane.terminal_changed);
             let requested = std::mem::take(&mut pane.changed);
             let metadata_changed = std::mem::take(&mut pane.metadata_changed);
-            let graphics_work = ready.is_some() || (pane.waiting_for_graphics && !images_pending);
+            let graphics_work = ready.is_some() || (pane.waiting_for_graphics && can_offer_images);
             let changed = terminal_changed
                 || requested
                 || pane.screen().is_some_and(|screen| {
@@ -1808,7 +1811,7 @@ impl Daemon {
                             same_grid,
                         );
                         waiting_for_graphics = presentation.graphics.incomplete;
-                        if !images_pending
+                        if can_offer_images
                             && waiting_for_graphics
                             && let Some(layout) = visible.as_ref()
                         {
@@ -1988,7 +1991,7 @@ impl Daemon {
                 session.resume_graphics();
             }
             let (frame, find, selection, selection_origin) = viewport;
-            pane.waiting_for_graphics = waiting_for_graphics;
+            pane.waiting_for_graphics = waiting_for_graphics && !frontend.read_closed;
             let uses_ready = graphics
                 .as_ref()
                 .is_some_and(|graphics| !graphics.images.is_empty());
@@ -2756,11 +2759,12 @@ mod tests {
         };
         let (initial, pixels) = draw(b"\x1b_Ga=T,i=1,f=24,s=1,v=1,c=1,r=1,C=1,q=2;/wAA\x1b\\");
         let mut graphics = SentGraphics::default();
-        assert!(
-            graphics
-                .update(Some(&initial), Some(&pixels), 1, true)
-                .is_some()
-        );
+        let baseline = graphics.update(Some(&initial), None, 1, true).unwrap();
+        assert!(baseline.replace && baseline.placements.is_empty());
+        let first_image = graphics
+            .update(Some(&initial), Some(&pixels), 1, true)
+            .unwrap();
+        assert!(first_image.replace && first_image.placements.len() == 1);
         let (offered, pixels) = draw(
             concat!(
                 "\x1b_Ga=d,d=I,i=1,q=2;\x1b\\",
@@ -2786,6 +2790,7 @@ mod tests {
         let (new, _) = draw(b"\x1b_Ga=T,i=1,f=24,s=1,v=1,c=1,r=1,C=1,q=2;AAD/\x1b\\");
         assert!(!old.same_placement_geometry(&new));
         let mut repeated = SentGraphics {
+            known: true,
             offered: Some((old, 1)),
             ..Default::default()
         };
@@ -2869,6 +2874,72 @@ mod tests {
         daemon.updates(false);
         assert!(!daemon.frontends[&1].output.images_pending());
         assert!(!daemon.frontends[&1].panes[&1].terminal_changed);
+    }
+
+    #[test]
+    fn a_write_closed_frontend_finishes_accepted_images_without_starting_another_offer() {
+        let mut daemon = Daemon::empty_for_test();
+        let (mut frontend, mut peer) = connection();
+        frontend.graphics = true;
+        frontend.attached = true;
+        for id in 1..=2 {
+            let mut session = session(id);
+            session.resize((12, 4), (8, 16), (96, 64), None).unwrap();
+            session.feed(b"\x1b_Ga=T,i=1,f=24,s=1,v=1,c=1,r=1,C=1,q=2;/wAA\x1b\\");
+            daemon.sessions.insert(id, session);
+            frontend.panes.entry(id).or_default().set_visible(true);
+        }
+
+        let mut notifications = HashMap::new();
+        daemon
+            .update_frontend(&mut frontend, false, &mut notifications)
+            .unwrap();
+        assert_eq!(frontend.output.image_pane(), Some(1));
+        assert!(frontend.panes[&2].waiting_for_graphics);
+        frontend.flush().unwrap();
+        frontend.output.accept_images(1).unwrap();
+
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(frontend.requests().unwrap().is_empty());
+        frontend.flush().unwrap();
+        assert_eq!(frontend.output.ready_pane(), Some(1));
+        daemon.sessions.get_mut(&2).unwrap().feed(b"still visible");
+        frontend.panes.get_mut(&2).unwrap().terminal_changed = true;
+        let drained = daemon
+            .update_frontend(&mut frontend, false, &mut notifications)
+            .unwrap_err();
+        assert_eq!(drained.to_string(), "Frontend drained");
+        assert!(frontend.output.is_empty());
+        let other = &frontend.panes[&2];
+        assert!(!other.waiting_for_graphics);
+        assert!(
+            other
+                .presentation
+                .as_ref()
+                .unwrap()
+                .graphics
+                .offered
+                .is_none()
+        );
+        drop(frontend);
+
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).unwrap();
+        let mut wire = bytes.as_slice();
+        let mut committed = false;
+        let mut text_delivered = false;
+        while !wire.is_empty() {
+            if let Packet::Pane(update) = Packet::read(&mut wire).unwrap() {
+                committed |= update.header.meta.id == 1
+                    && update
+                        .header
+                        .graphics
+                        .is_some_and(|graphics| graphics.images.len() == 1);
+                text_delivered |= update.header.meta.id == 2
+                    && update.cells.iter().any(|cell| cell.text() == "v");
+            }
+        }
+        assert!(committed && text_delivered);
     }
 
     #[test]

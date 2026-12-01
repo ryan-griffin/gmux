@@ -151,14 +151,14 @@ with (artifacts / "clipboard-read-ui-smoke.log").open("w") as log, Accessibility
                 native.bus.signal_unsubscribe(subscription)
                 desktop.rpc("close-tab", connection=connection, tab=created["tab"])
 
-    with scenario("ordinary and Kitty paste survive a slow image on the frontend stream"):
+    with scenario("clipboard reads and desktop paste survive a blocked image stream"):
         created = desktop.rpc("new", connection="local", name="Paste during image")
         pane = created["pane"]
         probe = ReadProbe(desktop, pane)
         try:
-            for rich in (False, True):
-                title = f"IMAGE_PASTE_{rich}"
-                mode = "\x1b[?5522h" if rich else "\x1b[?5522l"
+            for operation in ("plain", "kitty", "read"):
+                title = f"IMAGE_CLIPBOARD_{operation}"
+                mode = "\x1b[?5522h" if operation == "kitty" else "\x1b[?5522l"
                 probe.write(mode + f"\x1b]2;{title}\x07")
                 wait_for(lambda: desktop.rpc("_metadata", pane=pane)["meta"]["title"] == title)
                 text = "IMAGE_PASTE " + title
@@ -168,22 +168,32 @@ with (artifacts / "clipboard-read-ui-smoke.log").open("w") as log, Accessibility
                 try:
                     pixel_bytes = probe.write_image()
                     wait_for(lambda: proxy.reply_bytes - stream_bytes >= 192 * 1024)
-                    started = time.monotonic()
-                    desktop.rpc("action", name="paste")
-                    if rich:
+                    proxy.forwarding.clear()
+                    if operation == "read":
+                        probe.write("\x1b]52;c;?\x07")
+                        expected = b"\x1b]52;c;" + base64.b64encode(text.encode()) + b"\x07"
+                    else:
+                        desktop.rpc("action", name="paste")
+                        expected = text.encode()
+                    if operation == "kitty":
                         event = wait_for(lambda: probe.bytes()[before:] if b":pw=" in probe.bytes()[before:] else None)
                         password = event.split(b":pw=", 1)[1].split(b"\x1b", 1)[0].decode()
                         before = len(probe.bytes())
                         probe.write("\x1b]5522;type=read:name=UGFzdGUgZXZlbnQ=:pw=" + password + ";dGV4dC9wbGFpbg==\x1b\\")
                         expected = base64.b64encode(text.encode())
-                    else:
-                        expected = text.encode()
+                    time.sleep(16 if operation == "read" else 6)
+                    assert expected not in probe.bytes()[before:]
+                    if operation == "read":
+                        assert not probe.bytes()[before:]
+                    proxy.forwarding.set()
+                    if operation == "read":
+                        click("Allow Once")
                     wait_for(lambda: expected in probe.bytes()[before:], timeout=4)
-                    assert time.monotonic() - started < 5
                     assert proxy.reply_bytes - stream_bytes < pixel_bytes
-                    assert not find("Allow Once")
+                    wait_accessible(lambda: not find("Allow Once"))
                 finally:
                     proxy.delay = 0
+                    proxy.forwarding.set()
                 wait_for(lambda: proxy.reply_bytes - stream_bytes >= pixel_bytes)
         finally:
             desktop.rpc("close-tab", connection="local", tab=created["tab"])

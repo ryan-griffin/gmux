@@ -1,4 +1,4 @@
-use gmux_protocol::clipboard::{Destination, ReadEvent, TRANSFER_TIMEOUT};
+use gmux_protocol::clipboard::{DELIVERY_TIMEOUT, Destination, ReadEvent};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -50,7 +50,7 @@ impl Pastes {
                 serial,
                 destination,
                 epoch,
-                expires: now + TRANSFER_TIMEOUT,
+                expires: now + DELIVERY_TIMEOUT,
             },
         );
     }
@@ -118,7 +118,7 @@ mod tests {
         assert!(!connection.accept(7, &paste, now));
 
         connection.remember(7, serial, Destination::Clipboard, 3, now);
-        assert!(!connection.accept(7, &paste, now + TRANSFER_TIMEOUT));
+        assert!(!connection.accept(7, &paste, now + DELIVERY_TIMEOUT));
         connection.changed(Destination::Clipboard, 4);
         assert!(!connection.accept(7, &paste, now));
     }
