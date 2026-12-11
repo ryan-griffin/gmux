@@ -78,10 +78,10 @@ port. Omitting the port uses `network::DEFAULT_PORT`, which is `7331`. Use
 `server:8400` or `[::1]:8400` to override it.
 
 TCP listening is opt-in. The connection begins with one newline-terminated JSON
-handshake. The current protocol version is 47:
+handshake. The current protocol version is 48.
 
 ```json
-{"version":47,"channel":"control","token":"shared-token","daemon":"expected-identity"}
+{"version":48,"channel":"control","token":"shared-token","daemon":"expected-identity"}
 ```
 
 Choose `control` or `stream` for `channel`. Omit `token` for a listener configured
@@ -178,7 +178,7 @@ when no daemon is running, so local execution can be disabled after a failed sta
 After a successful TCP stream handshake, send:
 
 ```json
-{"method":"attach","version":47,"daemon":"returned-identity"}
+{"method":"attach","version":48,"daemon":"returned-identity"}
 {"method":"subscribe","panes":[2]}
 {"method":"resize","pane":2,"cols":80,"rows":24}
 ```
@@ -351,10 +351,9 @@ An event accepts only the fields for its selected kind. Extra fields are invalid
 even when their value is null.
 
 Request IDs identify a transient native request, independently of the program's
-Kitty `id`. A true `granted` is a hint, not desktop authority. The frontend must
-independently match it to a recent local user-paste gesture for the same pane,
-connection, destination, and clipboard epoch, and consume that authorization
-once. It must also validate `paste_text` against its own gesture serial. A server
+Kitty `id`. A granted request carries `paste_serial` and `epoch`. The frontend
+must match either paste event to a recent local gesture with the same serial,
+pane, connection, destination, and clipboard epoch, and consume that gesture once. A server
 flag or program-supplied name cannot authorize reading the desktop. Targets-only requests do not read
 content and do not consume the one-use paste authorization. All other data reads
 require explicit consent. `SessionManager::poll_with_clipboard_events` delivers
@@ -391,6 +390,11 @@ then ordinary `paste-data` chunks and `paste-end`. Scripted `paste` always inser
 text and cannot create clipboard grants. A client claiming desktop capability
 is a trusted clipboard broker within the existing socket/authentication boundary;
 a JSON field cannot prove a physical gesture.
+
+The frontend matches a paste event to a local gesture for up to 30 seconds.
+The daemon allows 30 seconds for the ordinary text reply and up to five seconds
+to finish a chunked reply once it begins. A Kitty program has five seconds to
+use its native paste grant to initiate a clipboard read.
 
 `generation` identifies cached history for this pane and view. Clears, reflow,
 screen switches, and resolved palette or appearance changes advance it. Discard
@@ -505,7 +509,7 @@ three RGB foreground bytes, three RGB background bytes, one flags byte, one
 decoration byte, and three RGB underline-color bytes. The complete UTF-8 text
 immediately follows, without zero padding or a terminator. Length zero represents
 an empty cell. Lengths above 260, malformed UTF-8, embedded NUL, truncated cells, and trailing
-cell data are rejected. This is stream protocol version 47; clients must match
+cell data are rejected. This is stream protocol version 48. Clients must match
 the daemon's version.
 
 Flag bits 0-5 mean bold, italic, faint, blink, strike, and invisible.

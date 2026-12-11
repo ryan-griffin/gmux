@@ -76,7 +76,7 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
                         event = wait_for(lambda: b.bytes() if b"status=DONE" in b.bytes() else None)
                         password = event.split(b":pw=", 1)[1].split(b"\x1b", 1)[0].decode()
                         b.write(kitty(extra=":name=UGFzdGUgZXZlbnQ=:pw=" + password))
-                        granted = request(peer); assert granted["granted"]
+                        granted = request(peer); assert granted["granted"] and granted["paste_serial"] == serial
                         reply(peer, granted, [("text/plain", b"RICH_SPLIT_PASTE")])
                         wait_for(lambda: base64.b64encode(b"RICH_SPLIT_PASTE") in b.bytes())
                     else:

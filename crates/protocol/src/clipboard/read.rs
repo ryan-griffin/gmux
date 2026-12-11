@@ -8,6 +8,7 @@ pub const MAX_MIMES: usize = 4;
 pub const MAX_TARGETS: usize = 16;
 pub const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 pub const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const DELIVERY_TIMEOUT: std::time::Duration = crate::transport::RESPONSE_TIMEOUT;
 
 pub fn valid_mime(mime: &str) -> bool {
     !mime.is_empty()
@@ -49,6 +50,8 @@ pub struct ReadRequest {
     /// Only true after the daemon validates the native grant against a live paste lease.
     pub granted: bool,
     pub epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste_serial: Option<u64>,
 }
 impl ReadRequest {
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -56,7 +59,11 @@ impl ReadRequest {
             self.id != 0
                 && self.mimes.len() <= MAX_MIMES
                 && self.mimes.iter().all(|m| valid_mime(m))
-                && self.name.len() <= 256,
+                && self.name.len() <= 256
+                && matches!(
+                    (self.granted, self.epoch, self.paste_serial),
+                    (false, None, None) | (true, Some(_), Some(1..))
+                ),
             "Invalid clipboard read request"
         );
         Ok(())
