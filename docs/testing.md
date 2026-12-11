@@ -9,6 +9,9 @@ bundled integration patches applied:
 - The [clipboard-read patch](../scripts/patches/ghostty-clipboard-reads.patch) supplies the owned deferred-read APIs.
 - The [snapshot-state patch](../scripts/patches/ghostty-snapshot-state.patch) omits unfinished parser input and image transfers, prepares restored state for a fresh shell, and filters decoded text cells.
 - The [glyph patch](../scripts/patches/ghostty-glyphs.patch) exposes pane-local Glyph Protocol outlines.
+- The [Kitty limits patch](../scripts/patches/ghostty-kitty-limits.patch) bounds transfers and storage.
+- The [Kitty animation patch](../scripts/patches/ghostty-kitty-animation.patch) limits animation ticks to visible images.
+- The [Kitty geometry patch](../scripts/patches/ghostty-kitty-geometry.patch) preserves clipped footprints and supports per-viewport placement.
 
 The bootstrap uses the architecture's baseline CPU target so cached libraries
 remain portable between machines. Ghostty's SIMD dispatch remains enabled.

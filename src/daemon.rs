@@ -44,8 +44,7 @@ pub use event_loop::run;
 use frontend::Frontend;
 use mutation::{Completion, Effects, Mutation, PendingEffects, Progress};
 
-const MAX_NOTIFICATIONS: usize = 64;
-const MAX_NOTIFICATION_BYTES: usize = 512 * 1024;
+use gmux_protocol::transport::{MAX_NOTIFICATION_BYTES, MAX_NOTIFICATIONS};
 
 #[derive(Default)]
 struct NotificationQueue {
@@ -96,6 +95,7 @@ fn creation_timestamp(previous: u64, now: SystemTime) -> u64 {
 
 struct Daemon {
     sessions: HashMap<u64, TerminalSession>,
+    graphics_budget: std::rc::Rc<crate::engine::GraphicsBudget>,
     id: DaemonId,
     remote_access: remote_access::RemoteAccess,
     state: SavedExecution,
@@ -165,6 +165,7 @@ impl Daemon {
         let saved = execution;
         let mut daemon = Self {
             sessions: HashMap::new(),
+            graphics_budget: Default::default(),
             limits,
             id,
             remote_access: Default::default(),
@@ -254,7 +255,7 @@ impl Daemon {
                     {
                         daemon.state.scrollback.insert(*id, name.clone());
                     }
-                    daemon.sessions.insert(*id, session);
+                    daemon.insert_session(session);
                     spawned.push(*id);
                 }
                 Ok(())
@@ -315,6 +316,11 @@ impl Daemon {
         // Persist the high-water mark across restarts, too.
         reserve_id_range(&mut self.state.last_id, count)
     }
+    fn insert_session(&mut self, mut session: TerminalSession) {
+        session.attach_graphics_budget(self.graphics_budget.clone());
+        self.sessions.insert(session.id(), session);
+    }
+
     fn close(&mut self, id: u64) {
         self.git_dirty |= self.git.is_some();
         self.sessions.remove(&id);
@@ -424,6 +430,7 @@ impl Daemon {
         Self {
             clipboard: Default::default(),
             sessions: HashMap::new(),
+            graphics_budget: Default::default(),
             limits: Default::default(),
             id: gmux_platform::unix::identity::daemon_id().unwrap(),
             remote_access: Default::default(),

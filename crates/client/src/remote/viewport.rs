@@ -8,10 +8,13 @@ use gmux_protocol::{
 };
 use std::{
     cell::Cell as ValueCell,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const CACHED_SCROLL_SETTLE: Duration = Duration::from_millis(100);
+const MAX_RESIDENT_PIXELS: usize = 128 * 1024 * 1024;
 static NO_HYPERLINKS: gmux_protocol::hyperlinks::Hyperlinks =
     gmux_protocol::hyperlinks::Hyperlinks {
         targets: Vec::new(),
@@ -66,6 +69,9 @@ pub(super) struct Viewport {
     hyperlinks: gmux_protocol::hyperlinks::Hyperlinks,
     hyperlink_revision: u64,
     glyphs: gmux_protocol::glyphs::Glyphs,
+    graphics: gmux_protocol::graphics::Graphics,
+    graphics_permit: Option<OwnedSemaphorePermit>,
+    graphics_suspended: bool,
     cache: crate::scroll_cache::RowCache,
     prediction: Option<Prediction>,
     scroll_target: Option<u64>,
@@ -117,6 +123,9 @@ impl Viewport {
             hyperlinks: Default::default(),
             hyperlink_revision: 0,
             glyphs: Default::default(),
+            graphics: Default::default(),
+            graphics_permit: None,
+            graphics_suspended: false,
             cache: {
                 let cache = crate::scroll_cache::RowCache::default();
                 cache.set_focused(focused);
@@ -140,6 +149,29 @@ impl Viewport {
             Some(update) => update.apply(&mut self.glyphs)?,
             None => false,
         };
+        let mut image_limit_reached = false;
+        let graphics_changed = if let Some(graphics) = packet.header.graphics
+            && (!self.graphics_suspended || (visible && graphics.replace))
+        {
+            graphics.apply(&mut self.graphics)?;
+            let bytes = self
+                .graphics
+                .images
+                .iter()
+                .map(|image| image.pixels.capacity())
+                .sum();
+            static POOL: OnceLock<Arc<Semaphore>> = OnceLock::new();
+            let pool = POOL.get_or_init(|| Arc::new(Semaphore::new(MAX_RESIDENT_PIXELS)));
+            image_limit_reached = !reserve_image_bytes(&mut self.graphics_permit, pool, bytes);
+            if image_limit_reached {
+                self.suspend_graphics();
+            } else {
+                self.graphics_suspended = false;
+            }
+            true
+        } else {
+            false
+        };
         let mut update = SessionUpdate {
             exited: packet.header.meta.exited,
             notifications: packet.header.notifications,
@@ -149,6 +181,11 @@ impl Viewport {
             error: packet.header.error,
             ..SessionUpdate::default()
         };
+        if image_limit_reached {
+            update
+                .error
+                .get_or_insert_with(|| "Terminal image memory limit reached".into());
+        }
         self.meta = packet.header.meta;
         update.unread = Some(self.unread());
         let invalidated =
@@ -294,12 +331,16 @@ impl Viewport {
                 || packet.header.row_shift != 0
                 || prediction_changed
                 || glyphs_changed
+                || graphics_changed
             {
                 self.revision = self.revision.wrapping_add(1);
             }
             if text_changed {
                 self.text_revision = self.text_revision.wrapping_add(1);
             }
+            update.changed = true;
+        } else if graphics_changed {
+            self.revision = self.revision.wrapping_add(1);
             update.changed = true;
         }
 
@@ -381,6 +422,11 @@ impl Viewport {
         self.prediction = Some(prediction);
         true
     }
+    pub fn suspend_graphics(&mut self) {
+        self.graphics = Default::default();
+        self.graphics_permit = None;
+        self.graphics_suspended = true;
+    }
     pub fn clear_cache(&mut self) {
         self.cache.clear();
         self.prediction = None;
@@ -420,6 +466,7 @@ impl Viewport {
                 hyperlinks: &NO_HYPERLINKS,
                 hyperlink_revision: hyperlink_revision | 1,
                 glyphs: &self.glyphs,
+                graphics: None,
                 revision: self.revision,
                 text_revision: self.text_revision,
             };
@@ -430,6 +477,7 @@ impl Viewport {
             row_flags: &self.row_flags,
             hyperlinks: &self.hyperlinks,
             hyperlink_revision,
+            graphics: Some(&self.graphics),
             glyphs: &self.glyphs,
             revision: self.revision,
             text_revision: self.text_revision,
@@ -539,6 +587,34 @@ impl Viewport {
     pub fn selection(&self) -> Option<Selection> {
         self.selection
     }
+}
+
+fn reserve_image_bytes(
+    current: &mut Option<OwnedSemaphorePermit>,
+    pool: &Arc<Semaphore>,
+    bytes: usize,
+) -> bool {
+    let previous = current
+        .as_ref()
+        .map_or(0, OwnedSemaphorePermit::num_permits);
+    if bytes > previous {
+        let Ok(extra) = pool
+            .clone()
+            .try_acquire_many_owned((bytes - previous) as u32)
+        else {
+            return false;
+        };
+        if let Some(reservation) = current {
+            reservation.merge(extra);
+        } else {
+            *current = Some(extra);
+        }
+    } else if bytes == 0 {
+        *current = None;
+    } else if let Some(reservation) = current {
+        drop(reservation.split(previous - bytes));
+    }
+    true
 }
 
 #[cfg(test)]

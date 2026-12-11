@@ -19,10 +19,22 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn grid_pixels(cells: u16, cell_size: u32) -> u16 {
-    u32::from(cells)
-        .saturating_mul(cell_size)
-        .min(u32::from(u16::MAX)) as u16
+fn grid_pixels(cells: u16, cell_size: u32, cell_subpixels: Option<u32>) -> u16 {
+    let cells = u64::from(cells);
+    let pixels = match cell_subpixels {
+        Some(cell) => {
+            (cells * u64::from(cell)).div_ceil(u64::from(gmux_protocol::graphics::SOURCE_SUBPIXELS))
+        }
+        None => cells * u64::from(cell_size),
+    };
+    pixels.min(u64::from(u16::MAX)) as u16
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TerminalGeometry {
+    pty: PtySize,
+    cell_size: (u32, u32),
+    cell_subpixels: Option<[u32; 2]>,
 }
 
 struct Pty {
@@ -62,11 +74,11 @@ pub(crate) struct TerminalSession {
     id: u64,
     engine: Engine,
     compression: crate::compression::IdleCompression,
+    graphics_deadline: Option<Instant>,
     pty: Option<Pty>,
     pid: Option<u32>,
     directory: PathBuf,
-    size: PtySize,
-    cell_size: (u32, u32),
+    geometry: TerminalGeometry,
     exited: bool,
     title: PaneTitle,
     title_polled: Instant,
@@ -76,15 +88,33 @@ pub(crate) struct TerminalSession {
     read_reservation: Cell<usize>,
     clipboard_queued: Cell<usize>,
     after_response: RefCell<Vec<u8>>,
-    delayed_resize: Option<(u16, u16, u32, u32, u16, u16)>,
+    delayed_resize: Option<TerminalGeometry>,
 }
 
 impl TerminalSession {
+    pub(crate) fn attach_graphics_budget(
+        &mut self,
+        budget: std::rc::Rc<crate::engine::GraphicsBudget>,
+    ) {
+        self.engine.attach_graphics_budget(budget);
+    }
+
     pub(crate) fn set_scrollback_limits(
         &mut self,
         limits: gmux_protocol::retention::ScrollbackLimits,
     ) -> anyhow::Result<()> {
         self.engine.set_scrollback_limits(limits)
+    }
+    pub(crate) fn graphics_deadline(&self) -> Option<Instant> {
+        self.graphics_deadline
+    }
+    pub(crate) fn resume_graphics(&mut self) {
+        self.graphics_deadline = Some(Instant::now());
+    }
+    fn tick_graphics(&mut self, now: Instant) -> Vec<u32> {
+        let (changed, next) = self.engine.tick_graphics();
+        self.graphics_deadline = next.and_then(|delay| now.checked_add(delay));
+        changed
     }
     pub(crate) fn compression_deadline(&self) -> Option<Instant> {
         self.compression.deadline
@@ -234,8 +264,13 @@ impl TerminalSession {
         // Complete fallible setup before spawning a process we must clean up.
         let restored = checkpoint.and_then(|pane| {
             match Engine::restore(&pane.snapshot, limits).and_then(|mut engine| {
+                if let Some(subpixels) = pane.cell_subpixels {
+                    let (cols, rows) = engine.dimensions();
+                    let (cw, ch) = pane.cell_size;
+                    engine.resize_with_cell_subpixels(cols, rows, cw, ch, Some(subpixels))?;
+                }
                 engine.prepare_shell(pane.cell_size)?;
-                Ok((engine, pane.cell_size, pane.pixel_size))
+                Ok((engine, pane.cell_size, pane.pixel_size, pane.cell_subpixels))
             }) {
                 Ok(engine) => Some(engine),
                 Err(error) => {
@@ -244,12 +279,12 @@ impl TerminalSession {
                 }
             }
         });
-        let (mut engine, cell_size, (pixel_width, pixel_height)) = match restored {
+        let (mut engine, cell_size, (pixel_width, pixel_height), cell_subpixels) = match restored {
             Some(restored) => restored,
             None => {
                 let mut engine = Engine::new()?;
                 engine.set_scrollback_limits(limits)?;
-                (engine, (0, 0), (0, 0))
+                (engine, (0, 0), (0, 0), None)
             }
         };
         engine.set_cursor_style(cursor_style)?;
@@ -299,6 +334,7 @@ impl TerminalSession {
             id,
             engine,
             compression,
+            graphics_deadline: None,
             pty: Some(Pty {
                 master: pair.master,
                 child: Some(child),
@@ -307,8 +343,11 @@ impl TerminalSession {
             }),
             pid,
             directory,
-            size,
-            cell_size,
+            geometry: TerminalGeometry {
+                pty: size,
+                cell_size,
+                cell_subpixels,
+            },
             exited: false,
             title: PaneTitle::default(),
             title_polled: Instant::now(),
@@ -331,7 +370,7 @@ impl TerminalSession {
     }
 
     pub(crate) fn size(&self) -> (u16, u16) {
-        (self.size.cols, self.size.rows)
+        (self.geometry.pty.cols, self.geometry.pty.rows)
     }
 
     pub(crate) fn exited(&self) -> bool {
@@ -510,8 +549,8 @@ impl TerminalSession {
             ..SessionUpdate::default()
         };
         if self.read_pending() == 0 {
-            if let Some((cols, rows, cw, ch, width, height)) = self.delayed_resize.take() {
-                match self.resize(cols, rows, cw, ch, width, height) {
+            if let Some(geometry) = self.delayed_resize.take() {
+                match self.apply_geometry(geometry) {
                     Ok(changed) => update.changed |= changed,
                     Err(error) => update.error = Some(error.to_string()),
                 }
@@ -605,6 +644,13 @@ impl TerminalSession {
                     break;
                 }
             }
+        }
+        if update.changed
+            || self
+                .graphics_deadline
+                .is_some_and(|at| Instant::now() >= at)
+        {
+            update.graphics_changed = self.tick_graphics(Instant::now());
         }
         self.read_yielded = read_budget_exhausted;
         let (replies, notifications) = self.engine.take_events();
@@ -719,8 +765,16 @@ impl TerminalSession {
 
     pub(crate) fn take_resize_request(&mut self) -> Option<(u16, u16)> {
         let (cols, rows) = self.engine.take_resize_request()?;
-        let cols = if cols == 0 { self.size.cols } else { cols };
-        let rows = if rows == 0 { self.size.rows } else { rows };
+        let cols = if cols == 0 {
+            self.geometry.pty.cols
+        } else {
+            cols
+        };
+        let rows = if rows == 0 {
+            self.geometry.pty.rows
+        } else {
+            rows
+        };
         (!self.exited
             && (cols, rows) != self.size()
             && gmux_protocol::viewport::valid(cols.into(), rows.into()))
@@ -728,56 +782,68 @@ impl TerminalSession {
     }
 
     pub(crate) fn resize_detached(&mut self, cols: u16, rows: u16) -> anyhow::Result<bool> {
-        let (cw, ch) = self.cell_size;
-        let width = if cols == self.size.cols {
-            self.size.pixel_width
+        let size = self.geometry.pty;
+        let (cw, ch) = self.geometry.cell_size;
+        let subpixels = self.geometry.cell_subpixels;
+        let width = if cols == size.cols {
+            size.pixel_width
         } else {
-            grid_pixels(cols, cw)
+            grid_pixels(cols, cw, subpixels.map(|cell| cell[0]))
         };
-        let height = if rows == self.size.rows {
-            self.size.pixel_height
+        let height = if rows == size.rows {
+            size.pixel_height
         } else {
-            grid_pixels(rows, ch)
+            grid_pixels(rows, ch, subpixels.map(|cell| cell[1]))
         };
-        self.resize(cols, rows, cw, ch, width, height)
+        self.resize((cols, rows), (cw, ch), (width, height), subpixels)
     }
 
     /// Apply changed grid, cell, or pixel dimensions; return whether a resize ran.
     pub(crate) fn resize(
         &mut self,
-        cols: u16,
-        rows: u16,
-        cw: u32,
-        ch: u32,
-        width: u16,
-        height: u16,
+        (cols, rows): (u16, u16),
+        cell_size: (u32, u32),
+        (pixel_width, pixel_height): (u16, u16),
+        cell_subpixels: Option<[u32; 2]>,
     ) -> anyhow::Result<bool> {
-        if self.read_pending() != 0 {
-            self.delayed_resize = Some((cols, rows, cw, ch, width, height));
-            return Ok(false);
-        }
-
         anyhow::ensure!(
             gmux_protocol::viewport::valid(cols as u64, rows as u64),
             "Invalid terminal size"
         );
-        let size = PtySize {
-            cols,
-            rows,
-            pixel_width: width,
-            pixel_height: height,
-        };
-        if self.size == size && self.cell_size == (cw, ch) {
+        self.apply_geometry(TerminalGeometry {
+            pty: PtySize {
+                cols,
+                rows,
+                pixel_width,
+                pixel_height,
+            },
+            cell_size,
+            cell_subpixels,
+        })
+    }
+
+    fn apply_geometry(&mut self, geometry: TerminalGeometry) -> anyhow::Result<bool> {
+        if self.read_pending() != 0 {
+            self.delayed_resize = Some(geometry);
             return Ok(false);
         }
-        self.engine.resize(cols, rows, cw, ch)?;
+        if self.geometry == geometry {
+            return Ok(false);
+        }
+        let (cw, ch) = geometry.cell_size;
+        self.engine.resize_with_cell_subpixels(
+            geometry.pty.cols,
+            geometry.pty.rows,
+            cw,
+            ch,
+            geometry.cell_subpixels,
+        )?;
         // In-band size reports can be queued while the PTY is idle.
         self.read_yielded |= self.engine.has_replies();
         if let Some(pty) = &self.pty {
-            pty.master.resize(size)?;
+            pty.master.resize(geometry.pty)?;
         }
-        self.size = size;
-        self.cell_size = (cw, ch);
+        self.geometry = geometry;
         Ok(true)
     }
 
@@ -786,8 +852,12 @@ impl TerminalSession {
         Ok((
             PaneCheckpoint {
                 snapshot,
-                pixel_size: (self.size.pixel_width, self.size.pixel_height),
-                cell_size: self.cell_size,
+                pixel_size: (
+                    self.geometry.pty.pixel_width,
+                    self.geometry.pty.pixel_height,
+                ),
+                cell_size: self.geometry.cell_size,
+                cell_subpixels: self.geometry.cell_subpixels,
             },
             omitted_images,
         ))
@@ -823,7 +893,7 @@ impl TerminalSession {
     pub(crate) fn mouse(
         &mut self,
         position: (f32, f32),
-        metrics: (u32, u32),
+        metrics: ((u32, u32), [u32; 2]),
         action: i32,
         button: i32,
         mods: u16,
@@ -854,6 +924,9 @@ impl TerminalSession {
 
     pub(crate) fn render_held(&self) -> bool {
         self.engine.mode(2026)
+    }
+    pub(crate) fn held_graphics(&self) -> bool {
+        self.engine.held_graphics()
     }
 }
 
@@ -1158,7 +1231,7 @@ mod tests {
         "#,
         );
         wait_for(|| notification(&mut session, "ready"));
-        session.resize(40, 3, 8, 16, 320, 48).unwrap();
+        session.resize((40, 3), (8, 16), (320, 48), None).unwrap();
         session.send_text("go", true).unwrap();
         wait_for(|| notification(&mut session, "finished"));
         assert!(!session.exited());
@@ -1298,11 +1371,11 @@ mod tests {
         ",
         );
         wait_for(|| notification(&mut session, "ready"));
-        assert!(session.resize(91, 37, 8, 16, 728, 592).unwrap());
-        assert!(!session.resize(91, 37, 8, 16, 728, 592).unwrap());
+        assert!(session.resize((91, 37), (8, 16), (728, 592), None).unwrap());
+        assert!(!session.resize((91, 37), (8, 16), (728, 592), None).unwrap());
         // Pixel and cell dimensions still reach the terminal when the grid
         // has not changed, as happens with zoom or fractional scaling.
-        assert!(session.resize(91, 37, 9, 18, 819, 666).unwrap());
+        assert!(session.resize((91, 37), (9, 18), (819, 666), None).unwrap());
         let size = session.pty.as_ref().unwrap().master.get_size().unwrap();
         assert_eq!((size.pixel_width, size.pixel_height), (819, 666));
         session.send_text("go", true).unwrap();

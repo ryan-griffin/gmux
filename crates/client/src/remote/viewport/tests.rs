@@ -7,6 +7,21 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
 #[test]
+fn resident_pixels_share_capacity_and_release_it_on_shrink_or_detach() {
+    let pool = Arc::new(Semaphore::new(64));
+    let (mut first, mut second) = (None, None);
+    assert!(reserve_image_bytes(&mut first, &pool, 40));
+    assert!(reserve_image_bytes(&mut second, &pool, 24));
+    assert!(!reserve_image_bytes(&mut second, &pool, 25));
+    assert!(reserve_image_bytes(&mut first, &pool, 20));
+    assert!(reserve_image_bytes(&mut second, &pool, 44));
+    assert!(reserve_image_bytes(&mut first, &pool, 0));
+    assert!(reserve_image_bytes(&mut second, &pool, 64));
+    drop(second);
+    assert_eq!(pool.available_permits(), 64);
+}
+
+#[test]
 fn cache_pressure_preserves_displayed_prediction_until_real_invalidation() {
     let (mut manager, sender, session) = manager();
     let frame = Frame {
@@ -69,7 +84,7 @@ fn cache_pressure_preserves_displayed_prediction_until_real_invalidation() {
 
 #[test]
 fn manager_shutdown_releases_optional_storage_even_when_views_survive() {
-    let (mut manager, _, session) = manager();
+    let (mut manager, sender, session) = manager();
     let frame = Frame {
         cols: 2,
         rows: 2,
@@ -90,7 +105,26 @@ fn manager_shutdown_releases_optional_storage_even_when_views_survive() {
             .insert(0, &vec![Cell::default(); 20], &[0; 10]);
         assert!(session.viewport.predict(2));
     }
+    let image_pool = Arc::new(tokio::sync::Semaphore::new(4096));
+    let image_credit = image_pool.clone().try_acquire_many_owned(4096).unwrap();
+    let packet = Packet::Pane(gmux_protocol::transport::PaneUpdate {
+        header: PaneHeader {
+            meta: session.borrow().viewport.meta.clone(),
+            ..Default::default()
+        },
+        cells: Vec::new(),
+    });
+    let retained = packet.memory_size();
+    runtime::block_on(async {
+        let decoded = sender.reserve_decode(retained + 256).await.unwrap();
+        sender
+            .send_decoded(packet, decoded, Some(image_credit), retained)
+            .await
+            .unwrap();
+    });
     manager.clear();
+    assert!(manager.disconnected());
+    assert_eq!(image_pool.available_permits(), 4096);
     assert_eq!(session.borrow().viewport.cache.retained_bytes(), 0);
     assert!(session.borrow().viewport.prediction.is_none());
 }
@@ -155,6 +189,7 @@ fn manager() -> (SessionManager, incoming::Sender, SessionHandle) {
     }));
     (
         SessionManager {
+            graphics: true,
             endpoint: ipc::Endpoint::local(),
             daemon: gmux_platform::unix::identity::daemon_id().unwrap(),
             connection,
@@ -723,6 +758,7 @@ fn streamed_oversized_packet_disconnects_after_applying_earlier_packets() {
         gmux_platform::unix::ipc::Wake::new().unwrap(),
         gmux_platform::unix::identity::daemon_id().unwrap(),
         socket.into(),
+        true,
     )
     .unwrap();
     let meta = Metadata {
@@ -2446,4 +2482,62 @@ fn a_forced_scroll_can_succeed_before_selection_admission_fails() {
     drop(receiver);
     assert!(session.borrow().clear_selection().is_err());
     assert_eq!(session.borrow().viewport.selection_serial.get(), 2);
+}
+
+#[test]
+fn resubscribing_ignores_queued_image_deltas_until_the_full_viewport_arrives() {
+    use gmux_protocol::graphics::{GraphicsUpdate, Image, Layer, PixelFormat, Placement};
+    use std::sync::Arc;
+
+    let mut view = viewport();
+    let pixels = Arc::new(Image {
+        key: 1,
+        width: 1,
+        height: 1,
+        format: PixelFormat::Rgb,
+        pixels: vec![0, 255, 0],
+    });
+    let apply = |view: &mut Viewport, replace, col| {
+        let packet = PaneUpdate {
+            header: PaneHeader {
+                meta: view.meta.clone(),
+                frame: Some(view.frame),
+                graphics: Some(GraphicsUpdate {
+                    replace,
+                    cell_pixels: [8, 16],
+                    cell_subpixels: None,
+                    unicode_cell_pixels: None,
+                    frozen_cell_pixels: None,
+                    placements: vec![Placement {
+                        image: pixels.key,
+                        layer: Layer::BelowText,
+                        cell: [col, 0],
+                        offset: [0, 0],
+                        size: [8, 16],
+                        source: [0, 0, 1, 1],
+                        source_subpixels: None,
+                        fit_rows: None,
+                        sizing: None,
+                    }],
+                    images: if replace {
+                        vec![pixels.clone()]
+                    } else {
+                        Vec::new()
+                    },
+                }),
+                ..PaneHeader::default()
+            },
+            cells: Vec::new(),
+        };
+        view.apply(packet, true, Instant::now()).unwrap();
+    };
+    apply(&mut view, true, 0);
+    assert_eq!(view.snapshot().graphics.unwrap().placements[0].cell, [0, 0]);
+
+    view.suspend_graphics();
+    apply(&mut view, false, 1);
+    assert!(view.snapshot().graphics.unwrap().images.is_empty());
+
+    apply(&mut view, true, 1);
+    assert_eq!(view.snapshot().graphics.unwrap().placements[0].cell, [1, 0]);
 }

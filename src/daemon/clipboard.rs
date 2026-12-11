@@ -239,13 +239,12 @@ impl Daemon {
         let event = ReadEvent::Request {
             request: request.clone(),
         };
-        if self
-            .frontends
-            .get_mut(&frontend_id)
-            .unwrap()
-            .queue_read(pane, event)
-            .is_err()
-        {
+        let frontend = self.frontends.get_mut(&frontend_id).unwrap();
+        let mut deadline = now + clipboard::READ_TIMEOUT;
+        if frontend.output.image_delivery_pending() {
+            deadline += clipboard::DELIVERY_TIMEOUT;
+        }
+        if frontend.queue_read(pane, event).is_err() {
             self.reject_read(pane, request.id, ReadStatus::Busy);
             return;
         }
@@ -254,7 +253,7 @@ impl Daemon {
             Pending {
                 request,
                 frontend: frontend_id,
-                deadline: now + clipboard::READ_TIMEOUT,
+                deadline,
                 result: None,
                 data: vec![],
                 reserved: 0,

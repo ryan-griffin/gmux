@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -15,6 +16,8 @@ VERSION = "1.0.0"
 REVISION = "0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec"
 SOURCE_SHA256 = "4a6ef758be721923e1969e7b81b443dcc92d8dd3fb5a39600c03a8817a753676"
 DEPS_SHA256 = "4d5ea5e448e4c7ea8fb55ccbaa8668f2a97d44f438cee831e2b7ecd162d85c29"
+# Wuffs package in the release dependency archive.
+WUFFS_PACKAGE = "N-V-__8AAP5JWgCGP_AD0teWpa4krRvE9VPZzvviGdbmN4jI"
 # Must match the source's build.zig.zon and src/build/zig.zig requirement.
 ZIG_VERSION = "0.17.0"
 ZIG_SHA256 = {
@@ -24,7 +27,11 @@ ZIG_SHA256 = {
 PATCHES = [ROOT / "scripts/patches/ghostty-media-keys.patch",
            ROOT / "scripts/patches/ghostty-clipboard-reads.patch",
            ROOT / "scripts/patches/ghostty-snapshot-state.patch",
-           ROOT / "scripts/patches/ghostty-glyphs.patch"]
+           ROOT / "scripts/patches/ghostty-glyphs.patch",
+           ROOT / "scripts/patches/ghostty-kitty-limits.patch",
+           ROOT / "scripts/patches/ghostty-kitty-animation.patch",
+           ROOT / "scripts/patches/ghostty-kitty-geometry.patch",
+           ROOT / "scripts/patches/ghostty-kitty-budget.patch"]
 
 
 def download(url, destination, checksum):
@@ -74,7 +81,10 @@ def main():
     patch_hash = hashlib.sha256(b"".join(patch.read_bytes() for patch in PATCHES)).hexdigest()
     build_id = hashlib.sha256(Path(__file__).read_bytes() + patch_hash.encode() + arch.encode()).hexdigest()
     stamp = DEPS / "ghostty/.bootstrap-id"
+    wuffs = DEPS / "ghostty/include/gmux"
     if (stamp.is_file() and stamp.read_text() == build_id
+            and (wuffs / "wuffs-v0.4.c").is_file()
+            and (wuffs / "wuffs-LICENSE-MIT").is_file()
             and (DEPS / "ghostty/include/ghostty/vt/terminal.h").is_file()
             and (DEPS / "ghostty/lib/libghostty-vt.so").is_file()
             and (DEPS / "ghostty/lib/libghostty-vt.so.1").is_file()):
@@ -114,6 +124,10 @@ def main():
                "-Doptimize=ReleaseFast", "-Dcpu=baseline", "--prefix", str(DEPS / "ghostty"), "-j4"]
     print(f"Building libghostty-vt {VERSION}...", flush=True)
     subprocess.run(command, cwd=source, env=env, check=True)
+    wuffs.mkdir(parents=True, exist_ok=True)
+    wuffs_package = dependencies / WUFFS_PACKAGE
+    shutil.copyfile(wuffs_package / "release/c/wuffs-v0.4.c", wuffs / "wuffs-v0.4.c")
+    shutil.copyfile(wuffs_package / "LICENSE-MIT", wuffs / "wuffs-LICENSE-MIT")
     stamp.write_text(build_id)
     print(f"libghostty-vt is ready in {DEPS / 'ghostty'}")
 

@@ -1,4 +1,4 @@
-//! Typed stream events: kind-selected JSON followed by cell rows or clipboard bytes.
+//! Typed stream events: kind-selected JSON followed by cell rows, image pixels, or clipboard bytes.
 use crate::{Cell, Frame};
 #[cfg(feature = "async")]
 use futures_lite::io::{AsyncBufReadExt, AsyncReadExt};
@@ -10,18 +10,24 @@ use std::{
 
 mod memory;
 mod record;
-pub use record::{RECORD_PREFIX_BYTES, Record, RecordKind};
+pub use record::{
+    MAX_DECODE_BYTES, MAX_IMAGE_DECODE_BYTES, RECORD_PREFIX_BYTES, Record, RecordKind,
+};
 mod requests;
 pub use requests::{
     KeyAction, KeyLayout, PasteOptions, SelectionMode, StreamCommand, StreamRequest,
 };
 
-pub const VERSION: u32 = 48;
+pub const VERSION: u32 = 49;
 /// A zero-length record acknowledges a connection heartbeat without a viewport.
 pub const HEARTBEAT_REPLY: &[u8; 4] = &[0; 4];
 pub const MAX_PASTE: usize = 4 * 1024 * 1024;
 pub const PASTE_CHUNK: usize = 16 * 1024;
 pub const MAX_PACKET: usize = 64 * 1024 * 1024;
+pub const IMAGE_CHUNK_BYTES: usize = 32 * 1024;
+pub const IMAGE_WINDOW: u64 = 8;
+pub const MAX_NOTIFICATIONS: usize = 64;
+pub const MAX_NOTIFICATION_BYTES: usize = 512 * 1024;
 /// Per-cell prefix: UTF-8 length, colors and rendition. Text follows the prefix.
 pub const CELL_PREFIX_BYTES: usize = 13;
 /// Maximum supplemental history rows in one viewport packet.
@@ -32,6 +38,28 @@ pub const MAX_CACHE_ROWS: usize = 512;
 pub const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 pub const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Extra time for image payloads to arrive at 128 KiB/s.
+pub const fn image_transfer_allowance(bytes: usize) -> std::time::Duration {
+    const RATE: u64 = 128 * 1024;
+    let bytes = bytes as u64;
+    std::time::Duration::new(bytes / RATE, ((bytes % RATE) * 1_000_000_000 / RATE) as u32)
+}
+
+pub fn image_chunk_prefix(bytes: usize) -> anyhow::Result<[u8; RECORD_PREFIX_BYTES]> {
+    Ok(image_chunk_record(bytes)?.encode())
+}
+
+fn image_chunk_record(bytes: usize) -> anyhow::Result<Record> {
+    anyhow::ensure!(bytes <= IMAGE_CHUNK_BYTES, "Invalid image chunk size");
+    Record::new(
+        RECORD_PREFIX_BYTES - 4 + bytes,
+        0,
+        RecordKind::ImageChunk,
+        0,
+        0,
+    )
+}
 
 /// Wire row limit for a supported width. Independent of Rust cell layout and
 /// any client's choice of history-cache storage or retention budget.
@@ -98,6 +126,8 @@ pub struct PaneHeader {
     /// Glyph state delivered with this viewport.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub glyphs: Option<crate::glyphs::GlyphUpdate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graphics: Option<crate::graphics::GraphicsUpdate>,
     pub rows: Vec<u16>,
     /// Flags corresponding to `rows`; empty means every changed row is unwrapped.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -121,6 +151,64 @@ pub struct PaneUpdate {
     pub cells: Vec<Cell>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageStart {
+    pub pane: u64,
+    pub images: Vec<std::sync::Arc<crate::graphics::Image>>,
+}
+impl ImageStart {
+    pub fn payload_len(&self) -> anyhow::Result<usize> {
+        self.validate(false)
+    }
+
+    fn validate(&self, require_pixels: bool) -> anyhow::Result<usize> {
+        let bytes = crate::graphics::pixel_bytes(&self.images, require_pixels)?;
+        anyhow::ensure!(bytes != 0, "Empty terminal image transfer");
+        Ok(bytes)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageOffer {
+    pub id: u64,
+    pub bytes: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageDiscard {
+    pub id: u64,
+}
+impl ImageOffer {
+    fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.id != 0 && (1..=MAX_IMAGE_DECODE_BYTES).contains(&self.bytes),
+            "Invalid terminal image offer"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaneNotifications {
+    pub pane: u64,
+    pub messages: Vec<String>,
+}
+impl PaneNotifications {
+    fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.pane != 0
+                && (1..=MAX_NOTIFICATIONS).contains(&self.messages.len())
+                && self.messages.iter().map(String::len).sum::<usize>() <= MAX_NOTIFICATION_BYTES,
+            "Invalid pane notifications"
+        );
+        Ok(())
+    }
+}
+
 /// One framed stream event. Only pane updates can carry terminal cells.
 // Pane updates dominate traffic. Keep their metadata inline to avoid an extra
 // allocation on every update; retained accounting charges the full enum size
@@ -133,6 +221,11 @@ pub enum Packet {
     Clipboard(crate::clipboard::Write),
     ClipboardRead(ClipboardRead),
     WindowResize(WindowResize),
+    ImageStart(ImageStart),
+    ImageChunk(Vec<u8>),
+    ImageOffer(ImageOffer),
+    ImageDiscard(ImageDiscard),
+    PaneNotifications(PaneNotifications),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -205,6 +298,19 @@ macro_rules! packet_reader {
                     return Ok(packet);
                 }
                 Packet::Pane(update) => update,
+                Packet::ImageStart(start) => {
+                    for image in &mut start.images {
+                        let image = std::sync::Arc::get_mut(image)
+                            .ok_or_else(|| anyhow::anyhow!("Shared terminal image before decoding"))?;
+                        image.pixels = Vec::with_capacity(image.pixel_len()?);
+                    }
+                    return Ok(packet);
+                }
+                Packet::ImageChunk(bytes) => {
+                    bytes.resize(payload, 0);
+                    reader.read_exact(bytes)$($wait)*?;
+                    return Ok(packet);
+                }
                 _ => return Ok(packet),
             };
             let header = &update.header;
@@ -286,24 +392,25 @@ macro_rules! packet_reader {
                 anyhow::ensure!(
                     header.rows.is_empty() && header.cache.is_none() && header.row_shift == 0
                         && header.glyphs.is_none(),
-                    "Rows and glyph glossaries require a frame"
+                    "Rows and glyphs require a frame"
                 );
                 0
             };
             anyhow::ensure!(expected == record.cell_count(), "Incorrect cell count");
+            let cell_bytes = payload;
             anyhow::ensure!(
                 (expected * CELL_PREFIX_BYTES
                     ..=expected * (CELL_PREFIX_BYTES + crate::cells::MAX_GRAPHEME_BYTES))
-                    .contains(&payload),
+                    .contains(&cell_bytes),
                 "Invalid viewport cell data"
             );
             // Bound reads to this record even when a length claims the next packet.
-            let mut reader = $take(reader, payload as u64);
-            let mut remaining = payload;
+            let mut cell_reader = $take(&mut *reader, cell_bytes as u64);
+            let mut remaining = cell_bytes;
             let mut cells = Vec::with_capacity(expected);
             while cells.len() < expected {
                 $($yield)*
-                let bytes = match reader.fill_buf()$($wait)* {
+                let bytes = match cell_reader.fill_buf()$($wait)* {
                     Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                     result => result?,
                 };
@@ -321,13 +428,13 @@ macro_rules! packet_reader {
                 }
                 if consumed != 0 {
                     remaining -= consumed;
-                    reader.consume(consumed);
+                    cell_reader.consume(consumed);
                     continue;
                 }
                 let mut bytes = [0; CELL_PREFIX_BYTES + crate::cells::MAX_GRAPHEME_BYTES];
-                reader.read_exact(&mut bytes[..CELL_PREFIX_BYTES])$($wait)*?;
+                cell_reader.read_exact(&mut bytes[..CELL_PREFIX_BYTES])$($wait)*?;
                 let len = cell_length(&bytes)?;
-                reader.read_exact(&mut bytes[CELL_PREFIX_BYTES..len])$($wait)*?;
+                cell_reader.read_exact(&mut bytes[CELL_PREFIX_BYTES..len])$($wait)*?;
                 remaining -= len;
                 cells.push(decode_cell(&bytes[..len])?);
             }
@@ -340,14 +447,23 @@ macro_rules! packet_reader {
 
 impl Packet {
     pub fn encode_into(&self, bytes: &mut Vec<u8>) -> anyhow::Result<()> {
-        self.encode_into_limit(bytes, MAX_PACKET + 4)
+        self.encode_into_limit(bytes, MAX_PACKET + 4).map(drop)
     }
 
-    /// Limit the complete record before copying clipboard payloads to the queue.
-    pub fn encode_into_limit(&self, bytes: &mut Vec<u8>, limit: usize) -> anyhow::Result<()> {
+    /// Append one bounded record and return its framing for admission accounting.
+    pub fn encode_into_limit(&self, bytes: &mut Vec<u8>, limit: usize) -> anyhow::Result<Record> {
         let start = bytes.len();
         let limit = limit.min(MAX_PACKET + 4);
-        let (cells, clipboard_payload) = match self {
+        let mut streamed_bytes = 0;
+        let (cells, payload) = match self {
+            Self::PaneNotifications(notifications) => {
+                notifications.validate()?;
+                (&[][..], 0)
+            }
+            Self::ImageOffer(offer) => {
+                offer.validate()?;
+                (&[][..], 0)
+            }
             Self::ClipboardRead(read) => {
                 read.event.validate()?;
                 (&[][..], 0)
@@ -362,18 +478,34 @@ impl Packet {
                 write.validate()?;
                 (&[][..], payload)
             }
-            Self::Pane(update) => (update.cells.as_slice(), 0),
+            Self::Pane(update) => {
+                if let Some(graphics) = &update.header.graphics {
+                    graphics.payload_len()?;
+                }
+                (update.cells.as_slice(), 0)
+            }
+            Self::ImageStart(start) => {
+                streamed_bytes = start.validate(true)?;
+                (&[][..], 0)
+            }
+            Self::ImageChunk(chunk) => {
+                let record = image_chunk_record(chunk.len())?;
+                let prefix = record.encode();
+                anyhow::ensure!(prefix.len() + chunk.len() <= limit, "Frontend is too slow");
+                bytes.extend_from_slice(&prefix);
+                bytes.extend_from_slice(chunk);
+                return Ok(record);
+            }
             _ => (&[][..], 0),
         };
         anyhow::ensure!(
-            limit >= RECORD_PREFIX_BYTES + clipboard_payload,
+            limit >= RECORD_PREFIX_BYTES + payload,
             "Frontend is too slow"
         );
         // Serialize into the reusable output buffer, then fill the lengths.
         // A failed packet must leave previously queued packets untouched.
         bytes.extend_from_slice(&[0; RECORD_PREFIX_BYTES]);
         let result = (|| {
-            let payload = clipboard_payload;
             let kind = self.kind();
             self.write_header(HeaderWriter {
                 bytes,
@@ -382,7 +514,8 @@ impl Packet {
                     + (limit - RECORD_PREFIX_BYTES - payload).min(kind.header_limit()),
             })?;
             let header_size = bytes.len() - start - RECORD_PREFIX_BYTES;
-            let json_budget = record::json_budget(&bytes[start + RECORD_PREFIX_BYTES..])?;
+            let json_budget =
+                record::json_budget(&bytes[start + RECORD_PREFIX_BYTES..])? + streamed_bytes;
             let cell_bytes: usize = cells
                 .iter()
                 .map(|cell| CELL_PREFIX_BYTES + cell.text().len())
@@ -392,18 +525,20 @@ impl Packet {
             anyhow::ensure!(size + 4 <= limit, "Frontend is too slow");
             let record = Record::new(size, header_size, kind, json_budget, cells.len())?;
             bytes[start..start + RECORD_PREFIX_BYTES].copy_from_slice(&record.encode());
+            if payload != 0 {
+                bytes.reserve(payload + cell_bytes);
+            }
             if let Self::Clipboard(crate::clipboard::Write {
                 content: Some(content),
                 ..
             }) = self
             {
-                bytes.reserve(content.byte_len());
                 for representation in &content.0 {
                     bytes.extend_from_slice(&representation.data);
                 }
             }
             encode_cells(cells, bytes, cell_bytes);
-            Ok(())
+            Ok(record)
         })();
         if result.is_err() {
             bytes.truncate(start);
@@ -419,6 +554,11 @@ impl Packet {
             Self::Clipboard(_) => RecordKind::Clipboard,
             Self::ClipboardRead(_) => RecordKind::ClipboardRead,
             Self::WindowResize(_) => RecordKind::WindowResize,
+            Self::ImageStart(_) => RecordKind::ImageStart,
+            Self::ImageChunk(_) => RecordKind::ImageChunk,
+            Self::ImageOffer(_) => RecordKind::ImageOffer,
+            Self::ImageDiscard(_) => RecordKind::ImageDiscard,
+            Self::PaneNotifications(_) => RecordKind::PaneNotifications,
         }
     }
 
@@ -432,6 +572,11 @@ impl Packet {
             }
             Self::ClipboardRead(read) => serde_json::to_writer(writer, read),
             Self::WindowResize(size) => serde_json::to_writer(writer, size),
+            Self::ImageStart(start) => serde_json::to_writer(writer, start),
+            Self::ImageOffer(offer) => serde_json::to_writer(writer, offer),
+            Self::ImageDiscard(discard) => serde_json::to_writer(writer, discard),
+            Self::PaneNotifications(notifications) => serde_json::to_writer(writer, notifications),
+            Self::ImageChunk(_) => unreachable!("Image chunks have no JSON header"),
         }
     }
 

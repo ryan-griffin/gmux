@@ -1,5 +1,5 @@
 use gmux_protocol::Scrollback;
-use gtk::{glib, prelude::*, subclass::prelude::*};
+use gtk::{gdk, glib, prelude::*, subclass::prelude::*};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -25,6 +25,7 @@ mod imp {
         pub hscroll_policy: Cell<gtk::ScrollablePolicy>,
         pub vscroll_policy: Cell<gtk::ScrollablePolicy>,
         pub adjustment_handler: RefCell<Option<glib::SignalHandlerId>>,
+        pub surface_scale_handler: RefCell<Option<(gdk::Surface, glib::SignalHandlerId)>>,
         pub scrollback: Cell<Scrollback>,
         pub scroll_pending: Cell<bool>,
         pub syncing: Cell<bool>,
@@ -47,6 +48,7 @@ mod imp {
                 hscroll_policy: Cell::new(gtk::ScrollablePolicy::Minimum),
                 vscroll_policy: Cell::new(gtk::ScrollablePolicy::Minimum),
                 adjustment_handler: RefCell::default(),
+                surface_scale_handler: RefCell::default(),
                 scrollback: Cell::default(),
                 scroll_pending: Cell::default(),
                 syncing: Cell::default(),
@@ -255,6 +257,27 @@ mod imp {
     }
 
     impl WidgetImpl for TerminalCanvas {
+        fn realize(&self) {
+            self.parent_realize();
+            let widget = self.obj();
+            if let Some(surface) = widget.native().and_then(|native| native.surface()) {
+                let weak = widget.downgrade();
+                let handler = surface.connect_scale_notify(move |_| {
+                    if let Some(widget) = weak.upgrade() {
+                        widget.queue_draw();
+                    }
+                });
+                self.surface_scale_handler.replace(Some((surface, handler)));
+            }
+        }
+
+        fn unrealize(&self) {
+            if let Some((surface, handler)) = self.surface_scale_handler.borrow_mut().take() {
+                surface.disconnect(handler);
+            }
+            self.parent_unrealize();
+        }
+
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             self.parent_size_allocate(width, height, baseline);
             self.obj().sync_adjustment();

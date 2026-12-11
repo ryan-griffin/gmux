@@ -45,7 +45,7 @@ fn generate_bridge_bindings(build: &cc::Build, out_dir: &Path) {
         .clang_arg(format!("--target={}", env::var("TARGET").unwrap()))
         .allowlist_type("Gmux.*")
         .allowlist_var(
-            "GMUX_(CELL|UNDERLINE|MOUSE_SHAPE|DECORATION|PROGRESS|LINK|COMPRESSION|KEY_ACTION|CLIPBOARD|GRAPHEME|MAX_GRID)_.*",
+            "GMUX_(CELL|UNDERLINE|MOUSE_SHAPE|DECORATION|PROGRESS|LINK|COMPRESSION|KEY_ACTION|CLIPBOARD|GRAPHEME|MAX_GRID|GRAPHICS)_.*",
         )
         .allowlist_function("gmux_engine_.*")
         .use_core()
@@ -106,6 +106,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/ghostty_bridge.h");
     println!("cargo:rerun-if-changed=src/ghostty_links.h");
     println!("cargo:rerun-if-changed=src/ghostty_shell.h");
+    println!("cargo:rerun-if-changed=src/kitty_png.h");
     println!("cargo:rerun-if-env-changed=GHOSTTY_PREFIX");
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     println!("cargo:rerun-if-changed=scripts/bootstrap-ghostty.py");
@@ -136,6 +137,10 @@ fn main() {
             "libghostty-vt terminal API is missing. Run ./scripts/bootstrap-ghostty.sh first, or set GHOSTTY_PREFIX to a compatible installation."
         );
     }
+    assert!(
+        prefix.join("include/gmux/wuffs-v0.4.c").is_file(),
+        "Wuffs PNG source is missing. Run ./scripts/bootstrap-ghostty.sh or provide include/gmux/wuffs-v0.4.c in GHOSTTY_PREFIX."
+    );
     let mut bridge = cc::Build::new();
     bridge
         .file("src/ghostty_bridge.c")

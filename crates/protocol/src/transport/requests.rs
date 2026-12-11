@@ -105,8 +105,16 @@ pub enum StreamCommand {
         daemon: crate::model::DaemonId,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         remote: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        graphics: bool,
     },
     Ping,
+    ImagesReceived {
+        through: u64,
+    },
+    ImagesReady {
+        id: u64,
+    },
     FrameInterval {
         micros: u32,
     },
@@ -268,6 +276,8 @@ pub enum StreamCommand {
         width: u16,
         #[serde(default)]
         height: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cell_subpixels: Option<[u32; 2]>,
     },
     #[serde(skip)]
     Invalid {
