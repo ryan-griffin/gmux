@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Exercise Kitty images through a PTY and independent local and remote views."""
-from base64 import b64encode
 from contextlib import ExitStack
 import shlex
 import socket
@@ -12,12 +11,9 @@ import zlib
 
 from cargo_test_support import cargo_binary
 from clipboard_test_support import ReadProbe
+from graphics_test_support import command, graphics
 from stream_test_support import Client
 from test_support import AppFixture, DelayedViewport, assert_stays, scenario, wait_for
-
-
-def command(options, pixels=b""):
-    return b"\x1b_G" + options.encode() + b";" + b64encode(pixels) + b"\x1b\\"
 
 
 def chunked(options, payload):
@@ -39,6 +35,7 @@ def png_image(width, height, pixel):
 
 
 def start_daemon(fixture):
+    fixture.env.pop("GMUX_KITTY_LOCAL_TRANSFERS", None)
     fixture.rpc("connection-edit", connection="local", remote_access=dict(
         enabled=True, listen_address="127.0.0.1:0", authentication=dict(mode="none")))
     fixture.start(cargo_binary("gmux"), "serve", stdout=subprocess.DEVNULL)
@@ -100,10 +97,6 @@ while True:
     return pane, peers, exchange
 
 
-def graphics(peer, condition=lambda _: True):
-    return peer.until(lambda h: "graphics" in h and condition(h["graphics"]))["graphics"]
-
-
 def received(peer, pixels):
     return graphics(peer, lambda g: any(im["pixels"] == pixels for im in g["images"]))
 
@@ -150,7 +143,7 @@ def check_transfers(fixture, address, stack):
         local.send("resize", cols=12, rows=4, cw=8, ch=16)
         local.until(lambda h: h.get("frame") and h["frame"]["cols"] == 12)
 
-    with scenario("The daemon accepts only inline Kitty transfers"):
+    with scenario("The default daemon accepts only inline Kitty transfers"):
         for media in "fts":
             exchange(command(f"a=q,i=41,f=32,s=1,v=1,t={media}", b"/unused"),
                      b"\x1b_Gi=41;EINVAL: unsupported medium\x1b\\")

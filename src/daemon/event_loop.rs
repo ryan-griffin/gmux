@@ -36,6 +36,9 @@ pub fn run() -> anyhow::Result<()> {
     anyhow::ensure!(signal_fd >= 0, "Could not create signal descriptor");
     let signal_fd = unsafe { OwnedFd::from_raw_fd(signal_fd) };
     let wake = gmux_platform::unix::ipc::Wake::new()?;
+    let media = crate::engine::kitty_media::enabled()
+        .then(|| crate::engine::kitty_media::Loader::new(wake.clone()))
+        .transpose()?;
     let server = gmux_platform::unix::ipc::Server::start_at(path, wake.clone())?;
     let stream_path = gmux_platform::unix::ipc::companion_path(".stream");
     if stream_path.exists() {
@@ -58,7 +61,7 @@ pub fn run() -> anyhow::Result<()> {
         }
     }
     let _cleanup = SocketCleanup(stream_path);
-    let mut daemon = Daemon::new()?;
+    let mut daemon = Daemon::new(media)?;
     let (dispatch, incoming) = network::Dispatch::new(wake.clone(), server.admission.clone());
     daemon.remote_access = remote_access::RemoteAccess::start(daemon.id, dispatch)?;
     let mut persistence = Worker::new(wake.clone());
@@ -194,10 +197,14 @@ pub fn run() -> anyhow::Result<()> {
                 .sessions
                 .values()
                 .filter_map(|session| {
-                    [session.progress_deadline(), session.graphics_deadline()]
-                        .into_iter()
-                        .flatten()
-                        .min()
+                    [
+                        session.progress_deadline(),
+                        session.graphics_deadline(),
+                        session.kitty_media_deadline(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min()
                 })
                 .min(),
             held.then_some(next_held),
@@ -426,6 +433,9 @@ pub fn run() -> anyhow::Result<()> {
                     .graphics_deadline()
                     .is_some_and(|at| timer_now >= at)
                 || session.needs_output_poll()
+                || session
+                    .kitty_media_deadline()
+                    .is_some_and(|at| timer_now >= at)
             {
                 ready.push(id);
             }
@@ -444,7 +454,8 @@ pub fn run() -> anyhow::Result<()> {
                 continue;
             };
             session.set_read_enabled(read_recipient.is_some());
-            let (update, clipboard) = session.poll_with_clipboard(recipient.is_some());
+            let (update, clipboard) =
+                session.poll_with_clipboard(recipient.is_some(), daemon.kitty_media.as_ref());
             session.set_read_enabled(false);
             let read = session.take_read_request();
             let resize = session.take_resize_request();

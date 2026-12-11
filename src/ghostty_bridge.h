@@ -217,12 +217,22 @@ typedef struct {
 } GmuxGraphicsHold;
 typedef bool (*GmuxGraphicsHoldFn)(void *userdata, const GmuxEngine *engine,
     const GmuxView *view, void *viewdata, GmuxGraphicsHold *hold);
+int gmux_engine_graphics_enable_local_transfers(GmuxEngine *engine, GmuxText temp_directory);
 typedef struct {
     size_t used, limit;
     size_t transfer_bytes, transfer_limit;
     size_t frame_slots, frame_limit;
 } GmuxImageBudget;
 void gmux_engine_attach_image_budget(GmuxEngine *engine, GmuxImageBudget *budget);
+typedef struct GmuxKittyMediaRequest GmuxKittyMediaRequest;
+typedef struct GmuxKittyMediaResult GmuxKittyMediaResult;
+GmuxKittyMediaRequest *gmux_engine_take_kitty_media(GmuxEngine *engine);
+GmuxKittyMediaResult *gmux_engine_read_kitty_media(const GmuxKittyMediaRequest *request);
+void gmux_engine_cancel_kitty_media(GmuxKittyMediaRequest *request);
+void gmux_engine_free_kitty_media_request(GmuxKittyMediaRequest *request);
+void gmux_engine_free_kitty_media_result(GmuxKittyMediaResult *result);
+void gmux_engine_complete_kitty_media(GmuxEngine *engine, const GmuxKittyMediaRequest *request,
+    GmuxKittyMediaResult *result, uint8_t status);
 uint64_t gmux_engine_graphics(const GmuxEngine *engine, uint64_t known,
     GmuxGraphicsMetrics *metrics, void *userdata, GmuxImagePlacementFn callback);
 void gmux_engine_graphics_virtual_runs(const GmuxEngine *engine, void *userdata, GmuxVirtualRunFn visit);
