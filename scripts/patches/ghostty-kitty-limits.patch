@@ -1,0 +1,672 @@
+Bound Kitty transfers, stored images, placements, and animation frames.
+
+Upstream base: 0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec (vt-1.0.0)
+
+--- a/src/terminal/kitty/graphics_storage.zig
++++ b/src/terminal/kitty/graphics_storage.zig
+@@ -17,6 +17,11 @@
+ const Command = command.Command;
+
+ const log = std.log.scoped(.kitty_gfx);
++
++const max_images = 4096;
++pub const max_placements = 4096;
++pub const max_animation_frames = 32768;
++const ImageAdmissionError = Allocator.Error || error{ImageStorageFull};
+
+ /// Process-global counter backing all generation stamps (see
+ /// ImageStorage.generation and Image.generation). This is global rather
+@@ -169,6 +174,7 @@
+     /// If the limit is reached, the oldest images will be evicted to make
+     /// space. Unused images take priority.
+     total_bytes: usize = 0,
++    animation_frames: usize = 0,
+     total_limit: usize = 320 * 1000 * 1000, // 320MB
+
+     /// A ticket for attaching pixels to an image that was added before its
+@@ -406,7 +412,7 @@
+         alloc: Allocator,
+         s: *terminal.Screen,
+         img: Image,
+-    ) Allocator.Error!void {
++    ) ImageAdmissionError!void {
+         const new_len = img.data.len();
+
+         // If the image itself is over the limit, then error immediately
+@@ -424,18 +430,14 @@
+
+         // Reserve map capacity before evicting anything so allocation failure
+         // cannot leave storage partially evicted. Existing keys need no room.
+-        if (!self.images.contains(img.id)) {
+-            try self.images.ensureUnusedCapacity(alloc, 1);
+-        }
+-
+-        // If this would put us over the limit, then evict.
+-        const total_bytes = self.total_bytes - old_len + new_len;
+-        if (total_bytes > self.total_limit) {
+-            const req_bytes = total_bytes - self.total_limit;
+-            log.info("evicting images to make space for {} bytes", .{req_bytes});
+-            if (!self.evictImageExcept(io, alloc, s, req_bytes, img.id)) {
+-                log.warn("failed to evict enough images for required bytes", .{});
+-                return error.OutOfMemory;
++        const new_id = !self.images.contains(img.id);
++        const needs_slot = new_id and self.images.count() >= max_images;
++        if (new_id and !needs_slot) try self.images.ensureUnusedCapacity(alloc, 1);
++
++        const req_bytes = (self.total_bytes - old_len + new_len) -| self.total_limit;
++        if (needs_slot or req_bytes != 0) {
++            if (!self.evictImageExcept(io, alloc, s, req_bytes, img.id, needs_slot)) {
++                return if (needs_slot) error.ImageStorageFull else error.OutOfMemory;
+             }
+         }
+
+@@ -454,7 +456,7 @@
+             // Replacing an image drops its animation frames with it,
+             // implementing the protocol rule that retransmitting the
+             // base image resets the animation.
+-            self.total_bytes -= gop.value_ptr.storageSize();
++            self.releaseImage(gop.value_ptr);
+             gop.value_ptr.deinit(alloc);
+         }
+
+@@ -482,7 +484,7 @@
+         alloc: Allocator,
+         s: *terminal.Screen,
+         img: Image,
+-    ) Allocator.Error!PendingImage {
++    ) ImageAdmissionError!PendingImage {
+         assert(img.data == .pending);
+         try self.addImage(io, alloc, s, img);
+         const stored = self.images.get(img.id).?;
+@@ -534,6 +536,8 @@
+             },
+         };
+
++        if (self.placements.count() >= max_placements and !self.placements.contains(key))
++            return error.PlacementStorageFull;
+         const gop = try self.placements.getOrPut(alloc, key);
+         if (gop.found_existing) {
+             gop.value_ptr.deinit(s);
+@@ -1164,18 +1168,41 @@
+         self: *ImageStorage,
+         io: std.Io,
+         alloc: Allocator,
+-        img: *Image,
+-    ) Allocator.Error!void {
+-        if (img.format == .rgba) return;
+-        const old = img.data.bytes() orelse return;
+-
+-        const rgba = try pixel.rgbaFromFormat(alloc, img.format, old);
+-        self.total_bytes -= old.len;
+-        self.total_bytes += rgba.len;
++        screen: *terminal.Screen,
++        target: *Image,
++    ) (Allocator.Error || error{ImageStorageFull})!*Image {
++        if (target.format == .rgba) return target;
++        const old = target.data.bytes() orelse return target;
++        const image_id = target.id;
++        const rgba_len = @as(usize, target.width) * target.height * 4;
++        if (rgba_len > self.total_limit) return error.ImageStorageFull;
++
++        const extra = rgba_len - old.len;
++        const needed = extra -| (self.total_limit -| self.total_bytes);
++        if (needed > 0) {
++            // An edit can discard unused pixels without removing drawings
++            // elsewhere on the screen.
++            var unused: usize = 0;
++            var it = self.images.iterator();
++            while (it.next()) |entry| {
++                const image = entry.value_ptr;
++                if (image.id != image_id and image.metadata.placement_count == 0)
++                    unused += image.storageSize();
++            }
++            if (unused < needed) return error.ImageStorageFull;
++        }
++
++        const rgba = try pixel.rgbaFromFormat(alloc, target.format, old);
++        errdefer alloc.free(rgba);
++        if (needed > 0 and !self.evictImageExcept(io, alloc, screen, needed, image_id, false))
++            return error.ImageStorageFull;
++        const img = self.images.getPtr(image_id).?;
++        self.total_bytes += extra;
+         img.data.deinit(alloc);
+         img.data = .{ .complete = rgba };
+         img.format = .rgba;
+         self.markImageContentChanged(io, img);
++        return img;
+     }
+
+     /// Reserve `bytes` of storage for animation frame data belonging
+@@ -1192,7 +1219,9 @@
+         s: *terminal.Screen,
+         image_id: u32,
+         bytes: usize,
++        frames: usize,
+     ) Allocator.Error!void {
++        if (frames > max_animation_frames - self.animation_frames) return error.OutOfMemory;
+         if (bytes > self.total_limit) return error.OutOfMemory;
+
+         const total_bytes = self.total_bytes + bytes;
+@@ -1208,6 +1237,7 @@
+                 s,
+                 req_bytes,
+                 image_id,
++                false,
+             )) {
+                 log.warn("failed to evict enough images for animation frame", .{});
+                 return error.OutOfMemory;
+@@ -1215,13 +1245,19 @@
+         }
+
+         self.total_bytes += bytes;
+-    }
+-
+-    /// Release a reservation made by reserveAnimationBytes, or credit
+-    /// bytes freed by deleting animation frame data.
+-    pub fn releaseAnimationBytes(self: *ImageStorage, bytes: usize) void {
++        self.animation_frames += frames;
++    }
++
++    /// Release reserved animation frame storage.
++    pub fn releaseAnimationBytes(self: *ImageStorage, bytes: usize, frames: usize) void {
+         assert(bytes <= self.total_bytes);
+         self.total_bytes -= bytes;
++        self.animation_frames -= frames;
++    }
++
++    fn releaseImage(self: *ImageStorage, img: *const Image) void {
++        const frames = if (img.animation) |anim| anim.frames.items.len else 0;
++        self.releaseAnimationBytes(img.storageSize(), frames);
+     }
+
+     /// Advance every running animation to the frame that should be
+@@ -1718,7 +1754,7 @@
+             if (!v.delete) return;
+             self.removePlacementsByImageId(s, img.id);
+             const entry = self.images.getEntry(img.id).?;
+-            self.total_bytes -= entry.value_ptr.storageSize();
++            self.releaseImage(entry.value_ptr);
+             entry.value_ptr.deinit(alloc);
+             self.images.removeByPtr(entry.key_ptr);
+             return;
+@@ -1735,7 +1771,7 @@
+             // promoted frame's bytes stay reserved and only the old root
+             // data is freed. If the promoted frame is still pending, the
+             // image's own pixels become pending.
+-            self.releaseAnimationBytes(img.data.len());
++            self.releaseAnimationBytes(img.data.len(), 1);
+             img.data.deinit(alloc);
+             const promoted = anim.frames.orderedRemove(0);
+             img.data = if (promoted.isPending())
+@@ -1745,8 +1781,14 @@
+             anim.root_gap_ms = promoted.gap_ms;
+         } else {
+             const removed = anim.frames.orderedRemove(number - 2);
+-            self.releaseAnimationBytes(removed.storageSize());
++            self.releaseAnimationBytes(removed.storageSize(), 1);
+             alloc.free(removed.data);
++        }
++
++        if (anim.frames.items.len == 0) {
++            anim.frames.clearAndFree(alloc);
++        } else if (anim.frames.items.len < anim.frames.capacity / 4) {
++            anim.frames.shrinkAndFree(alloc, anim.frames.items.len);
+         }
+
+         // Fix up the current frame.
+@@ -1772,7 +1814,7 @@
+         const entry = self.images.getEntry(image_id) orelse return;
+         if (entry.value_ptr.metadata.placement_count > 0) return;
+
+-        self.total_bytes -= entry.value_ptr.storageSize();
++        self.releaseImage(entry.value_ptr);
+         entry.value_ptr.deinit(alloc);
+         self.images.removeByPtr(entry.key_ptr);
+     }
+@@ -1815,7 +1857,7 @@
+         s: *terminal.Screen,
+         req: usize,
+     ) bool {
+-        return self.evictImageExcept(io, alloc, s, req, null);
++        return self.evictImageExcept(io, alloc, s, req, null, false);
+     }
+
+     /// Evict images while preserving `exclude_id`, used when replacing an
+@@ -1827,6 +1869,7 @@
+         s: *terminal.Screen,
+         req: usize,
+         exclude_id: ?u32,
++        needs_slot: bool,
+     ) bool {
+         assert(req <= self.total_limit);
+
+@@ -1850,7 +1893,7 @@
+                 };
+             }
+
+-            fn lessThan(lhs: @This(), rhs: @This()) bool {
++            fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
+                 if (lhs.priority != rhs.priority)
+                     return lhs.priority < rhs.priority;
+                 if (lhs.transmission != rhs.transmission)
+@@ -1859,50 +1902,63 @@
+             }
+         };
+
+-        // Evicting anything is a content mutation. This matters for the
+-        // setLimit path in particular, which doesn't otherwise mark it.
+-        // Evicted placements can also orphan relative placements of
+-        // other images, which must be reaped along with them.
+         const images_before = self.images.count();
++        const placements_before = self.placements.count();
+         defer if (self.images.count() != images_before) {
+-            _ = self.removeOrphans(s, null);
++            if (self.placements.count() != placements_before) _ = self.removeOrphans(s, null);
+             self.markMutated(io);
+         };
++        if (req == 0 and !needs_slot) return true;
++
++        // Most admissions need only one eviction. Find it without allocating
++        // or sorting the candidates for a multi-image eviction.
++        var best: ?Candidate = null;
++        var scan = self.images.iterator();
++        while (scan.next()) |entry| {
++            if (exclude_id == entry.value_ptr.id) continue;
++            const candidate = Candidate.init(entry.value_ptr);
++            if (best == null or Candidate.lessThan({}, candidate, best.?)) best = candidate;
++        }
++        const first = best orelse return false;
++        if (self.images.getPtr(first.id).?.storageSize() >= req) {
++            _ = self.removeEvictedImage(alloc, s, first.id);
++            return true;
++        }
++
++        const candidates = alloc.alloc(Candidate, images_before) catch return false;
++        defer alloc.free(candidates);
++        var len: usize = 0;
++        var it = self.images.iterator();
++        while (it.next()) |entry| {
++            if (exclude_id == entry.value_ptr.id) continue;
++            candidates[len] = Candidate.init(entry.value_ptr);
++            len += 1;
++        }
++        std.mem.sort(Candidate, candidates[0..len], {}, Candidate.lessThan);
+
+         var evicted: usize = 0;
+-        while (evicted < req) {
+-            const c = candidate: {
+-                var best: ?Candidate = null;
+-                var it = self.images.iterator();
+-                while (it.next()) |kv| {
+-                    const img = kv.value_ptr;
+-                    if (exclude_id != null and img.id == exclude_id.?) continue;
+-
+-                    const current = Candidate.init(img);
+-                    if (best == null or current.lessThan(best.?)) best = current;
+-                }
+-                break :candidate best orelse return false;
+-            };
+-
+-            var p_it = self.placements.iterator();
+-            while (p_it.next()) |entry| {
+-                if (entry.key_ptr.image_id == c.id) {
+-                    self.removePlacement(s, entry);
+-                }
+-            }
+-
+-            const entry = self.images.getEntry(c.id).?;
+-            const image_len = entry.value_ptr.storageSize();
+-            log.info("evicting image id={} bytes={}", .{ c.id, image_len });
+-
+-            evicted += image_len;
+-            self.total_bytes -= image_len;
+-
+-            entry.value_ptr.deinit(alloc);
+-            self.images.removeByPtr(entry.key_ptr);
++        for (candidates[0..len]) |candidate| {
++            if (evicted >= req) break;
++            evicted += self.removeEvictedImage(alloc, s, candidate.id);
+         }
+-
+-        return true;
++        return evicted >= req;
++    }
++
++    fn removeEvictedImage(
++        self: *ImageStorage,
++        alloc: Allocator,
++        s: *terminal.Screen,
++        id: u32,
++    ) usize {
++        const entry = self.images.getEntry(id).?;
++        if (entry.value_ptr.metadata.placement_count > 0)
++            self.removePlacementsByImageId(s, id);
++        const bytes = entry.value_ptr.storageSize();
++        log.info("evicting image id={} bytes={}", .{ id, bytes });
++        self.releaseImage(entry.value_ptr);
++        entry.value_ptr.deinit(alloc);
++        self.images.removeByPtr(entry.key_ptr);
++        return bytes;
+     }
+
+     /// State returned by scrollMarginsBegin: the final active-area
+@@ -4080,7 +4136,7 @@
+         .gap_ms = 10,
+         .pending_len = 4,
+     });
+-    try s.reserveAnimationBytes(io, alloc, t.screens.active, 1, anim.frameBytes());
++    try s.reserveAnimationBytes(io, alloc, t.screens.active, 1, anim.frameBytes(), anim.frames.items.len);
+     s.images.getPtr(1).?.animation = anim;
+     try s.addPlacement(io, alloc, t.screens.active, 1, 1, .{
+         .location = .{ .pin = try trackPin(&t, .{ .x = 0, .y = 0 }) },
+--- a/src/terminal/kitty/graphics_exec.zig
++++ b/src/terminal/kitty/graphics_exec.zig
+@@ -624,7 +624,7 @@
+         frame_img.data = .{ .complete = rgba };
+         frame_img.format = .rgba;
+     }
+-    storage.convertImageToRgba(io, alloc, img) catch |err| {
++    img = storage.convertImageToRgba(io, alloc, terminal.screens.active, img) catch |err| {
+         encodeError(&result, err);
+         return result;
+     };
+@@ -674,6 +674,7 @@
+             terminal.screens.active,
+             image_id,
+             frame_len,
++            1,
+         ) catch {
+             result.message = "ENOSPC: animation frame storage full";
+             return result;
+@@ -681,7 +682,7 @@
+         img = storage.imagePtrByIdOrNumber(image_id, 0).?;
+
+         const canvas = alloc.alloc(u8, frame_len) catch {
+-            storage.releaseAnimationBytes(frame_len);
++            storage.releaseAnimationBytes(frame_len, 1);
+             result.message = "ENOMEM: out of memory";
+             return result;
+         };
+@@ -707,7 +708,7 @@
+             .gap_ms = gap,
+         }) catch {
+             alloc.free(canvas);
+-            storage.releaseAnimationBytes(frame_len);
++            storage.releaseAnimationBytes(frame_len, 1);
+             result.message = "ENOMEM: out of memory";
+             return result;
+         };
+@@ -872,7 +873,7 @@
+         result.message = "EINVAL: image ID or number required";
+         return result;
+     }
+-    const img = storage.imagePtrByIdOrNumber(
++    var img = storage.imagePtrByIdOrNumber(
+         c.image_id,
+         c.image_number,
+     ) orelse {
+@@ -927,9 +928,10 @@
+     }
+
+     // All composition happens in RGBA.
+-    storage.convertImageToRgba(
++    img = storage.convertImageToRgba(
+         io,
+         alloc,
++        terminal.screens.active,
+         img,
+     ) catch |err| {
+         encodeError(&result, err);
+@@ -1094,12 +1096,14 @@
+     return .{ .image = img, .display = display_ };
+ }
+
+-const EncodeableError = Image.Error || Allocator.Error;
++const EncodeableError = Image.Error || Allocator.Error || error{ ImageStorageFull, PlacementStorageFull };
+
+ /// Encode an error code into a message for a response.
+ fn encodeError(r: *Response, err: EncodeableError) void {
+     switch (err) {
+         error.OutOfMemory => r.message = "ENOMEM: out of memory",
++        error.ImageStorageFull => r.message = "ENOSPC: image storage full",
++        error.PlacementStorageFull => r.message = "ENOSPC: placement storage full",
+         error.InsufficientData => r.message = "ENODATA: insufficient data",
+         error.InvalidData => r.message = "EINVAL: invalid data",
+         error.DecompressionFailed => r.message = "EINVAL: decompression failed",
+--- a/src/terminal/kitty/graphics_image.zig
++++ b/src/terminal/kitty/graphics_image.zig
+@@ -1,5 +1,6 @@
+ const std = @import("std");
+ const builtin = @import("builtin");
++const build_options = @import("terminal_options");
+ const wuffs = @import("wuffs");
+ const assert = @import("../../quirks.zig").inlineAssert;
+ const Allocator = std.mem.Allocator;
+@@ -19,8 +20,8 @@
+ /// Maximum width or height of an image. Taken directly from Kitty.
+ const max_dimension = 10000;
+
+-/// Maximum size in bytes, taken from Kitty.
+-const max_size = 400 * 1024 * 1024; // 400MB
++/// Maximum bytes buffered or inflated for one transfer.
++const max_size = if (build_options.artifact == .lib) 34 * 1024 * 1024 else 400 * 1024 * 1024;
+
+ /// An image that is still being loaded. The image should be initialized
+ /// using init on the first chunk and then addData for each subsequent
+@@ -226,7 +227,9 @@
+         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+         const pathz = std.mem.printSentinel(&buf, "{s}", .{path}, 0) catch return error.InvalidData;
+
+-        const fd = std.c.shm_open(pathz, @as(c_int, @bitCast(std.c.O{ .ACCMODE = .RDONLY })), @as(u16, 0));
++        const nonblocking = builtin.target.os.tag == .linux;
++        const flags: std.c.O = .{ .ACCMODE = .RDONLY, .NONBLOCK = nonblocking };
++        const fd = std.c.shm_open(pathz, @as(c_int, @bitCast(flags)), @as(u16, 0));
+         switch (std.posix.errno(fd)) {
+             .SUCCESS => {},
+             else => |err| {
+@@ -236,48 +239,59 @@
+         }
+         const file: std.Io.File = .{
+             .handle = fd,
+-            .flags = .{ .nonblocking = false },
++            .flags = .{ .nonblocking = nonblocking },
+         };
+-
+-        // We unlink whatever name the client sent, as the Kitty protocol
+-        // requires. So a client can remove any shared memory object that
+-        // Ghostty can open, including another app group's on macOS if it
+-        // can guess the name. This applies to any name, not just ones
+-        // without a leading slash.
+         defer file.close(io);
++
++        const stat = file.stat(io) catch |err| {
++            log.warn("unable to fstat shared memory {s}: {}", .{ path, err });
++            return error.InvalidData;
++        };
++        // Linux shared-memory objects are regular files. Verify the kind
++        // before reading or unlinking the object named by the client.
++        if (comptime nonblocking) {
++            if (stat.kind != .file) return error.InvalidData;
++        }
+         defer _ = std.c.shm_unlink(pathz);
+
+-        // The size from stat on may be larger than our expected size because
+-        // shared memory has to be a multiple of the page size.
+-        const stat_size: usize = stat: {
+-            const stat = file.stat(io) catch |err| {
+-                log.warn("unable to fstat shared memory {s}: {}", .{ path, err });
+-                return error.InvalidData;
+-            };
+-            if (stat.size <= 0) return error.InvalidData;
+-            break :stat std.math.cast(usize, stat.size) orelse
+-                return error.InvalidData;
+-        };
++        // The size from stat may be rounded up to a whole page.
++        if (stat.size == 0) return error.InvalidData;
++        const stat_size = std.math.cast(usize, stat.size) orelse return error.InvalidData;
+
+         // Get the memory range we'll read. Validate it to make sure
+         // it doesn't overflow.
+         const range = try self.sharedMemoryRange(t, stat_size);
+
+-        const map = std.posix.mmap(
+-            null,
+-            stat_size, // mmap always uses the stat size
+-            .{ .READ = true },
+-            std.c.MAP{ .TYPE = .SHARED },
+-            fd,
+-            0,
+-        ) catch |err| {
+-            log.warn("unable to mmap shared memory {s}: {}", .{ path, err });
+-            return error.InvalidData;
+-        };
+-        defer std.posix.munmap(map);
+-
+-        assert(self.data.items.len == 0);
+-        try self.data.appendSlice(alloc, map[range.start..range.end]);
++        if (comptime builtin.target.os.tag == .linux) {
++            // A producer can resize the object after fstat. A positional read
++            // reports a short buffer in that case instead of faulting on a mapping.
++            const data = try alloc.alloc(u8, range.end - range.start);
++            errdefer alloc.free(data);
++            const len = file.readPositionalAll(io, data, range.start) catch |err| {
++                log.warn("unable to read shared memory {s}: {}", .{ path, err });
++                return error.InvalidData;
++            };
++            if (len != data.len) return error.InvalidData;
++
++            assert(self.data.items.len == 0);
++            self.data = .fromOwnedSlice(data);
++        } else {
++            const map = std.posix.mmap(
++                null,
++                stat_size, // mmap always uses the stat size
++                .{ .READ = true },
++                std.c.MAP{ .TYPE = .SHARED },
++                fd,
++                0,
++            ) catch |err| {
++                log.warn("unable to mmap shared memory {s}: {}", .{ path, err });
++                return error.InvalidData;
++            };
++            defer std.posix.munmap(map);
++
++            assert(self.data.items.len == 0);
++            try self.data.appendSlice(alloc, map[range.start..range.end]);
++        }
+     }
+
+     const SharedMemoryRange = struct {
+@@ -371,12 +385,13 @@
+         const abs_buf = try alloc.alloc(u8, std.Io.Dir.max_path_bytes);
+         defer alloc.free(abs_buf);
+
+-        // Open our file right away before we do validation. This avoids
+-        // TOCTOU issues.
++        // On Linux, inspect a path-only handle before opening it for reads.
++        // This keeps device and FIFO open handlers out of the terminal parser.
++        const inspect_first = builtin.target.os.tag == .linux;
+         var file = std.Io.Dir.cwd().openFile(
+             io,
+             path,
+-            .{},
++            .{ .path_only = inspect_first },
+         ) catch |err| {
+             log.warn("failed to open image file: {}", .{err});
+             return error.InvalidData;
+@@ -419,7 +434,6 @@
+                 abs_path,
+                 "tty-graphics-protocol",
+             ) == null) return error.TemporaryFileNotNamedCorrectly;
+-            delete_path = abs_path;
+         }
+
+         // File must be a regular file
+@@ -432,6 +446,21 @@
+             log.warn("failed to stat file: {}", .{err});
+             return error.InvalidData;
+         }
++
++        if (comptime inspect_first) {
++            // Reopen the validated inode through its fd, even if the
++            // directory entry or symlink has since changed.
++            var fd_path_buf: [32]u8 = undefined;
++            const fd_path = std.fmt.bufPrint(&fd_path_buf, "/proc/self/fd/{d}", .{file.handle}) catch unreachable;
++            const readable = std.Io.Dir.cwd().openFile(io, fd_path, .{}) catch |err| {
++                log.warn("failed to open validated image file: {}", .{err});
++                return error.InvalidData;
++            };
++            file.close(io);
++            file = readable;
++        }
++
++        if (medium == .temporary_file) delete_path = abs_path;
+
+         var buf: [4096]u8 = undefined;
+         var buf_reader = file.reader(io, &buf);
+--- a/src/terminal/snapshot/kitty.zig
++++ b/src/terminal/snapshot/kitty.zig
+@@ -1402,6 +1402,7 @@
+         const current_index = try io.readInt(reader, u32);
+         const root_gap_ms = try io.readInt(reader, u32);
+         const frame_count = try io.readInt(reader, u32);
++        if (frame_count > @import("../kitty/graphics_storage.zig").max_animation_frames) valid = false;
+
+         const anim = try alloc.create(Animation);
+         anim.* = .{
+@@ -1466,7 +1467,10 @@
+         const frame_bytes = if (self.animation) |a| a.frameBytes() else 0;
+         if (base_len + frame_bytes > storage.total_limit) return;
+
+-        _ = try storage.addPendingImage(io_, alloc, screen, self.image);
++        _ = storage.addPendingImage(io_, alloc, screen, self.image) catch |err| switch (err) {
++            error.ImageStorageFull => return,
++            error.OutOfMemory => return error.OutOfMemory,
++        };
+         const anim = self.animation orelse return;
+         if (frame_bytes > 0) {
+             // Older images could not make room. Keep the image itself and
+@@ -1477,6 +1481,7 @@
+                 screen,
+                 self.image.id,
+                 frame_bytes,
++                anim.frames.items.len,
+             ) catch return;
+         }
+         storage.images.getPtr(self.image.id).?.animation = anim;
+@@ -1591,7 +1596,8 @@
+         const key = self.key orelse return;
+         const img = storage.images.getPtr(key.image_id) orelse return;
+         if (ready_generation) |ready| if (img.transmission > ready) return;
+-        if (storage.placements.contains(key)) return;
++        if (storage.placements.contains(key) or storage.placements.count() >=
++            @import("../kitty/graphics_storage.zig").max_placements) return;
+
+         var placement = self.placement;
+         switch (self.location) {
+@@ -2290,6 +2296,25 @@
+     return t;
+ }
+
++test "kitty snapshot restores at most the placement quota" {
++    const alloc = testing.allocator;
++    const io_ = testing.io;
++    var t = try testTerminal(4, 4);
++    defer t.deinit(alloc);
++    try testCommand(&t, "a=t,i=1,f=24,s=1,v=1,q=2", &.{ 0xff, 0, 0 });
++    const screen = t.screens.active;
++    const limit = @import("../kitty/graphics_storage.zig").max_placements;
++    for (0..limit + 1) |index| {
++        const decoded: DecodedPlacement = .{
++            .key = .{ .image_id = 1, .placement_id = .{ .tag = .external, .id = @intCast(index + 1) } },
++            .location = .virtual,
++            .placement = .{ .location = .virtual, .columns = 1, .rows = 1 },
++        };
++        try decoded.restore(io_, alloc, screen, .{ .storage = &.{} }, null);
++    }
++    try testing.expectEqual(limit, screen.kitty_images.placements.count());
++}
++
+ test "golden snapshot with a virtual placement" {
+     if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+     var t = try testVirtualTerminal();

@@ -414,6 +414,7 @@ fn aborting_a_blocked_write_releases_in_flight_and_queued_byte_reservations() {
         write_commands(
             writer,
             &mut queue,
+            watch::Sender::new(incoming::ImageProgress::default()).subscribe(),
             &gmux_platform::unix::ipc::Wake::new().unwrap(),
             HEARTBEAT_INTERVAL,
             RESPONSE_TIMEOUT,

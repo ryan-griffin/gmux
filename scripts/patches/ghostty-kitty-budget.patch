@@ -1,0 +1,606 @@
+Share retained Kitty image storage across terminals.
+
+Upstream base: 0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec (vt-1.0.0)
+
+--- a/src/terminal/kitty/graphics_storage.zig
++++ b/src/terminal/kitty/graphics_storage.zig
+@@ -175,6 +175,7 @@
+     /// If the limit is reached, the oldest images will be evicted to make
+     /// space. Unused images take priority.
+     total_bytes: usize = 0,
++    shared_budget: ?*SharedBudget = null,
+     animation_frames: usize = 0,
+     total_limit: usize = 320 * 1000 * 1000, // 320MB
+
+@@ -294,6 +295,59 @@
+         }
+     };
+
++    pub const SharedBudget = @import("graphics_budget.zig").Budget;
++
++    pub fn attachBudget(
++        self: *ImageStorage,
++        io: std.Io,
++        alloc: Allocator,
++        screen: *terminal.Screen,
++        budget: *SharedBudget,
++    ) void {
++        assert(self.shared_budget == null);
++        const available_frames = budget.frame_limit - budget.frame_slots;
++        if (self.animation_frames > available_frames) {
++            var images = self.images.valueIterator();
++            while (images.next()) |image| {
++                const anim = image.animation orelse continue;
++                self.releaseAnimationBytes(anim.frameBytes(), anim.frames.items.len);
++                anim.deinit(alloc);
++                alloc.destroy(anim);
++                image.animation = null;
++                self.markImageContentChanged(io, image);
++                if (self.animation_frames <= available_frames) break;
++            }
++        }
++        const excess = self.total_bytes -| (budget.limit - budget.used);
++        if (excess != 0 and (excess > self.total_limit or !self.evictImage(io, alloc, screen, excess))) {
++            const limit = self.total_limit;
++            self.setLimit(io, alloc, screen, 0);
++            self.total_limit = limit;
++        }
++        self.shared_budget = budget;
++        budget.used += self.total_bytes;
++        budget.frame_slots += self.animation_frames;
++        if (self.loading) |loading| {
++            loading.retainTransfer(budget) catch {
++                loading.destroy(alloc);
++                self.loading = null;
++            };
++        }
++    }
++
++    fn effectiveLimit(self: *const ImageStorage) usize {
++        const budget = self.shared_budget orelse return self.total_limit;
++        return @min(self.total_limit, self.total_bytes + (budget.limit - budget.used));
++    }
++
++    fn setTotalBytes(self: *ImageStorage, total: usize) void {
++        if (self.shared_budget) |budget| {
++            budget.used = budget.used - self.total_bytes + total;
++            assert(budget.used <= budget.limit);
++        }
++        self.total_bytes = total;
++    }
++
+     pub fn deinit(
+         self: *ImageStorage,
+         alloc: Allocator,
+@@ -307,6 +361,7 @@
+         var it = self.images.iterator();
+         while (it.next()) |kv| kv.value_ptr.deinit(alloc);
+         self.images.deinit(alloc);
++        self.releaseAnimationBytes(self.total_bytes, self.animation_frames);
+     }
+
+     /// Kitty image protocol is enabled if we have a non-zero limit.
+@@ -354,8 +409,9 @@
+         // Special case disabling by quickly deleting all
+         if (limit == 0) {
+             const image_limits = self.image_limits;
++            const shared_budget = self.shared_budget;
+             self.deinit(alloc, s);
+-            self.* = .{ .image_limits = image_limits };
++            self.* = .{ .image_limits = image_limits, .shared_budget = shared_budget };
+             self.markMutated(io);
+         }
+
+@@ -419,6 +475,8 @@
+
+         // If the image itself is over the limit, then error immediately
+         if (new_len > self.total_limit) return error.OutOfMemory;
++        const limit = self.effectiveLimit();
++        if (new_len > limit) return error.ImageStorageFull;
+
+         // Credit an existing image's reservation before calculating the
+         // replacement size. In particular, a completed live transmission
+@@ -436,7 +494,7 @@
+         const needs_slot = new_id and self.images.count() >= max_images;
+         if (new_id and !needs_slot) try self.images.ensureUnusedCapacity(alloc, 1);
+
+-        const req_bytes = (self.total_bytes - old_len + new_len) -| self.total_limit;
++        const req_bytes = (self.total_bytes - old_len + new_len) -| limit;
+         if (needs_slot or req_bytes != 0) {
+             if (!self.evictImageExcept(io, alloc, s, req_bytes, img.id, needs_slot)) {
+                 return if (needs_slot) error.ImageStorageFull else error.OutOfMemory;
+@@ -464,7 +522,7 @@
+
+         gop.value_ptr.* = img;
+         gop.value_ptr.metadata.placement_count = 0;
+-        self.total_bytes += new_len;
++        self.setTotalBytes(self.total_bytes + new_len);
+
+         // Stamp the stored image with a fresh generation. This gives
+         // every add/replace a unique stamp even when the same image ID
+@@ -1154,10 +1212,11 @@
+         const old = target.data.bytes() orelse return target;
+         const image_id = target.id;
+         const rgba_len = @as(usize, target.width) * target.height * 4;
+-        if (rgba_len > self.total_limit) return error.ImageStorageFull;
++        const limit = self.effectiveLimit();
++        if (rgba_len > limit) return error.ImageStorageFull;
+
+         const extra = rgba_len - old.len;
+-        const needed = extra -| (self.total_limit -| self.total_bytes);
++        const needed = extra -| (limit -| self.total_bytes);
+         if (needed > 0) {
+             // An edit can discard unused pixels without removing drawings
+             // elsewhere on the screen.
+@@ -1176,7 +1235,7 @@
+         if (needed > 0 and !self.evictImageExcept(io, alloc, screen, needed, image_id, false))
+             return error.ImageStorageFull;
+         const img = self.images.getPtr(image_id).?;
+-        self.total_bytes += extra;
++        self.setTotalBytes(self.total_bytes + extra);
+         img.data.deinit(alloc);
+         img.data = .{ .complete = rgba };
+         img.format = .rgba;
+@@ -1201,11 +1260,15 @@
+         frames: usize,
+     ) Allocator.Error!void {
+         if (frames > max_animation_frames - self.animation_frames) return error.OutOfMemory;
+-        if (bytes > self.total_limit) return error.OutOfMemory;
++        if (self.shared_budget) |budget| {
++            if (frames > budget.frame_limit - budget.frame_slots) return error.OutOfMemory;
++        }
++        const limit = self.effectiveLimit();
++        if (bytes > limit) return error.OutOfMemory;
+
+         const total_bytes = self.total_bytes + bytes;
+-        if (total_bytes > self.total_limit) {
+-            const req_bytes = total_bytes - self.total_limit;
++        if (total_bytes > limit) {
++            const req_bytes = total_bytes - limit;
+             // Excess this large cannot be recovered by evicting other
+             // images (evictImageExcept also requires it).
+             if (req_bytes > self.total_limit) return error.OutOfMemory;
+@@ -1223,15 +1286,17 @@
+             }
+         }
+
+-        self.total_bytes += bytes;
++        self.setTotalBytes(self.total_bytes + bytes);
+         self.animation_frames += frames;
++        if (self.shared_budget) |budget| budget.frame_slots += frames;
+     }
+
+     /// Release reserved animation frame storage.
+     pub fn releaseAnimationBytes(self: *ImageStorage, bytes: usize, frames: usize) void {
+         assert(bytes <= self.total_bytes);
+-        self.total_bytes -= bytes;
++        self.setTotalBytes(self.total_bytes - bytes);
+         self.animation_frames -= frames;
++        if (self.shared_budget) |budget| budget.frame_slots -= frames;
+     }
+
+     fn releaseImage(self: *ImageStorage, img: *const Image) void {
+--- a/src/terminal/Screen.zig
++++ b/src/terminal/Screen.zig
+@@ -295,6 +295,11 @@
+     else
+         void = if (build_options.kitty_graphics) .direct else {},
+
++    kitty_image_budget: if (build_options.kitty_graphics)
++        ?*kitty.graphics.ImageStorage.SharedBudget
++    else
++        void = if (build_options.kitty_graphics) null else {},
++
+     /// A simple, default terminal. If you rely on specific dimensions or
+     /// scrollback (or lack of) then do not use this directly. This is just
+     /// for callers that need some defaults.
+@@ -353,6 +358,7 @@
+             opts.kitty_image_storage_limit,
+         );
+         result.kitty_images.image_limits = opts.kitty_image_loading_limits;
++        result.kitty_images.shared_budget = opts.kitty_image_budget;
+     }
+
+     return result;
+@@ -465,6 +471,7 @@
+         // Reset kitty graphics storage
+         const image_limits = self.kitty_images.image_limits;
+         const total_limit = self.kitty_images.total_limit;
++        const shared_budget = self.kitty_images.shared_budget;
+         const dirty = self.kitty_images.dirty;
+         self.kitty_images.deinit(self.alloc, self);
+         self.kitty_images = .{
+@@ -475,6 +482,7 @@
+             .dirty = dirty,
+             .image_limits = image_limits,
+             .total_limit = total_limit,
++            .shared_budget = shared_budget,
+         };
+         self.kitty_images.markDirty();
+     }
+--- a/src/terminal/Terminal.zig
++++ b/src/terminal/Terminal.zig
+@@ -5034,6 +5034,9 @@
+                 .kitty_image_loading_limits = if (comptime build_options.kitty_graphics)
+                     primary.kitty_images.image_limits
+                 else {},
++                .kitty_image_budget = if (comptime build_options.kitty_graphics)
++                    primary.kitty_images.shared_budget
++                else {},
+             },
+         ) catch |init_err| {
+             log.warn(
+@@ -5711,6 +5714,9 @@
+                 .kitty_image_loading_limits = if (comptime build_options.kitty_graphics)
+                     primary.kitty_images.image_limits
+                 else {},
++                .kitty_image_budget = if (comptime build_options.kitty_graphics)
++                    primary.kitty_images.shared_budget
++                else {},
+             },
+         );
+     };
+--- a/src/terminal/c/terminal.zig
++++ b/src/terminal/c/terminal.zig
+@@ -2005,6 +2005,20 @@
+     return .success;
+ }
+
++pub fn gmux_set_image_budget(
++    terminal_: Terminal,
++    budget: *@import("../kitty/graphics_storage.zig").ImageStorage.SharedBudget,
++) callconv(lib.calling_conv) void {
++    if (comptime !lib.feature(.kitty_graphics)) return;
++    const wrapper = terminal_ orelse return;
++    var it = wrapper.terminal.screens.all.iterator();
++    while (it.next()) |entry| {
++        const screen = entry.value.*;
++        screen.kitty_images.attachBudget(screen.io, screen.alloc, screen, budget);
++    }
++    wrapper.stream.handler.apc_handler.attachKittyBudget(budget);
++}
++
+ pub fn reset(terminal_: Terminal) callconv(lib.calling_conv) void {
+     const wrapper = terminal_ orelse return;
+     if (wrapper.active_clipboard_read != null) return;
+--- a/src/terminal/c/main.zig
++++ b/src/terminal/c/main.zig
+@@ -200,6 +200,7 @@
+ pub const terminal_new = terminal.new;
+ pub const terminal_free = terminal.free;
+ pub const terminal_reset = terminal.reset;
++pub const terminal_gmux_set_image_budget = terminal.gmux_set_image_budget;
+ pub const terminal_resize = terminal.resize;
+ pub const terminal_gmux_resize_with_cell_subpixels = terminal.resizeWithCellSubpixels;
+ pub const terminal_set = terminal.set;
+--- a/src/lib_vt.zig
++++ b/src/lib_vt.zig
+@@ -318,6 +318,7 @@
+         @export(&c.terminal_new, .{ .name = "ghostty_terminal_new" });
+         @export(&c.terminal_free, .{ .name = "ghostty_terminal_free" });
+         @export(&c.terminal_reset, .{ .name = "ghostty_terminal_reset" });
++        @export(&c.terminal_gmux_set_image_budget, .{ .name = "ghostty_terminal_gmux_set_image_budget" });
+         @export(&c.terminal_resize, .{ .name = "ghostty_terminal_resize" });
+         @export(&c.terminal_gmux_resize_with_cell_subpixels, .{ .name = "ghostty_terminal_gmux_resize_with_cell_subpixels" });
+         @export(&c.terminal_set, .{ .name = "ghostty_terminal_set" });
+--- /dev/null
++++ b/src/terminal/kitty/graphics_budget.zig
+@@ -0,0 +1,31 @@
++const std = @import("std");
++
++pub const Budget = extern struct {
++    used: usize,
++    limit: usize,
++    transfer_bytes: usize,
++    transfer_limit: usize,
++    frame_slots: usize,
++    frame_limit: usize,
++
++    pub fn retain(self: *Budget, bytes: usize) error{TransferStorageFull}!void {
++        if (bytes > self.transfer_limit - self.transfer_bytes) return error.TransferStorageFull;
++        self.transfer_bytes += bytes;
++    }
++
++    pub fn ensureCapacity(
++        self: *Budget,
++        data: *std.ArrayList(u8),
++        alloc: std.mem.Allocator,
++        needed: usize,
++        max: usize,
++    ) !void {
++        const old = data.capacity;
++        if (needed <= old) return;
++        const limit = @min(max, old + (self.transfer_limit - self.transfer_bytes));
++        if (needed > limit) return error.TransferStorageFull;
++        const next = @min(limit, @max(needed, @max(8, old + old / 2)));
++        try data.ensureTotalCapacityPrecise(alloc, next);
++        self.transfer_bytes += data.capacity - old;
++    }
++};
+--- a/src/terminal/kitty/graphics_image.zig
++++ b/src/terminal/kitty/graphics_image.zig
+@@ -9,6 +9,7 @@
+
+ const fastmem = @import("../../fastmem.zig");
+ const animation = @import("graphics_animation.zig");
++const Budget = @import("graphics_budget.zig").Budget;
+ const command = @import("graphics_command.zig");
+ const kitty_windows = @import("windows.zig");
+ const PageList = @import("../PageList.zig");
+@@ -22,6 +23,7 @@
+
+ /// Maximum bytes buffered or inflated for one transfer.
+ const max_size = if (build_options.artifact == .lib) 34 * 1024 * 1024 else 400 * 1024 * 1024;
++pub const max_base64_size = 4 * ((max_size + 2) / 3);
+
+ /// An image that is still being loaded. The image should be initialized
+ /// using init on the first chunk and then addData for each subsequent
+@@ -56,6 +58,7 @@
+     /// The temporary directory for file transmission (null means that
+     /// temporary directory transmission is disabled).
+     temporary_directory: ?[]const u8,
++    transfer_budget: ?*Budget = null,
+
+     pub const FrameContext = struct {
+         /// The frame parameters from the initial a=f command. Chunked
+@@ -147,6 +150,10 @@
+
+         // Special case for the direct medium, we just add the chunk directly.
+         if (t.medium == .direct) {
++            if (t.more_chunks) {
++                if (cmd.data.len > max_size) return error.InvalidData;
++                try result.data.ensureTotalCapacityPrecise(alloc, cmd.data.len);
++            }
+             try result.addData(alloc, cmd.data);
+             return result;
+         }
+@@ -561,7 +568,23 @@
+         return false;
+     }
+
++    pub fn retainTransfer(self: *LoadingImage, budget: ?*Budget) !void {
++        if (budget) |pool| {
++            assert(self.transfer_budget == null);
++            try pool.retain(self.data.capacity);
++            self.transfer_budget = pool;
++        }
++    }
++
++    fn releaseTransfer(self: *LoadingImage) void {
++        if (self.transfer_budget) |pool| {
++            pool.transfer_bytes -= self.data.capacity;
++            self.transfer_budget = null;
++        }
++    }
++
+     pub fn deinit(self: *LoadingImage, alloc: Allocator) void {
++        self.releaseTransfer();
+         self.image.deinit(alloc);
+         self.data.deinit(alloc);
+     }
+@@ -585,7 +608,11 @@
+
+         // Ensure we have enough room to add the data
+         // to the end of the ArrayList before doing so.
+-        try self.data.ensureUnusedCapacity(alloc, data.len);
++        if (self.transfer_budget) |pool| {
++            try pool.ensureCapacity(&self.data, alloc, self.data.items.len + data.len, max_size);
++        } else {
++            try self.data.ensureUnusedCapacity(alloc, data.len);
++        }
+
+         const start_i = self.data.items.len;
+         self.data.items.len = start_i + data.len;
+@@ -594,6 +621,7 @@
+
+     /// Complete the chunked image, returning a completed image.
+     pub fn complete(self: *LoadingImage, alloc: Allocator) !Image {
++        self.releaseTransfer();
+         const img = &self.image;
+
+         // Decompress the data if it is compressed.
+@@ -829,6 +857,7 @@
+         DimensionsRequired,
+         DimensionsTooLarge,
+         FilePathTooLong,
++        TransferStorageFull,
+         TemporaryFileNotInTempDir,
+         TemporaryFileNotNamedCorrectly,
+         UnsupportedFormat,
+--- a/src/terminal/kitty/graphics_exec.zig
++++ b/src/terminal/kitty/graphics_exec.zig
+@@ -476,7 +476,7 @@
+         // Not the first frame, so continue loading similar to transmit
+         // but this is for a subsequent frame.
+         var result = loading.response;
+-        loading.addData(alloc, cmd.data) catch |err| {
++        appendChunk(storage, alloc, cmd.data) catch |err| {
+             encodeError(&result, err);
+             return result;
+         };
+@@ -544,6 +544,11 @@
+     // frame parameters above are saved with it; continuation chunks
+     // contribute only payload bytes.
+     if (t.more_chunks) {
++        loading.retainTransfer(storage.shared_budget) catch |err| {
++            loading.deinit(alloc);
++            encodeError(&result, err);
++            return result;
++        };
+         const loading_ptr = alloc.create(LoadingImage) catch |err| {
+             loading.deinit(alloc);
+             encodeError(&result, err);
+@@ -1009,6 +1014,15 @@
+     return .{};
+ }
+
++fn appendChunk(storage: *ImageStorage, alloc: Allocator, data: []const u8) !void {
++    const loading = storage.loading.?;
++    errdefer {
++        loading.destroy(alloc);
++        storage.loading = null;
++    }
++    try loading.addData(alloc, data);
++}
++
+ fn loadAndAddImage(
+     io: std.Io,
+     alloc: Allocator,
+@@ -1026,7 +1040,7 @@
+     var loading: LoadingImage = if (storage.loading) |loading| loading: {
+         // Note: we do NOT want to call "cmd.toOwnedData" here because
+         // we're _copying_ the data. We want the command data to be freed.
+-        try loading.addData(alloc, cmd.data);
++        try appendChunk(storage, alloc, cmd.data);
+
+         // If we have more then we're done
+         if (t.more_chunks) return .{ .image = loading.image, .more = true };
+@@ -1073,6 +1087,7 @@
+     if (t.more_chunks) {
+         // We allocate the pointer on the heap because its rare and we
+         // don't want to always pay the memory cost to keep it around.
++        try loading.retainTransfer(storage.shared_budget);
+         const loading_ptr = try alloc.create(LoadingImage);
+         errdefer alloc.destroy(loading_ptr);
+         loading_ptr.* = loading;
+@@ -1105,6 +1120,7 @@
+     switch (err) {
+         error.OutOfMemory => r.message = "ENOMEM: out of memory",
+         error.ImageStorageFull => r.message = "ENOSPC: image storage full",
++        error.TransferStorageFull => r.message = "ENOSPC: image transfer storage full",
+         error.PlacementStorageFull => r.message = "ENOSPC: placement storage full",
+         error.InsufficientData => r.message = "ENODATA: insufficient data",
+         error.InvalidData => r.message = "EINVAL: invalid data",
+--- a/src/terminal/kitty/graphics_command.zig
++++ b/src/terminal/kitty/graphics_command.zig
+@@ -55,7 +55,9 @@
+
+ /// Command parser parses the Kitty graphics protocol escape sequence.
+ pub const Parser = struct {
++    const Budget = @import("graphics_budget.zig").Budget;
+     alloc: Allocator,
++    budget: ?*Budget = null,
+
+     /// This is the list of KV pairs that we're building up.
+     kv: KV,
+@@ -115,7 +117,29 @@
+         return result;
+     }
+
++    pub fn attachBudget(self: *Parser, budget: *Budget) !void {
++        assert(self.budget == null);
++        try budget.retain(self.data.capacity);
++        self.budget = budget;
++    }
++
++    fn releaseBudget(self: *Parser) void {
++        if (self.budget) |budget| {
++            budget.transfer_bytes -= self.data.capacity;
++            self.budget = null;
++        }
++    }
++
++    fn reserve(self: *Parser, bytes: usize) !void {
++        if (self.budget) |budget| {
++            try budget.ensureCapacity(&self.data, self.alloc, self.data.items.len + bytes, self.max_bytes);
++        } else {
++            try self.data.ensureUnusedCapacity(self.alloc, bytes);
++        }
++    }
++
+     pub fn deinit(self: *Parser) void {
++        self.releaseBudget();
+         self.data.deinit(self.alloc);
+     }
+
+@@ -176,7 +200,8 @@
+
+             .data => {
+                 if (self.data.items.len >= self.max_bytes) return error.OutOfMemory;
+-                try self.data.append(self.alloc, c);
++                try self.reserve(1);
++                self.data.appendAssumeCapacity(c);
+             },
+         }
+     }
+@@ -192,7 +217,8 @@
+                 if (self.data.items.len + rem.len > self.max_bytes) {
+                     return error.OutOfMemory;
+                 }
+-                try self.data.appendSlice(self.alloc, rem);
++                try self.reserve(rem.len);
++                self.data.appendSliceAssumeCapacity(rem);
+                 return;
+             }
+
+@@ -263,6 +289,7 @@
+     /// This function will destroy the contents of self.data, it should
+     /// only be used once we are done collecting payload bytes.
+     fn decodeData(self: *Parser, alloc: Allocator) ![]const u8 {
++        self.releaseBudget();
+         if (self.data.items.len == 0) {
+             return "";
+         }
+--- a/src/terminal/apc.zig
++++ b/src/terminal/apc.zig
+@@ -12,6 +12,7 @@
+ /// apcStart, apcPut, and apcEnd functions, respectively.
+ pub const Handler = struct {
+     state: State = .inactive,
++    kitty_budget: ?*@import("kitty/graphics_budget.zig").Budget = null,
+
+     /// Maximum content bytes retained for unsupported APC identifiers. Zero
+     /// drops and ignores unknown APC values.
+@@ -30,6 +31,15 @@
+     /// matching APC sequences are ignored and are not reported as unknown.
+     enabled: std.EnumSet(Protocol) = .full,
+
++    pub fn attachKittyBudget(self: *Handler, budget: *@import("kitty/graphics_budget.zig").Budget) void {
++        self.kitty_budget = budget;
++        if (comptime build_options.kitty_graphics) {
++            if (self.state == .kitty) self.state.kitty.attachBudget(budget) catch {
++                self.state.deinit();
++                self.state = .ignore;
++            };
++        }
++    }
+     pub fn deinit(self: *Handler) void {
+         self.state.deinit();
+     }
+@@ -69,6 +79,9 @@
+                                 self.max_bytes.get(.kitty) orelse
+                                     Protocol.defaultMaxBytes(.kitty),
+                             ) };
++                            if (self.kitty_budget) |budget| {
++                                self.state.kitty.attachBudget(budget) catch unreachable;
++                            }
+                         } else {
+                             self.state = .ignore;
+                         }
+@@ -400,9 +413,12 @@
+     /// Returns the default maximum bytes for the given protocol.
+     pub fn defaultMaxBytes(self: Protocol) usize {
+         return switch (self) {
+-            // Kitty graphics payloads can be very large (e.g. full images
+-            // encoded as base64), so the default is set to 65 MiB.
+-            .kitty => 65 * 1024 * 1024,
++            // Library clients cap encoded data to the largest accepted payload.
++            // The app keeps its existing allowance for large single commands.
++            .kitty => if (build_options.artifact == .lib)
++                @import("kitty/graphics_image.zig").max_base64_size
++            else
++                65 * 1024 * 1024,
+             // Glyph protocol messages carry single glyf outlines which
+             // are small, but base64 encoding inflates them. 1 MiB is
+             // generous for any single simple-glyph record.
+--- a/src/terminal/snapshot/kitty.zig
++++ b/src/terminal/snapshot/kitty.zig
+@@ -1812,7 +1812,7 @@
+     // addData enforces the same size bound as live loading.
+     loading.addData(alloc, data) catch |err| switch (err) {
+         error.OutOfMemory => return error.OutOfMemory,
+-        error.InvalidData => {
++        error.InvalidData, error.TransferStorageFull => {
+             loading.deinit(alloc);
+             return;
+         },

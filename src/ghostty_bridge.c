@@ -6,6 +6,7 @@
 #include <string.h>
 #include <time.h>
 #include "ghostty_links.h"
+#include "kitty_png.h"
 
 // Explicit conversion keeps wire values independent of upstream enum ordering.
 static uint8_t mouse_shape_code(GhosttyMouseShape shape) {
@@ -68,7 +69,7 @@ static GhosttyColorRgb resolve_color(GhosttyStyleColor color, GhosttyColorRgb fa
     }
 }
 static inline void cell_style(GmuxCell *cell, const GhosttyStyle *style,
-    const GhosttyRenderStateColors *colors) {
+    const GhosttyRenderStateColors *colors, bool explicit_bg) {
     cell->flags = ((style->flags & GHOSTTY_STYLE_FLAG_BOLD) != 0) |
         (((style->flags & GHOSTTY_STYLE_FLAG_ITALIC) != 0) << 1) |
         (((style->flags & GHOSTTY_STYLE_FLAG_FAINT) != 0) << 2) |
@@ -76,7 +77,8 @@ static inline void cell_style(GmuxCell *cell, const GhosttyStyle *style,
         (((style->flags & GHOSTTY_STYLE_FLAG_STRIKETHROUGH) != 0) << 4) |
         (((style->flags & GHOSTTY_STYLE_FLAG_INVISIBLE) != 0) << 5);
     cell->decoration = underline_code(GHOSTTY_STYLE_UNDERLINE(*style)) |
-        ((style->flags & GHOSTTY_STYLE_FLAG_OVERLINE) ? GMUX_DECORATION_OVERLINE : 0);
+        ((style->flags & GHOSTTY_STYLE_FLAG_OVERLINE) ? GMUX_DECORATION_OVERLINE : 0) |
+        ((explicit_bg || style->flags & GHOSTTY_STYLE_FLAG_INVERSE) ? GMUX_DECORATION_EXPLICIT_BACKGROUND : 0);
     const GhosttyColorRgb *underline = NULL;
     switch (style->underline_color.tag) {
         case GHOSTTY_STYLE_COLOR_PALETTE:
@@ -132,6 +134,8 @@ struct GmuxEngine {
     GhosttyTerminalScrollbar scrollbar;
     GhosttyRenderStateRowIterator iterator;
     GhosttyRenderStateRowCells cells;
+    GhosttyRenderStateImageIterator images;
+    GhosttyKittyGraphicsPlacementIterator placements;
     GhosttyKeyEncoder encoder;
     GhosttyKeyEvent key;
     GhosttyMouseEncoder mouse_encoder;
@@ -140,12 +144,16 @@ struct GmuxEngine {
     GmuxClipboardFn clipboard;
     GmuxClipboardReadFn clipboard_read;
     GmuxGlyphHoldFn glyph_hold;
+    GmuxGraphicsHoldFn graphics_hold;
+    size_t graphics_staged;
     uint64_t read_id;
-    bool feed_osc, feed_escape, feed_st;
+    bool feeding, feed_osc, feed_escape, feed_st;
     void *userdata;
-    uint32_t cell_width, cell_height;
+    uint32_t cell_width, cell_height, held_cell[2];
+    uint32_t cell_subpixels[2], held_cell_subpixels[2];
     bool dark;
     bool held;
+    bool held_graphics;
     bool status_reported;
     GhosttyTrackedGridRef selection_start, selection_end, selection_anchor;
     OutputAnchor output_anchor;
@@ -234,6 +242,9 @@ struct GmuxView {
     bool selection_rectangle;
     GhosttyTerminalScreen selection_screen;
     Links links;
+    void *graphics_data;
+    uint32_t graphics_cell[2];
+    uint32_t graphics_cell_subpixels[2];
     bool held_used;
     bool captured;
     bool active;
@@ -342,6 +353,17 @@ void gmux_engine_view_free(GmuxView *v) {
     v->budget->count--;
     free(v);
 }
+extern void ghostty_render_state_gmux_cell_pixels(GhosttyRenderState, uint32_t, uint32_t,
+    uint32_t, uint32_t);
+
+void gmux_engine_view_graphics_size(GmuxView *v, uint32_t width, uint32_t height,
+        uint32_t subpixel_width, uint32_t subpixel_height) {
+    v->graphics_cell[0] = width;
+    v->graphics_cell[1] = height;
+    v->graphics_cell_subpixels[0] = subpixel_width;
+    v->graphics_cell_subpixels[1] = subpixel_height;
+}
+
 bool gmux_engine_view_enter(GmuxEngine *e, GmuxView *v) {
     if (v->owner != e || e->view_history) return false;
     gmux_engine_expire_render_hold(e);
@@ -354,6 +376,9 @@ bool gmux_engine_view_enter(GmuxEngine *e, GmuxView *v) {
         GhosttyRenderState render=e->render; e->render=v->render; v->render=render;
         GhosttyTerminalScrollbar scrollbar=e->scrollbar; e->scrollbar=v->scrollbar; v->scrollbar=scrollbar;
     }
+    if (!e->held)
+        ghostty_render_state_gmux_cell_pixels(e->render, v->graphics_cell[0], v->graphics_cell[1],
+            v->graphics_cell_subpixels[0], v->graphics_cell_subpixels[1]);
     GhosttyPointCoordinate point;
     if (v->viewport) {
         // A discarded viewport follows the oldest retained row, while a live
@@ -387,6 +412,8 @@ void gmux_engine_view_leave(GmuxEngine *e, GmuxView *v) {
     gmux_engine_scroll(e, 0, true);
 }
 
+static const uint64_t RENDER_HOLD_TIMEOUT_MS = 1000;
+
 static uint64_t now_ms(void) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
@@ -400,13 +427,200 @@ uint64_t gmux_engine_glyphs(const GmuxEngine *e, uint64_t known, void *userdata,
     return ghostty_terminal_gmux_glyphs(e->terminal, known, userdata, callback);
 }
 
+extern void ghostty_terminal_gmux_set_image_budget(GhosttyTerminal, GmuxImageBudget *);
+void gmux_engine_attach_image_budget(GmuxEngine *e, GmuxImageBudget *budget) {
+    ghostty_terminal_gmux_set_image_budget(e->terminal, budget);
+}
+
+static GhosttyKittyGraphics kitty_graphics(const GmuxEngine *e) {
+    GhosttyKittyGraphics graphics = NULL;
+    ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, &graphics);
+    return graphics;
+}
+
+extern uint8_t ghostty_render_state_gmux_placement_geometry(GhosttyRenderStateImageIterator,
+    uint32_t *, uint32_t *, uint64_t *, uint32_t *);
+extern void ghostty_render_state_gmux_virtual_runs(GhosttyRenderState, void *, GmuxVirtualRunFn);
+void gmux_engine_graphics_virtual_runs(const GmuxEngine *e, void *userdata, GmuxVirtualRunFn visit) {
+    ghostty_render_state_gmux_virtual_runs(e->render, userdata, visit);
+}
+
+bool gmux_engine_graphics_sources(const GmuxEngine *e, const GmuxView *v, void *userdata,
+    GmuxGraphicsSourceFn visit) {
+    GhosttyRenderStateImageIterator iterator = e->images;
+    if (ghostty_render_state_get(v->render, GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR, &iterator))
+        return false;
+    uint64_t previous = 0;
+    while (ghostty_render_state_image_iterator_next(iterator)) {
+        uint64_t generation = 0;
+        uint32_t id = 0;
+        if (ghostty_render_state_image_get(iterator, GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_GENERATION,
+                &generation) || generation == previous) continue;
+        if (ghostty_render_state_image_get(iterator, GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_ID, &id))
+            return false;
+        previous = generation;
+        if (!visit(userdata, id, generation)) return false;
+    }
+    return true;
+}
+
+uint64_t gmux_engine_graphics(const GmuxEngine *e, uint64_t known,
+    GmuxGraphicsMetrics *metrics, void *userdata, GmuxImagePlacementFn callback) {
+    GhosttyRenderState render = e->render;
+    uint64_t generation = 0;
+    uint32_t width = e->held ? e->held_cell[0] : e->cell_width;
+    uint32_t height = e->held ? e->held_cell[1] : e->cell_height;
+    const uint32_t *subpixels = e->held ? e->held_cell_subpixels : e->cell_subpixels;
+    bool same_geometry = metrics->pixels[0] == width && metrics->pixels[1] == height &&
+        metrics->subpixels[0] == subpixels[0] && metrics->subpixels[1] == subpixels[1];
+    metrics->pixels[0] = width;
+    metrics->pixels[1] = height;
+    memcpy(metrics->subpixels, subpixels, sizeof(metrics->subpixels));
+    if (!width || !height ||
+        ghostty_render_state_get(render, GHOSTTY_RENDER_STATE_DATA_IMAGE_PLACEMENTS_GENERATION, &generation) ||
+        (generation == known && (same_geometry || !generation))) return generation;
+
+    GhosttyRenderStateImageIterator iterator = e->images;
+    if (ghostty_render_state_get(render, GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR, &iterator))
+        return 0;
+    static const GhosttyRenderStateImageData keys[] = {
+        GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_ID, GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_GENERATION,
+        GHOSTTY_RENDER_STATE_IMAGE_DATA_Z, GHOSTTY_RENDER_STATE_IMAGE_DATA_LAYER,
+        GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_COL, GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_ROW,
+        GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_X, GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_Y,
+        GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_WIDTH, GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_HEIGHT,
+        GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_X, GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_Y,
+        GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_WIDTH, GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_HEIGHT,
+    };
+    while (ghostty_render_state_image_iterator_next(iterator)) {
+        GmuxImagePlacement p = {0};
+        GhosttyImageLayer layer;
+        void *values[] = {
+            &p.id, &p.generation, &p.z, &layer, &p.cell[0], &p.cell[1],
+            &p.offset[0], &p.offset[1], &p.size[0], &p.size[1],
+            &p.source[0], &p.source[1], &p.source[2], &p.source[3],
+        };
+        if (ghostty_render_state_image_get_multi(iterator, sizeof(keys) / sizeof(keys[0]),
+            keys, values, NULL)) continue;
+        switch (layer) {
+            case GHOSTTY_IMAGE_LAYER_BELOW_BACKGROUND: p.layer = 0; break;
+            case GHOSTTY_IMAGE_LAYER_BELOW_TEXT: p.layer = 1; break;
+            case GHOSTTY_IMAGE_LAYER_ABOVE_TEXT: p.layer = 2; break;
+            default: continue;
+        }
+        if (p.size[0] && p.size[1] && p.source[2] && p.source[3]) {
+            p.sizing = ghostty_render_state_gmux_placement_geometry(
+                iterator, p.source_subpixels, p.virtual_anchor, &p.anchor_runs_stamp, p.fit_rows);
+            if (!callback(userdata, &p, metrics)) break;
+        }
+    }
+    return generation;
+}
+
+bool gmux_engine_image(const GmuxEngine *e, uint32_t id, uint64_t generation, GmuxImage *out) {
+    GhosttyKittyGraphicsImage image = ghostty_kitty_graphics_image(kitty_graphics(e), id);
+    if (!image) return false;
+    static const GhosttyKittyGraphicsImageData keys[] = {
+        GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_GENERATION, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH,
+        GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT,
+        GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,
+    };
+    uint64_t actual;
+    GhosttyKittyImageFormat format;
+    GhosttyString pixels;
+    void *values[] = { &actual, &out->width, &out->height, &format, &pixels };
+    if (ghostty_kitty_graphics_image_get_multi(image, sizeof(keys) / sizeof(keys[0]),
+        keys, values, NULL) || actual != generation) return false;
+    switch (format) {
+        case GHOSTTY_KITTY_IMAGE_FORMAT_GRAY: out->channels = 1; break;
+        case GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA: out->channels = 2; break;
+        case GHOSTTY_KITTY_IMAGE_FORMAT_RGB: out->channels = 3; break;
+        case GHOSTTY_KITTY_IMAGE_FORMAT_RGBA: out->channels = 4; break;
+        default: return false;
+    }
+    out->pixels = (GmuxText){pixels.ptr, pixels.len};
+    return true;
+}
+
+extern GhosttyResult ghostty_kitty_graphics_gmux_animation_tick(GhosttyKittyGraphics,
+    uint64_t, uint64_t *, uint32_t (*)(void *), GmuxImageChangedFn, void *);
+
+typedef struct {
+    const GmuxView *view;
+    GmuxGraphicsIdsFn get_ids;
+    const uint32_t *ids;
+    size_t remaining;
+    GmuxImageChangedFn changed;
+    void *userdata;
+} AnimationVisibility;
+
+static uint32_t next_visible_image(void *data) {
+    AnimationVisibility *visibility = data;
+    while (!visibility->remaining) {
+        const GmuxView *view = visibility->view;
+        if (!view) return 0;
+        visibility->view = view->next;
+        if (view->active && !view->failed && view->graphics_data)
+            visibility->remaining = visibility->get_ids(view->graphics_data, &visibility->ids);
+    }
+    visibility->remaining--;
+    return *visibility->ids++;
+}
+
+static void animation_changed(void *data, uint32_t id) {
+    const AnimationVisibility *visibility = data;
+    visibility->changed(visibility->userdata, id);
+}
+
+void gmux_engine_graphics_tick(GmuxEngine *e, uint64_t *delay_ms, GmuxGraphicsIdsFn ids,
+    GmuxImageChangedFn changed, void *userdata) {
+    *delay_ms = UINT64_MAX;
+    if (e->held) {
+        uint64_t end = e->hold_started_ms + RENDER_HOLD_TIMEOUT_MS;
+        uint64_t now = now_ms();
+        *delay_ms = end > now ? end - now : 1;
+        return;
+    }
+    GhosttyKittyGraphics graphics = kitty_graphics(e);
+    uint64_t before = 0, next;
+    if (ghostty_kitty_graphics_get(graphics, GHOSTTY_KITTY_GRAPHICS_DATA_GENERATION, &before) || !before)
+        return;
+    GmuxView *view = e->views;
+    while (view && (!view->active || view->failed || !view->graphics_data)) view = view->next;
+    if (!view) return;
+    AnimationVisibility visibility = {
+        .view = view, .get_ids = ids, .changed = changed, .userdata = userdata,
+    };
+    uint64_t now = now_ms();
+    if (ghostty_kitty_graphics_gmux_animation_tick(graphics, now, &next, next_visible_image,
+        animation_changed, &visibility) == GHOSTTY_SUCCESS)
+        *delay_ms = next > now ? next - now : 1;
+}
+
+void gmux_engine_view_graphics_data(GmuxView *v, void *viewdata) {
+    v->graphics_data = viewdata;
+}
+
+bool gmux_engine_view_captured(const GmuxView *v) {
+    return v->captured;
+}
+
+void gmux_engine_graphics_hold_callback(GmuxEngine *e, GmuxGraphicsHoldFn callback) {
+    e->graphics_hold = callback;
+}
+
 void gmux_engine_glyph_hold_callback(GmuxEngine *e, GmuxGlyphHoldFn callback) {
     e->glyph_hold = callback;
 }
 
 static void end_render_hold(GmuxEngine *e) {
     if (e->held && e->glyph_hold) e->glyph_hold(e->userdata, e, false);
+    if (e->held && !e->feeding && e->graphics_hold) {
+        GmuxGraphicsHold graphics = {0};
+        e->graphics_hold(e->userdata, e, NULL, NULL, &graphics);
+    }
     e->held=false;
+    e->held_graphics=false;
     e->links.valid=false;
     links_free(&e->link_scratch.spare);
     links_free(&e->held_links);
@@ -420,7 +634,21 @@ static void render_hold(GhosttyTerminal terminal, void *ud, bool held) {
     if (held) {
         // Capture at the exact start of the hold, even if the same PTY chunk
         // contains the next frame. Keep it visible until that frame is complete.
+        ghostty_render_state_gmux_cell_pixels(e->render, 0, 0, 0, 0);
         if (ghostty_render_state_update(e->render, terminal)) return;
+        // A subscriber that joins mid-hold can reveal placements outside the
+        // owner's viewport. It needs a capture in its own geometry.
+        GhosttyKittyGraphicsPlacementIterator placements = e->placements;
+        bool held_graphics = !ghostty_kitty_graphics_get(kitty_graphics(e),
+            GHOSTTY_KITTY_GRAPHICS_DATA_PLACEMENT_ITERATOR, &placements) &&
+            ghostty_kitty_graphics_placement_next(placements);
+        GhosttyTerminalScreen screen = GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+        ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen);
+        GmuxGraphicsHold graphics = {
+            .held = true,
+            .alternate_screen = screen != GHOSTTY_TERMINAL_SCREEN_PRIMARY,
+        };
+        if (e->graphics_hold) e->graphics_hold(e->userdata, e, NULL, NULL, &graphics);
         if (e->glyph_hold) e->glyph_hold(e->userdata, e, true);
         e->links.valid=false;
         ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &e->scrollbar);
@@ -441,6 +669,8 @@ static void render_hold(GhosttyTerminal terminal, void *ud, bool held) {
             v->budget->used += additional;
             v->captured=false;
             if (!v->render) ghostty_render_state_new(&v->budget->allocator, &v->render);
+            ghostty_render_state_gmux_cell_pixels(v->render, v->graphics_cell[0], v->graphics_cell[1],
+                v->graphics_cell_subpixels[0], v->graphics_cell_subpixels[1]);
             // Reapplying the current default dirties Ghostty's terminal
             // palette without changing OSC overrides. DIRTY_FULL on a render
             // cache only controls extraction; other caches consumed the rows.
@@ -452,6 +682,8 @@ static void render_hold(GhosttyTerminal terminal, void *ud, bool held) {
                 !ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &v->scrollbar)) {
                 links_capture(terminal, v->render, e->iterator, &v->links, &e->link_scratch, ++e->link_revision, false);
                 v->captured=true;
+                if (e->graphics_hold && v->graphics_data &&
+                    !e->graphics_hold(e->userdata, e, v, v->graphics_data, &graphics)) v->captured=false;
             } else {
                 v->failed=true;
                 // An unsuccessful update may leave an incomplete cache.
@@ -467,17 +699,26 @@ static void render_hold(GhosttyTerminal terminal, void *ud, bool held) {
             v->budget->links_reserved -= released;
         }
         e->hold_started_ms = now_ms();
+        e->held_cell[0] = e->cell_width;
+        e->held_cell[1] = e->cell_height;
+        memcpy(e->held_cell_subpixels, e->cell_subpixels, sizeof(e->held_cell_subpixels));
+        e->held_graphics = held_graphics;
+        e->graphics_staged += graphics.staged_bytes;
     }
     if (held) e->held=true;
     else end_render_hold(e);
 }
 
 bool gmux_engine_expire_render_hold(GmuxEngine *e) {
-    if (!e->held || now_ms() - e->hold_started_ms < 1000) return false;
+    if (!e->held || now_ms() - e->hold_started_ms < RENDER_HOLD_TIMEOUT_MS) return false;
     GhosttyTerminalModeConfig mode = {.mode = GHOSTTY_MODE_SYNCHRONIZED_OUTPUT, .value = false};
     ghostty_terminal_set(e->terminal, GHOSTTY_TERMINAL_OPT_MODE, &mode);
     end_render_hold(e);
     return true;
+}
+
+bool gmux_engine_held_graphics(const GmuxEngine *e) {
+    return e->held_graphics;
 }
 
 static void write_pty(GhosttyTerminal t, void *ud, const uint8_t *data, size_t len) {
@@ -723,6 +964,8 @@ void gmux_engine_free(GmuxEngine *e) {
     ghostty_mouse_encoder_free(e->mouse_encoder);
     ghostty_key_encoder_free(e->encoder);
     ghostty_render_state_row_cells_free(e->cells);
+    ghostty_render_state_image_iterator_free(e->images);
+    ghostty_kitty_graphics_placement_iterator_free(e->placements);
     ghostty_render_state_row_iterator_free(e->iterator);
     ghostty_render_state_free(e->render);
     ghostty_terminal_free(e->terminal);
@@ -745,6 +988,8 @@ static GmuxEngine *engine_new(GhosttyTerminal terminal, void *ud, GmuxEventFn cb
     if (ghostty_render_state_new(NULL, &e->render) ||
         ghostty_render_state_row_iterator_new(NULL, &e->iterator) ||
         ghostty_render_state_row_cells_new(NULL, &e->cells) ||
+        ghostty_render_state_image_iterator_new(NULL, &e->images) ||
+        ghostty_kitty_graphics_placement_iterator_new(NULL, &e->placements) ||
         ghostty_key_encoder_new(NULL, &e->encoder) ||
         ghostty_key_event_new(NULL, &e->key) ||
         ghostty_mouse_encoder_new(NULL, &e->mouse_encoder) ||
@@ -761,7 +1006,9 @@ static GmuxEngine *engine_new(GhosttyTerminal terminal, void *ud, GmuxEventFn cb
     ghostty_terminal_set(e->terminal, GHOSTTY_TERMINAL_OPT_RENDER_HOLD, render_hold);
     ghostty_terminal_set(e->terminal, GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT, progress_report);
     const bool glyph_protocol = true;
-    if (ghostty_terminal_set(e->terminal, GHOSTTY_TERMINAL_OPT_GLYPH_PROTOCOL, &glyph_protocol) ||
+    const uint64_t image_limit = GMUX_GRAPHICS_MAX_PIXEL_BYTES;
+    if (ghostty_terminal_set(e->terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &image_limit) ||
+        ghostty_terminal_set(e->terminal, GHOSTTY_TERMINAL_OPT_GLYPH_PROTOCOL, &glyph_protocol) ||
         ghostty_terminal_set(e->terminal, GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS, program_status) ||
         ghostty_terminal_set(e->terminal, GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT, semantic_prompt) ||
         ghostty_terminal_set(e->terminal, GHOSTTY_TERMINAL_OPT_RESET, shell_reset)) {
@@ -784,7 +1031,7 @@ static GmuxEngine *engine_new(GhosttyTerminal terminal, void *ud, GmuxEventFn cb
 
 GmuxEngine *gmux_engine_new(void *ud, GmuxEventFn cb) {
     GhosttyTerminal terminal = NULL;
-    if (ghostty_terminal_new(NULL, &terminal, 80, 24)) return NULL;
+    if (gmux_kitty_png_init() || ghostty_terminal_new(NULL, &terminal, 80, 24)) return NULL;
     return engine_new(terminal, ud, cb);
 }
 
@@ -920,13 +1167,15 @@ static const GhosttyAllocator snapshot_allocator = {.vtable = &snapshot_vtable};
 
 int gmux_engine_restore(const uint8_t *data, size_t len, const GmuxRetentionLimits *limits,
     void *userdata, GmuxEventFn callback, GmuxEngine **out, uint16_t *cols, uint16_t *rows) {
+    int result = gmux_kitty_png_init();
+    if (result) return result;
     GhosttySnapshotDecoder decoder = NULL;
     GhosttyTerminal terminal = NULL;
     const bool enabled = true;
     const size_t continuation_max = 0;
     size_t used = 0, consumed = 0;
     snapshot_usage = &used;
-    int result = ghostty_snapshot_decoder_new_buf(&snapshot_allocator, &decoder, data, len);
+    result = ghostty_snapshot_decoder_new_buf(&snapshot_allocator, &decoder, data, len);
     if (!result) result = ghostty_snapshot_decoder_set(decoder,
         GHOSTTY_SNAPSHOT_DECODER_OPT_MAX_CONTINUATION_BYTES, &continuation_max);
     if (!result) result = ghostty_snapshot_decoder_set(decoder,
@@ -1046,6 +1295,8 @@ int gmux_engine_use_view_appearance(GmuxEngine *e, GmuxView *v) {
 bool gmux_engine_feed(GmuxEngine *e, const uint8_t *data, size_t len, size_t *consumed) {
     *consumed = 0;
     if (e->read_id) return false;
+    e->feeding = true;
+    e->graphics_staged = 0;
     bool changed = false;
     unsigned stops = 0;
     while (*consumed < len && !e->read_id && stops++ < 64) {
@@ -1067,7 +1318,8 @@ bool gmux_engine_feed(GmuxEngine *e, const uint8_t *data, size_t len, size_t *co
         ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_VT_GROUND, &was_ground);
         if (e->clear_pending && was_ground) changed |= gmux_engine_clear_screen(e) == 0;
         GhosttyTerminalWriteStop stop = GHOSTTY_INIT_SIZED(GhosttyTerminalWriteStop);
-        uint32_t boundaries = GHOSTTY_TERMINAL_BOUNDARY_OSC_START | GHOSTTY_TERMINAL_BOUNDARY_OSC_END;
+        uint32_t boundaries = GHOSTTY_TERMINAL_BOUNDARY_OSC_START |
+            GHOSTTY_TERMINAL_BOUNDARY_OSC_END | GHOSTTY_TERMINAL_BOUNDARY_APC_END;
         if (e->clear_pending && !was_ground) boundaries |= GHOSTTY_TERMINAL_BOUNDARY_GROUND;
         int rc = ghostty_terminal_vt_write_until(e->terminal, part, left, boundaries, &stop);
         if (rc != GHOSTTY_SUCCESS && rc != GHOSTTY_NO_VALUE) break;
@@ -1086,7 +1338,8 @@ bool gmux_engine_feed(GmuxEngine *e, const uint8_t *data, size_t len, size_t *co
             changed |= !bare_escape;
         }
         *consumed += stop.consumed;
-        if (!stop.consumed) break;
+        // Kitty APCs can replace pixels needed by the next synchronized frame.
+        if (!stop.consumed || e->graphics_staged >= 1024 * 1024) break;
     }
     if (e->clear_pending && !e->read_id) {
         bool ground = false;
@@ -1097,6 +1350,7 @@ bool gmux_engine_feed(GmuxEngine *e, const uint8_t *data, size_t len, size_t *co
         e->text_generation++;
         if (e->prompt_count || e->output.point || e->completed_output.point) shell_prune(e);
     }
+    e->feeding = false;
     return changed;
 }
 
@@ -1143,11 +1397,16 @@ int gmux_engine_cursor_style(GmuxEngine *e, uint8_t style) {
     if (!result) e->appearance=appearance;
     return result;
 }
-int gmux_engine_resize(GmuxEngine *e, uint16_t cols, uint16_t rows, uint32_t cw, uint32_t ch) {
+extern GhosttyResult ghostty_terminal_gmux_resize_with_cell_subpixels(GhosttyTerminal,
+    uint16_t, uint16_t, uint32_t, uint32_t, uint32_t, uint32_t);
+
+int gmux_engine_resize(GmuxEngine *e, uint16_t cols, uint16_t rows, uint32_t cw, uint32_t ch,
+        uint32_t subpixel_width, uint32_t subpixel_height) {
     uint16_t previous_cols = 0, previous_rows = 0;
     ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_COLS, &previous_cols);
     ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_ROWS, &previous_rows);
-    int result = ghostty_terminal_resize(e->terminal, cols, rows, cw, ch);
+    int result = ghostty_terminal_gmux_resize_with_cell_subpixels(
+        e->terminal, cols, rows, cw, ch, subpixel_width, subpixel_height);
     if (result) return result;
     if (cols != previous_cols || rows != previous_rows) {
         e->text_generation++;
@@ -1157,6 +1416,8 @@ int gmux_engine_resize(GmuxEngine *e, uint16_t cols, uint16_t rows, uint32_t cw,
     // Libghostty sends the resize report itself, using these same metrics.
     e->cell_width = cw;
     e->cell_height = ch;
+    e->cell_subpixels[0] = subpixel_width;
+    e->cell_subpixels[1] = subpixel_height;
     return 0;
 }
 void gmux_engine_scroll(GmuxEngine *e, intptr_t delta, bool bottom) {
@@ -1250,7 +1511,6 @@ static int update_history_cache(GmuxEngine *e, const GmuxFrame *frame,
         if (!history->anchor || ghostty_tracked_grid_ref_point(history->anchor,
                 GHOSTTY_POINT_TAG_SCREEN, &point) || point.y >= history->history_rows ||
             point.y >= frame->scrollback.total - frame->rows ||
-            (history->history_rows == 1 && history->text_generation != e->text_generation) ||
             (history->history_rows > 1 && (!history->previous ||
                 ghostty_tracked_grid_ref_point(history->previous, GHOSTTY_POINT_TAG_SCREEN, &previous) ||
                 previous.y + 1 != point.y))) {
@@ -1259,7 +1519,9 @@ static int update_history_cache(GmuxEngine *e, const GmuxFrame *frame,
             history->state.origin += history->history_rows - 1 - point.y;
         }
     }
-    if (reset) {
+    if (reset) history->state.grid_generation++;
+    // With only one anchor, invalidate cached text on writes even if the grid is stable.
+    if (reset || history->history_rows == 1) {
         if (++history->state.generation == 0) history->state.generation = 1;
         history->state.origin = 0;
     }
@@ -1347,12 +1609,13 @@ int gmux_engine_snapshot(GmuxEngine *e, GmuxFrame *frame, bool pty_password_inpu
             GmuxCell *cell = &value;
             GhosttyColorRgb fg = colors.foreground, bg = colors.background;
             ghostty_render_state_row_cells_get(e->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &fg);
-            ghostty_render_state_row_cells_get(e->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &bg);
+            bool explicit_bg = ghostty_render_state_row_cells_get(
+                e->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &bg) == GHOSTTY_SUCCESS;
             GhosttyStyle style = {0};
             ghostty_render_state_row_cells_get(e->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style);
             if (style.flags & GHOSTTY_STYLE_FLAG_INVERSE) { GhosttyColorRgb swap = fg; fg = bg; bg = swap; }
             memcpy(cell->fg, &fg, 3); memcpy(cell->bg, &bg, 3);
-            cell_style(cell, &style, &colors);
+            cell_style(cell, &style, &colors, explicit_bg);
             GhosttyCell raw;
             GhosttyCellWide wide = GHOSTTY_CELL_WIDE_NARROW;
             ghostty_render_state_row_cells_get(e->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &raw);
@@ -1591,7 +1854,10 @@ size_t gmux_engine_key(GmuxEngine *e, const char *name, uint16_t physical,
     if (ghostty_key_encoder_encode(e->encoder, e->key, out, cap, &written)) return 0;
     return written;
 }
+extern bool ghostty_mouse_encoder_gmux_uses_pixels(GhosttyMouseEncoder);
+
 size_t gmux_engine_mouse(GmuxEngine *e, float x, float y, uint32_t cw, uint32_t ch,
+    uint32_t subpixel_width, uint32_t subpixel_height,
     int action, int button, uint16_t mods, bool pressed, uint8_t *out, size_t cap) {
     ghostty_mouse_encoder_set_from_terminal(e->mouse_encoder, e->terminal);
     uint16_t cols = 80, rows = 24;
@@ -1600,6 +1866,12 @@ size_t gmux_engine_mouse(GmuxEngine *e, float x, float y, uint32_t cw, uint32_t 
     GhosttyMouseEncoderSize size = GHOSTTY_INIT_SIZED(GhosttyMouseEncoderSize);
     size.cell_width = cw; size.cell_height = ch;
     size.screen_width = cw * cols; size.screen_height = ch * rows;
+    if (cw && ch && subpixel_width && subpixel_height && ghostty_mouse_encoder_gmux_uses_pixels(e->mouse_encoder)) {
+        x = x * ((double)subpixel_width / (65536.0 * cw));
+        y = y * ((double)subpixel_height / (65536.0 * ch));
+        size.screen_width = ((uint64_t)subpixel_width * cols + 65535) / 65536;
+        size.screen_height = ((uint64_t)subpixel_height * rows + 65535) / 65536;
+    }
     ghostty_mouse_encoder_set(e->mouse_encoder, GHOSTTY_MOUSE_ENCODER_OPT_SIZE, &size);
     ghostty_mouse_encoder_set(e->mouse_encoder, GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED, &pressed);
     ghostty_mouse_event_set_position(e->mouse, (GhosttyMousePosition){x, y});
@@ -1675,7 +1947,8 @@ int gmux_engine_styled_rows(GmuxEngine *e, uint32_t start, size_t rows,
             }
             if (style.flags & GHOSTTY_STYLE_FLAG_INVERSE) { GhosttyColorRgb swap = fg; fg = bg; bg = swap; }
             memcpy(cell->fg, &fg, 3); memcpy(cell->bg, &bg, 3);
-            cell_style(cell, &style, &colors);
+            cell_style(cell, &style, &colors, style.bg_color.tag != GHOSTTY_STYLE_COLOR_NONE ||
+                tag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE || tag == GHOSTTY_CELL_CONTENT_BG_COLOR_RGB);
             if (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL) cell->flags |= 64;
             if (wide == GHOSTTY_CELL_WIDE_SPACER_HEAD) cell->flags |= 128;
             if (grid_text(&ref, cell, text) || !write(userdata, index * cols + x, cell)) return -1;

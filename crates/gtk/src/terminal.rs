@@ -77,6 +77,13 @@ struct DragSelectionRequest {
     grid: (u16, u16),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PixelGeometry {
+    cell: (u32, u32),
+    canvas: (u16, u16),
+    cell_subpixels: [u32; 2],
+}
+
 pub struct Terminal {
     pub id: PaneRef,
     pub root: gtk::Box,
@@ -114,7 +121,7 @@ pub struct Terminal {
     selection_anchor: ValueCell<Option<usize>>,
     metrics: ValueCell<(f64, f64)>,
     grid: ValueCell<(u16, u16)>,
-    pixel_geometry: ValueCell<Option<(u32, u32, u16, u16)>>,
+    pixel_geometry: ValueCell<Option<PixelGeometry>>,
     pending_size: ValueCell<Option<(u16, u16)>>,
     size_timer: RefCell<Option<glib::SourceId>>,
     zoom: ValueCell<f64>,
@@ -351,6 +358,7 @@ impl Terminal {
         terminal.root.connect_unmap(move |_| {
             if let Some(terminal) = weak.upgrade() {
                 terminal.clipboard.cancel_pane(id, &terminal.session);
+                terminal.renderer.borrow_mut().clear_graphics();
             }
         });
         gtk::style_context_add_provider_for_display(
@@ -615,9 +623,16 @@ impl Terminal {
                 x += (displayed.logical(visual) as f64 - visual as f64) * displayed.metrics.0;
             }
         }
+        let (pixel_cw, pixel_ch) = self
+            .pixel_geometry
+            .get()
+            .map_or((cw as u32, ch as u32), |geometry| geometry.cell);
         let result = self.session.borrow().mouse(
-            (x.max(0.0) as f32, y.max(0.0) as f32),
-            (cw as u32, ch as u32),
+            (
+                (x.max(0.0) * (f64::from(pixel_cw) / cw)) as f32,
+                (y.max(0.0) * (f64::from(pixel_ch) / ch)) as f32,
+            ),
+            (pixel_cw, pixel_ch),
             action,
             button,
             mods(modifiers),
@@ -1027,21 +1042,29 @@ impl Terminal {
         );
         let mut session = self.session.borrow_mut();
         let exited = session.exited();
-        let pixel_geometry = (
-            cw as u32,
-            ch as u32,
-            width.clamp(0, u16::MAX as i32) as u16,
-            height.clamp(0, u16::MAX as i32) as u16,
-        );
+        let (scale, origin) = self.surface_position();
+        // PTY size reports and Kitty coordinates use device pixels.
+        let [pixel_cw, pixel_ch] = [cw * scale, ch * scale];
+        let pixel_geometry = PixelGeometry {
+            cell: (
+                pixel_cw.round().max(1.0) as u32,
+                pixel_ch.round().max(1.0) as u32,
+            ),
+            canvas: (
+                (f64::from(width) * scale).round() as u16,
+                (f64::from(height) * scale).round() as u16,
+            ),
+            cell_subpixels: [pixel_cw, pixel_ch].map(|pixels| {
+                (pixels * f64::from(gmux_protocol::graphics::SOURCE_SUBPIXELS)).round() as u32
+            }),
+        };
         let grid_changed = self.grid.get() != (cols, rows);
         if grid_changed || self.pixel_geometry.get() != Some(pixel_geometry) {
-            if let Err(error) = session.resize(
-                cols,
-                rows,
-                pixel_geometry.0,
-                pixel_geometry.1,
-                pixel_geometry.2,
-                pixel_geometry.3,
+            if let Err(error) = session.resize_with_cell_subpixels(
+                (cols, rows),
+                pixel_geometry.cell,
+                pixel_geometry.canvas,
+                Some(pixel_geometry.cell_subpixels),
             ) {
                 eprintln!("{error}");
                 return;
@@ -1063,13 +1086,13 @@ impl Terminal {
         let selection = self.selection.borrow().and_then(|selection| {
             selection.viewport(e.frame.scrollback.offset, e.frame.cols, e.cells.len())
         });
-        let (scale, origin) = self.surface_position();
         let scene = Scene {
             frame: Frame {
                 cursor_visible: e.frame.cursor_visible * u8::from(self.cursor.visible()),
                 ..e.frame
             },
             cells: e.cells,
+            graphics: e.graphics,
             bidi: bidi.as_deref(),
             metrics: (cw, ch),
             scale,

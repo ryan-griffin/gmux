@@ -225,6 +225,35 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
                 other.write("\x1b]2;TRANSFER_FAIR\x07")
                 wait_for(lambda: fixture.rpc("_metadata", pane=other.pane)["meta"]["title"] == "TRANSFER_FAIR")
                 wait_for(lambda: b"status=EBUSY" in p.bytes(), timeout=8)
+
+            if remote:
+                with scenario("an image waiting for credit leaves another pane interactive"):
+                    image, text = Probe(fixture), Probe(fixture)
+                    peer = client(image)
+                    peer.send("subscribe", panes=[image.pane, text.pane])
+                    peer.send("resize", cols=12, rows=4, cw=8, ch=16)
+                    peer.barrier("image-size")
+                    peer.ack_chunks = False
+                    image.write_image()
+                    while peer.images_received == 0:
+                        peer.read_record()
+                    assert peer.staged is not None
+
+                    peer.pane = text.pane
+                    text.write("ECHO_DURING_IMAGE")
+                    peer.output("ECHO_DURING_IMAGE")
+                    peer.send("user-paste", serial=1, destination="clipboard", epoch=1, mimes=["text/plain"])
+                    event = peer.until(lambda h: h.get("pane") == text.pane
+                                       and h.get("event", {}).get("kind") == "paste_text")["event"]
+                    peer.send("user-paste-text", serial=event["serial"], epoch=event["epoch"],
+                              text="PASTE_DURING_IMAGE")
+                    wait_for(lambda: b"PASTE_DURING_IMAGE" in text.bytes(), timeout=3)
+                    assert peer.staged is not None
+
+                    peer.ack_chunks = True
+                    peer.send("images-received", through=peer.images_received)
+                    peer.until(lambda h: h.get("meta", {}).get("id") == image.pane
+                               and h.get("graphics", {}).get("images"))
         finally:
             for peer in peers: peer.close()
     (artifacts / "clipboard-read-measurements.json").write_text(json.dumps(measurements, indent=2) + "\n")

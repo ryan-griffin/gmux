@@ -137,7 +137,8 @@ requests, grants, or clipboard bytes. History checkpoints omit unfinished parser
 input as well, so partial clipboard control strings are never saved. Deny
 suppresses unsolicited data reads from the pane for 30 seconds. A genuine user
 paste still authorizes its one-use follow-up. GTK allows 15 seconds to answer a
-request and five seconds to read its content.
+request and five seconds to read its content. The daemon adds up to 30 seconds
+for request delivery while an image offer or transfer is pending.
 
 A targets-only Kitty request is allowed without a content prompt. A request for
 both targets and data still requires permission. Target discovery reads format
