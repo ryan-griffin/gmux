@@ -1,7 +1,7 @@
 //! Terminal processes and state, independent of GTK widgets and rendering.
 
 use crate::{
-    engine::Engine,
+    engine::{Engine, kitty_media},
     scrollback::PaneCheckpoint,
     title::{ForegroundProcess, PaneTitle},
 };
@@ -72,6 +72,7 @@ pub(crate) struct TerminalMemory {
 
 pub(crate) struct TerminalSession {
     id: u64,
+    kitty_media: Option<kitty_media::Pending>,
     engine: Engine,
     compression: crate::compression::IdleCompression,
     graphics_deadline: Option<Instant>,
@@ -287,6 +288,9 @@ impl TerminalSession {
                 (engine, (0, 0), (0, 0), None)
             }
         };
+        if kitty_media::enabled() {
+            engine.enable_local_graphics_transfers(&std::env::temp_dir())?;
+        }
         engine.set_cursor_style(cursor_style)?;
         engine.set_cursor_blink(true)?;
         engine.set_theme(theme)?;
@@ -358,6 +362,7 @@ impl TerminalSession {
             clipboard_queued: Cell::new(0),
             after_response: RefCell::default(),
             delayed_resize: None,
+            kitty_media: None,
         })
     }
 
@@ -439,8 +444,17 @@ impl TerminalSession {
         self.engine.clear_grants();
     }
     pub(crate) fn needs_output_poll(&self) -> bool {
+        if let Some(media) = &self.kitty_media {
+            return media.ready();
+        }
         (self.read_yielded || !self.output_tail.is_empty() || self.delayed_resize.is_some())
             && self.read_pending() == 0
+    }
+    pub(crate) fn kitty_media_deadline(&self) -> Option<Instant> {
+        self.kitty_media.as_ref().map(|media| media.deadline)
+    }
+    fn output_paused(&self) -> bool {
+        self.kitty_media.is_some() || self.read_pending() != 0
     }
     pub(crate) fn complete_read(
         &mut self,
@@ -534,21 +548,42 @@ impl TerminalSession {
     pub(crate) fn poll_with_clipboard(
         &mut self,
         enabled: bool,
+        media: Option<&kitty_media::Loader>,
     ) -> (SessionUpdate, Vec<gmux_protocol::clipboard::Write>) {
         self.engine.set_clipboard_enabled(enabled);
-        let update = self.poll();
+        let update = self.poll_pty(Instant::now() + Duration::from_micros(500), media);
         self.engine.set_clipboard_enabled(false);
         (update, self.engine.take_clipboard_writes())
     }
+    #[cfg(test)]
     pub(crate) fn poll(&mut self) -> SessionUpdate {
         self.poll_until(Instant::now() + Duration::from_micros(500))
     }
+    #[cfg(test)]
     fn poll_until(&mut self, read_deadline: Instant) -> SessionUpdate {
+        self.poll_pty(read_deadline, None)
+    }
+    pub(crate) fn poll_for_checkpoint(&mut self, media: Option<&kitty_media::Loader>) {
+        self.poll_pty(Instant::now() + Duration::from_micros(500), media);
+    }
+    fn poll_pty(
+        &mut self,
+        read_deadline: Instant,
+        media: Option<&kitty_media::Loader>,
+    ) -> SessionUpdate {
         let mut update = SessionUpdate {
             changed: self.engine.expire_render_hold(),
             ..SessionUpdate::default()
         };
-        if self.read_pending() == 0 {
+        if self
+            .kitty_media
+            .as_ref()
+            .is_some_and(|media| media.ready() || Instant::now() >= media.deadline)
+        {
+            self.kitty_media.take().unwrap().finish(&mut self.engine);
+            update.changed = true;
+        }
+        if !self.output_paused() {
             if let Some(geometry) = self.delayed_resize.take() {
                 match self.apply_geometry(geometry) {
                     Ok(changed) => update.changed |= changed,
@@ -559,6 +594,7 @@ impl TerminalSession {
                 let (changed, consumed) = self.engine.feed(&self.output_tail);
                 update.changed |= changed;
                 self.output_tail.drain(..consumed);
+                queue_kitty_media(&mut self.engine, &mut self.kitty_media, media);
             }
         }
         let mut read_budget_exhausted = false;
@@ -616,10 +652,12 @@ impl TerminalSession {
                 }
                 if pty.eof
                     || self.engine.read_pending() != 0
+                    || self.kitty_media.is_some()
                     || !self.output_tail.is_empty()
                     || pending.len() > 2 * gmux_protocol::transport::MAX_PASTE - 512 * 1024
                 {
-                    read_budget_exhausted = !self.output_tail.is_empty();
+                    read_budget_exhausted =
+                        self.kitty_media.is_some() || !self.output_tail.is_empty();
                     break;
                 }
                 let n = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
@@ -628,6 +666,7 @@ impl TerminalSession {
                     update.changed |= changed;
                     self.output_tail
                         .extend_from_slice(&buffer[consumed..n as usize]);
+                    queue_kitty_media(&mut self.engine, &mut self.kitty_media, media);
                 } else if n == 0 {
                     pty.eof = true;
                     read_budget_exhausted = false;
@@ -869,7 +908,12 @@ impl TerminalSession {
 
     pub(crate) fn clear_screen(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(self.read_pending() == 0, "Clipboard read is pending");
-        self.engine.clear_screen()
+        self.engine.clear_screen()?;
+        if let Some(media) = self.kitty_media.take() {
+            media.cancel(&mut self.engine);
+            self.read_yielded |= self.engine.has_replies();
+        }
+        Ok(())
     }
     pub(crate) fn mode(&self, mode: i32) -> bool {
         self.engine.mode(mode)
@@ -905,12 +949,12 @@ impl TerminalSession {
 
     pub(crate) fn poll_fd(&self) -> Option<(libc::c_int, libc::c_short)> {
         let pty = self.pty.as_ref()?;
-        if (pty.eof || self.read_pending() != 0) && pty.pending.borrow().is_empty() {
+        if (pty.eof || self.output_paused()) && pty.pending.borrow().is_empty() {
             return None;
         }
         Some((
             pty.master.as_raw_fd()?,
-            if pty.eof || self.read_pending() != 0 {
+            if pty.eof || self.output_paused() {
                 0
             } else {
                 libc::POLLIN
@@ -927,6 +971,21 @@ impl TerminalSession {
     }
     pub(crate) fn held_graphics(&self) -> bool {
         self.engine.held_graphics()
+    }
+}
+
+fn queue_kitty_media(
+    engine: &mut Engine,
+    pending: &mut Option<kitty_media::Pending>,
+    loader: Option<&kitty_media::Loader>,
+) {
+    if let Some(loader) = loader
+        && let Some(request) = engine.take_kitty_media()
+    {
+        match loader.submit(request) {
+            Ok(job) => *pending = Some(job),
+            Err(request) => engine.finish_kitty_media(&request, kitty_media::Completion::Busy),
+        }
     }
 }
 

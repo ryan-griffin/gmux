@@ -94,7 +94,10 @@ while pixels are in flight. Placements reference only completed pixels.
 The daemon shares up to 128 MiB of staging
 storage for pixels captured at synchronized-output boundaries. Native screens
 share a 256 MiB retained pixel budget, with a 32 MiB limit per screen.
-They also share a limit of 262,144 additional animation frames.
+They also share a limit of 262,144 additional animation frames. At most
+two opt-in filesystem media requests can retain transfer buffers at once.
+A timed-out request releases its pane. Its slot remains occupied until the
+filesystem call returns.
 Unfinished inline commands and chunked uploads share a separate 128 MiB pool.
 
 The prediction pool evicts whole row caches from unfocused windows first, then

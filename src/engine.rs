@@ -50,6 +50,7 @@ mod glyphs;
 use glyphs::{GlyphState, glyph_hold};
 #[path = "engine/graphics.rs"]
 mod graphics;
+pub(crate) mod kitty_media;
 pub(crate) use graphics::{GraphicsBudget, GraphicsLayout, GraphicsViewport, ImageSource};
 use graphics::{GraphicsState, capture_hold};
 
@@ -1385,6 +1386,24 @@ impl Engine {
         );
         Ok((String::from_utf8(out.bytes)?, colors))
     }
+    pub(crate) fn enable_local_graphics_transfers(
+        &mut self,
+        temp_directory: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        let path = temp_directory.as_os_str().as_encoded_bytes();
+        let result = unsafe {
+            gmux_engine_graphics_enable_local_transfers(
+                self.raw.as_ptr(),
+                GmuxText {
+                    ptr: path.as_ptr(),
+                    len: path.len(),
+                },
+            )
+        };
+        anyhow::ensure!(result == 0, "Could not enable local Kitty image transfers");
+        Ok(())
+    }
+
     pub(crate) fn tick_graphics(&mut self) -> (Vec<u32>, Option<std::time::Duration>) {
         unsafe extern "C" fn changed(data: *mut c_void, id: u32) {
             unsafe { &mut *data.cast::<Vec<u32>>() }.push(id);

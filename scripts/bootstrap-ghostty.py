@@ -31,7 +31,8 @@ PATCHES = [ROOT / "scripts/patches/ghostty-media-keys.patch",
            ROOT / "scripts/patches/ghostty-kitty-limits.patch",
            ROOT / "scripts/patches/ghostty-kitty-animation.patch",
            ROOT / "scripts/patches/ghostty-kitty-geometry.patch",
-           ROOT / "scripts/patches/ghostty-kitty-budget.patch"]
+           ROOT / "scripts/patches/ghostty-kitty-budget.patch",
+           ROOT / "scripts/patches/ghostty-kitty-media.patch"]
 
 
 def download(url, destination, checksum):

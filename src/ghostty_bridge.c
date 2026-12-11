@@ -178,6 +178,8 @@ struct GmuxEngine {
     size_t prompt_head, prompt_count, prompt_capacity;
     uint64_t prompt_sequence, prompt_rewrites;
     bool auxiliary_prompt, output_open, prompt_executed;
+    bool defer_kitty_media;
+    GmuxKittyMediaRequest *kitty_media;
 };
 
 static const GhosttyAllocatorVtable view_vtable;
@@ -427,9 +429,58 @@ uint64_t gmux_engine_glyphs(const GmuxEngine *e, uint64_t known, void *userdata,
     return ghostty_terminal_gmux_glyphs(e->terminal, known, userdata, callback);
 }
 
+extern void ghostty_terminal_gmux_kitty_media_enable(GhosttyTerminal);
 extern void ghostty_terminal_gmux_set_image_budget(GhosttyTerminal, GmuxImageBudget *);
+extern GmuxKittyMediaRequest *ghostty_terminal_gmux_kitty_media_take(GhosttyTerminal);
+extern GmuxKittyMediaResult *ghostty_terminal_gmux_kitty_media_read(const GmuxKittyMediaRequest *);
+extern void ghostty_terminal_gmux_kitty_media_cancel(GmuxKittyMediaRequest *);
+extern void ghostty_terminal_gmux_kitty_media_request_free(GmuxKittyMediaRequest *);
+extern void ghostty_terminal_gmux_kitty_media_result_free(GmuxKittyMediaResult *);
+extern void ghostty_terminal_gmux_kitty_media_complete(GhosttyTerminal,
+    const GmuxKittyMediaRequest *, GmuxKittyMediaResult *, uint8_t);
+
 void gmux_engine_attach_image_budget(GmuxEngine *e, GmuxImageBudget *budget) {
     ghostty_terminal_gmux_set_image_budget(e->terminal, budget);
+}
+
+int gmux_engine_graphics_enable_local_transfers(GmuxEngine *e, GmuxText temp_directory) {
+    const bool enable = true;
+    const GhosttyString directory = {.ptr = temp_directory.ptr, .len = temp_directory.len};
+    if (ghostty_terminal_set(e->terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE, &directory) ||
+        ghostty_terminal_set(e->terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE, &enable) ||
+        ghostty_terminal_set(e->terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM, &enable)) return -1;
+    ghostty_terminal_gmux_kitty_media_enable(e->terminal);
+    e->defer_kitty_media = true;
+    return 0;
+}
+
+GmuxKittyMediaRequest *gmux_engine_take_kitty_media(GmuxEngine *e) {
+    GmuxKittyMediaRequest *request = e->kitty_media;
+    e->kitty_media = NULL;
+    return request;
+}
+
+GmuxKittyMediaResult *gmux_engine_read_kitty_media(const GmuxKittyMediaRequest *request) {
+    return ghostty_terminal_gmux_kitty_media_read(request);
+}
+
+void gmux_engine_cancel_kitty_media(GmuxKittyMediaRequest *request) {
+    ghostty_terminal_gmux_kitty_media_cancel(request);
+}
+
+void gmux_engine_free_kitty_media_request(GmuxKittyMediaRequest *request) {
+    ghostty_terminal_gmux_kitty_media_request_free(request);
+}
+
+void gmux_engine_free_kitty_media_result(GmuxKittyMediaResult *result) {
+    ghostty_terminal_gmux_kitty_media_result_free(result);
+}
+
+void gmux_engine_complete_kitty_media(GmuxEngine *e, const GmuxKittyMediaRequest *request,
+        GmuxKittyMediaResult *result, uint8_t status) {
+    ghostty_terminal_gmux_kitty_media_complete(e->terminal, request, result, status);
+    e->text_generation++;
+    if (e->prompt_count || e->output.point || e->completed_output.point) shell_prune(e);
 }
 
 static GhosttyKittyGraphics kitty_graphics(const GmuxEngine *e) {
@@ -951,6 +1002,7 @@ static void program_status(GhosttyTerminal t, void *ud, const GhosttyTerminalPro
 }
 void gmux_engine_free(GmuxEngine *e) {
     if (!e) return;
+    if (e->kitty_media) gmux_engine_free_kitty_media_request(e->kitty_media);
     for (GmuxView *v=e->views; v; v=v->next) v->owner=NULL;
     ghostty_tracked_grid_ref_free(e->selection_start);
     ghostty_tracked_grid_ref_free(e->selection_end);
@@ -1294,7 +1346,7 @@ int gmux_engine_use_view_appearance(GmuxEngine *e, GmuxView *v) {
 }
 bool gmux_engine_feed(GmuxEngine *e, const uint8_t *data, size_t len, size_t *consumed) {
     *consumed = 0;
-    if (e->read_id) return false;
+    if (e->read_id || e->kitty_media) return false;
     e->feeding = true;
     e->graphics_staged = 0;
     bool changed = false;
@@ -1338,10 +1390,14 @@ bool gmux_engine_feed(GmuxEngine *e, const uint8_t *data, size_t len, size_t *co
             changed |= !bare_escape;
         }
         *consumed += stop.consumed;
+        if (e->defer_kitty_media && (stop.reached & GHOSTTY_TERMINAL_BOUNDARY_APC_END)) {
+            e->kitty_media = ghostty_terminal_gmux_kitty_media_take(e->terminal);
+            if (e->kitty_media) break;
+        }
         // Kitty APCs can replace pixels needed by the next synchronized frame.
         if (!stop.consumed || e->graphics_staged >= 1024 * 1024) break;
     }
-    if (e->clear_pending && !e->read_id) {
+    if (e->clear_pending && !e->read_id && !e->kitty_media) {
         bool ground = false;
         ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_VT_GROUND, &ground);
         if (ground) changed |= gmux_engine_clear_screen(e) == 0;
