@@ -7,7 +7,8 @@ use gmux_protocol::{
     session::{ScreenSnapshot, SessionUpdate},
     theme::Theme,
     transport::{
-        self, KeyAction, KeyLayout, Metadata, Packet, PasteOptions, StreamCommand, StreamRequest,
+        self, KeyAction, KeyLayout, Metadata, Packet, PasteOptions, RESPONSE_TIMEOUT,
+        StreamCommand, StreamRequest,
     },
 };
 #[cfg(test)]
@@ -24,6 +25,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+mod paste;
 mod viewport;
 use viewport::Viewport;
 
@@ -31,7 +33,6 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default for tests that do not report a display interval.
 #[cfg(test)]
 const SCROLL_CADENCE: Duration = transport::DEFAULT_FRAME_INTERVAL;
@@ -95,6 +96,7 @@ struct Connection {
     pending_bytes: Arc<AtomicUsize>,
     socket: ipc::Stream,
     clipboard_epochs: [ValueCell<u64>; 2],
+    pastes: paste::Pastes,
 }
 struct Queued {
     outgoing: Outgoing,
@@ -277,6 +279,7 @@ impl Connection {
     ) -> anyhow::Result<()> {
         // Every pane in a window reports through this connection. Serialize a
         // generation once, and allow retries if the outgoing queue was full.
+        self.pastes.changed(destination, epoch);
         let sent = &self.clipboard_epochs[destination as usize];
         if sent.get() == epoch {
             return Ok(());
@@ -646,6 +649,7 @@ impl SessionManager {
             daemon,
             connection: Rc::new(Connection {
                 clipboard_epochs: Default::default(),
+                pastes: Default::default(),
                 commands,
                 task: Some(task.abort_handle()),
                 pending_bytes,
@@ -757,6 +761,7 @@ impl SessionManager {
         if self.visible != ids {
             for (id, session) in &self.sessions {
                 if !ids.contains(id) {
+                    self.connection.pastes.revoke(*id);
                     session.borrow_mut().viewport.clear_cache();
                 }
             }
@@ -902,6 +907,28 @@ impl SessionManager {
                             continue;
                         }
                         Packet::ClipboardRead(read) => {
+                            if !self.connection.pastes.accept(
+                                read.pane,
+                                &read.event,
+                                Instant::now(),
+                            ) {
+                                if let gmux_protocol::clipboard::ReadEvent::Request { request } =
+                                    read.event
+                                    && let Some(session) = self.sessions.get(&read.pane)
+                                {
+                                    let _ = session.borrow().clipboard_reply(
+                                        gmux_protocol::clipboard::ReadResult {
+                                            id: request.id,
+                                            status: gmux_protocol::clipboard::ReadStatus::Denied,
+                                            epoch: 0,
+                                            available: vec![],
+                                            contents: vec![],
+                                        },
+                                        vec![],
+                                    );
+                                }
+                                continue;
+                            }
                             clipboard(gmux_protocol::clipboard::Event::Read {
                                 pane: read.pane,
                                 event: read.event,
@@ -1003,6 +1030,7 @@ impl SessionManager {
         self.disconnect_error.as_ref()
     }
     pub fn close(&mut self, id: u64) {
+        self.connection.pastes.revoke(id);
         if let Some(session) = self.sessions.remove(&id) {
             session.borrow_mut().viewport.clear_cache();
         }
@@ -1094,9 +1122,55 @@ impl RemoteSession {
     ) -> anyhow::Result<()> {
         self.connection.clipboard_changed(destination, epoch)
     }
-    pub fn clipboard_command(&self, command: StreamCommand) -> anyhow::Result<()> {
+    /// Begin a user-authorized paste from the frontend's current clipboard.
+    pub fn begin_clipboard_paste(
+        &self,
+        destination: gmux_protocol::clipboard::Destination,
+        epoch: u64,
+        mimes: Vec<String>,
+    ) -> anyhow::Result<()> {
+        let pane = self.id();
+        self.connection.pastes.revoke(pane);
+        let serial = self.connection.pastes.next()?;
+        self.connection.send(StreamRequest::pane(
+            pane,
+            StreamCommand::Scroll {
+                delta: 0,
+                bottom: true,
+            },
+        ))?;
+        let now = Instant::now();
+        self.connection.send(StreamRequest::pane(
+            pane,
+            StreamCommand::UserPaste {
+                serial,
+                destination,
+                epoch,
+                mimes,
+            },
+        ))?;
         self.connection
-            .send(StreamRequest::pane(self.id(), command))
+            .pastes
+            .remember(pane, serial, destination, epoch, now);
+        Ok(())
+    }
+    pub fn cancel_clipboard_paste(&self) {
+        self.connection.pastes.revoke(self.id());
+    }
+    pub fn reply_clipboard_paste_text(
+        &self,
+        serial: u64,
+        epoch: u64,
+        text: String,
+    ) -> anyhow::Result<()> {
+        self.connection.send(StreamRequest::pane(
+            self.id(),
+            StreamCommand::UserPasteText {
+                serial,
+                epoch,
+                text,
+            },
+        ))
     }
     pub fn clipboard_reply(
         &self,

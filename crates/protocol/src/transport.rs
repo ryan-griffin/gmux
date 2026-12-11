@@ -16,7 +16,7 @@ pub use requests::{
     KeyAction, KeyLayout, PasteOptions, SelectionMode, StreamCommand, StreamRequest,
 };
 
-pub const VERSION: u32 = 47;
+pub const VERSION: u32 = 48;
 /// A zero-length record acknowledges a connection heartbeat without a viewport.
 pub const HEARTBEAT_REPLY: &[u8; 4] = &[0; 4];
 pub const MAX_PASTE: usize = 4 * 1024 * 1024;
@@ -31,6 +31,7 @@ pub const MAX_CACHE_ROWS: usize = 512;
 /// when the actual text is shorter. This also bounds allocations before decoding.
 pub const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+pub const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Wire row limit for a supported width. Independent of Rust cell layout and
 /// any client's choice of history-cache storage or retention budget.

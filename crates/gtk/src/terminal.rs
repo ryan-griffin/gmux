@@ -176,12 +176,6 @@ impl Terminal {
         root.add_css_class("terminal-pane");
         // PaneRef's daemon:id display form contains a CSS pseudo-class separator.
         root.set_widget_name(&format!("terminal-pane-{}-{}", id.daemon, id.id));
-        let desktop = Rc::downgrade(&clipboard);
-        root.connect_unmap(move |_| {
-            if let Some(desktop) = desktop.upgrade() {
-                desktop.cancel_pane(id);
-            }
-        });
         root.set_hexpand(true);
         root.set_vexpand(true);
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -352,6 +346,12 @@ impl Terminal {
             theme: ValueCell::new(Theme::adwaita(adw::StyleManager::default().is_dark())),
             chrome_colors: ValueCell::new(None),
             chrome_css: gtk::CssProvider::new(),
+        });
+        let weak = Rc::downgrade(&terminal);
+        terminal.root.connect_unmap(move |_| {
+            if let Some(terminal) = weak.upgrade() {
+                terminal.clipboard.cancel_pane(id, &terminal.session);
+            }
         });
         gtk::style_context_add_provider_for_display(
             &terminal.root.display(),
@@ -1157,7 +1157,7 @@ impl Terminal {
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
-        self.clipboard.cancel_pane(self.id);
+        self.clipboard.cancel_pane(self.id, &self.session);
         self.context_menu.unparent();
         if let Some(timer) = self.size_timer.get_mut().take() {
             timer.remove();

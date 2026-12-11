@@ -139,6 +139,7 @@ fn manager() -> (SessionManager, incoming::Sender, SessionHandle) {
     let (commands, _) = tokio::sync::mpsc::channel(1);
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -197,6 +198,7 @@ fn clipboard_generations_coalesce_across_panes_and_retry_after_queue_pressure() 
     let (socket, _peer) = UnixStream::pair().unwrap();
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -229,6 +231,7 @@ fn clipboard_generations_coalesce_across_panes_and_retry_after_queue_pressure() 
     let (socket, _peer) = UnixStream::pair().unwrap();
     second.borrow_mut().connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -245,6 +248,7 @@ fn clipboard_capability_changes_coalesce_and_failed_advertisements_can_retry() {
     let (socket, _peer) = UnixStream::pair().unwrap();
     manager.connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -487,6 +491,7 @@ fn cached_predictions_hide_links_until_the_canonical_view_is_displayed() {
     let (socket, _peer) = UnixStream::pair().unwrap();
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -858,6 +863,7 @@ fn git_subscriptions_retry_after_command_backpressure() {
     let (socket, _peer) = UnixStream::pair().unwrap();
     manager.connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -897,6 +903,7 @@ fn progress_and_program_status_changes_preserve_viewport_and_ordered_metadata() 
     let (socket, _peer) = UnixStream::pair().unwrap();
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -1292,6 +1299,7 @@ fn selection_replies_wait_for_the_latest_range_or_clear() {
     let (socket, _peer) = UnixStream::pair().unwrap();
     session.borrow_mut().connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -1386,6 +1394,7 @@ fn output_and_pruning_preserve_predictions_until_their_rows_change() {
     let (socket, _peer) = UnixStream::pair().unwrap();
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -1508,6 +1517,7 @@ fn cached_edge_requests_coalesce_during_refill_but_misses_keep_pipelining() {
     let mut session = handle.borrow_mut();
     session.connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -1551,6 +1561,7 @@ fn returning_to_the_live_bottom_does_not_debounce_cursor_synchronization() {
     let mut session = handle.borrow_mut();
     session.connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -1592,6 +1603,7 @@ fn display_interval_changes_update_scroll_pacing_and_retry_after_backpressure() 
     let (socket, _peer) = UnixStream::pair().unwrap();
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -1725,6 +1737,7 @@ fn cached_scrolling_is_immediate_and_reconciles_ordered_deltas_and_invalidations
     let (socket, _peer) = UnixStream::pair().unwrap();
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -1886,6 +1899,7 @@ fn key_actions_survive_the_frontend_command_queue() {
     let (commands, mut receiver) = tokio::sync::mpsc::channel(8);
     session.borrow_mut().connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -1929,6 +1943,7 @@ fn rapid_scroll_events_pipeline_before_viewport_replies_arrive() {
     let (commands, mut receiver) = tokio::sync::mpsc::channel(128);
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -2028,6 +2043,7 @@ fn a_coalesced_scroll_target_releases_at_the_cadence_without_responses() {
     let (commands, mut receiver) = tokio::sync::mpsc::channel(8);
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -2088,6 +2104,7 @@ fn queue_backpressure_suspends_expired_scroll_deadlines_until_progress() {
     let (commands, mut receiver) = tokio::sync::mpsc::channel(1);
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         socket: socket.into(),
@@ -2123,6 +2140,7 @@ fn commands_follow_the_latest_scroll_target_under_backpressure() {
     let (commands, mut receiver) = tokio::sync::mpsc::channel(2);
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -2177,6 +2195,7 @@ fn scroll_requests_coalesce_under_backpressure_and_ignore_stale_acknowledgements
 
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -2234,6 +2253,7 @@ fn viewport_subscription_retries_after_command_backpressure() {
 
     manager.connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -2286,6 +2306,7 @@ fn read_acknowledgements_retry_after_command_backpressure() {
 
     manager.connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
@@ -2370,6 +2391,7 @@ fn a_forced_scroll_can_succeed_before_selection_admission_fails() {
     let (commands, mut receiver) = tokio::sync::mpsc::channel(1);
     let connection = Rc::new(Connection {
         clipboard_epochs: Default::default(),
+        pastes: Default::default(),
         commands,
         task: None,
         pending_bytes: Arc::new(AtomicUsize::new(0)),
