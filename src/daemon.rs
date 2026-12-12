@@ -295,7 +295,11 @@ impl Daemon {
             command: session.command_state(),
             progress: session.progress(),
             program_status: session.program_status().cloned(),
-            modes: [session.mode(0), session.mode(1004)],
+            modes: [
+                session.mode(0),
+                session.mode(1004),
+                session.alternate_scroll(),
+            ],
         }
     }
     fn queue_notifications(&mut self, id: u64, messages: impl IntoIterator<Item = String>) {
@@ -535,7 +539,7 @@ mod tests {
                     command: Default::default(),
                     progress: Default::default(),
                     program_status: None,
-                    modes: [false; 2],
+                    modes: [false; 3],
                 },
                 frame: Some(Frame {
                     cols: 512,
@@ -612,7 +616,7 @@ mod tests {
                         command: Default::default(),
                         progress: Default::default(),
                         program_status: None,
-                        modes: [false; 2],
+                        modes: [false; 3],
                     },
                     frame: Some(Frame {
                         cols: 80,

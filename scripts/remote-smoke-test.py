@@ -195,12 +195,12 @@ old = termios.tcgetattr(0)
 data = bytearray()
 try:
     tty.setraw(0)
-    mode = '\\x1b[?1000h\\x1b[?1006h' if flags == 'mouse' else f'\\x1b[>{flags}u'
+    mode = '\\x1b[?1000h\\x1b[?1006h' if flags == 'mouse' else f'\\x1b[?1049h\\x1b[?1h\\x1b[>{flags}u'
     os.write(1, f'{mode}\\x1b]2;{ready}\\x07'.encode())
     while len(data) < int(size):
         data.extend(os.read(0, int(size) - len(data)))
 finally:
-    os.write(1, b'\\x1b[?1000l\\x1b[?1006l' if flags == 'mouse' else b'\\x1b[<u')
+    os.write(1, b'\\x1b[?1000l\\x1b[?1006l' if flags == 'mouse' else b'\\x1b[<u\\x1b[?1l\\x1b[?1049l')
     termios.tcsetattr(0, termios.TCSANOW, old)
 Path(output).write_bytes(data)
 """)
@@ -211,7 +211,8 @@ Path(output).write_bytes(data)
             try:
                 stream.send("paste", text="python3 " + " ".join(map(shlex.quote,
                     map(str, [probe, mode, output, output.name, len(expected)]))), enter=True)
-                stream.until(lambda h: h.get("meta", {}).get("title") == output.name)
+                ready = stream.until(lambda h: h.get("meta", {}).get("title") == output.name)
+                assert ready["meta"]["modes"][2] == (mode != "mouse")
                 yield stream
                 wait_for(output.exists)
                 assert output.read_bytes() == expected, (remote, mode, output.read_bytes(), expected)
@@ -227,11 +228,13 @@ Path(output).write_bytes(data)
                         stream.send("mouse", position=[15, 26], metrics=[10, 20], button=button,
                                     mods=mods, action=action, pressed=button >= 8)
 
-            for flags, expected in [(31, b"\x1b[97;;97u\x1b[97;1:2;97u\x1b[97;1:2;97u\x1b[97;1:3u"
+            for flags, expected in [(31, b"\x1b[1;1:1A\x1b[1;1:3A\x1b[97;;97u\x1b[97;1:2;97u\x1b[97;1:2;97u\x1b[97;1:3u"
                                         b"\x1b[57435;5u\x1b[57435;5:2u\x1b[57435;5:2u\x1b[57435;5:3u"
                                         b"\x1b[49:33;130;33u\x1b[49:33;130:2;33u\x1b[49;130:3u!"),
-                                    (0, b"aaa!!!")]:
+                                    (0, b"\x1bOAaaa!!!")]:
                 with input_probe(remote, flags, expected) as stream:
+                    for action in ("press", "release"):
+                        stream.send("key", name="Up", unshifted=0, mods=0, action=action, text="")
                     for action in ("press", "repeat", "repeat", "release"):
                         stream.send("key", name="a", unshifted=97, mods=0, action=action,
                                     text="" if action == "release" else "a")

@@ -407,6 +407,13 @@ impl Terminal {
             }
         });
     }
+    fn clear_selection_for_key(&self) {
+        self.stop_selection_drag();
+        if self.selection.borrow_mut().take().is_some() {
+            let _ = self.session.borrow().clear_selection();
+        }
+    }
+
     pub(super) fn install_keyboard(self: &Rc<Self>, keyboard: Rc<RefCell<KeyboardState>>) {
         let key = gtk::EventControllerKey::new();
         let pending_key = Rc::new(ValueCell::new(
@@ -505,10 +512,7 @@ impl Terminal {
             // Modifier presses precede copy accelerators and must retain selection.
             let modifier = modifier_event(controller);
             if !modifier {
-                t.stop_selection_drag();
-                if t.selection.borrow_mut().take().is_some() {
-                    let _ = t.session.borrow().clear_selection();
-                }
+                t.clear_selection_for_key();
             }
             let text = key
                 .to_unicode()
@@ -755,16 +759,17 @@ impl Terminal {
     pub(super) fn install_scrolling(self: &Rc<Self>, canvas: &gtk::Overlay) {
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
         scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let mouse_scroll = Rc::new(ValueCell::new((0.0, 0.0)));
-        let pending = mouse_scroll.clone();
-        scroll.connect_scroll_begin(move |_| pending.set((0.0, 0.0)));
+        let scroll_steps = Rc::new(ValueCell::new(ScrollSteps::default()));
+        let pending = scroll_steps.clone();
+        scroll.connect_scroll_begin(move |_| pending.set(ScrollSteps::default()));
         let weak = Rc::downgrade(self);
         scroll.connect_scroll(move |controller, dx, dy| {
             if let Some(t) = weak.upgrade() {
                 let state = controller.current_event_state();
-                // Shift bypasses terminal mouse tracking and scrolls history.
+                // Shift bypasses terminal input and scrolls history.
                 // GtkScrolledWindow otherwise redirects Shift-wheel horizontally.
                 if state.contains(gdk::ModifierType::SHIFT_MASK) {
+                    scroll_steps.set(ScrollSteps::default());
                     let pixels = if controller.unit() == gdk::ScrollUnit::Surface {
                         dy
                     } else {
@@ -774,29 +779,67 @@ impl Terminal {
                     adjustment.set_value(adjustment.value() + pixels);
                     return glib::Propagation::Stop;
                 }
-                if t.session.borrow().mode(0) {
-                    let (dx, dy) = if controller.unit() == gdk::ScrollUnit::Surface {
-                        let (width, height) = t.metrics.get();
-                        (dx / width, dy / height)
-                    } else {
-                        (dx, dy)
-                    };
-                    let (mut x, mut y) = mouse_scroll.get();
-                    let vertical = wheel_steps(&mut y, dy);
-                    let horizontal = wheel_steps(&mut x, dx);
-                    mouse_scroll.set((x, y));
+                let session = t.session.borrow();
+                let mouse = session.mode(0);
+                if !mouse && !session.alternate_scroll() {
+                    scroll_steps.set(ScrollSteps::default());
+                    return glib::Propagation::Proceed;
+                }
+                drop(session);
+                let (dx, dy) = if controller.unit() == gdk::ScrollUnit::Surface {
+                    let (width, height) = t.metrics.get();
+                    (dx / width, dy / height)
+                } else {
+                    (dx, dy)
+                };
+                let mut pending = scroll_steps.get();
+                let (horizontal, vertical) = pending.take(dx, dy, mouse);
+                scroll_steps.set(pending);
+                if mouse {
                     for (steps, negative, positive) in [(vertical, 4, 5), (horizontal, 6, 7)] {
                         for _ in 0..steps.unsigned_abs() {
                             t.mouse(0, if steps < 0 { negative } else { positive }, state);
                         }
                     }
-                    return glib::Propagation::Stop;
+                } else if vertical != 0 {
+                    t.clear_selection_for_key();
+                    let key = if vertical < 0 { "Up" } else { "Down" };
+                    for _ in 0..vertical.unsigned_abs() {
+                        for action in [KeyAction::Press, KeyAction::Release] {
+                            t.key_input(key, KeyLayout::default(), 0, action, "");
+                        }
+                    }
                 }
+                return glib::Propagation::Stop;
             }
             // Let GtkScrolledWindow apply its native wheel and touchpad behavior.
             glib::Propagation::Proceed
         });
         canvas.add_controller(scroll);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ScrollSteps {
+    x: f64,
+    y: f64,
+    mouse: bool,
+}
+
+impl ScrollSteps {
+    fn take(&mut self, dx: f64, dy: f64, mouse: bool) -> (i32, i32) {
+        if self.mouse != mouse {
+            *self = Self {
+                mouse,
+                ..Self::default()
+            };
+        }
+        let x = if mouse {
+            wheel_steps(&mut self.x, dx)
+        } else {
+            0
+        };
+        (x, wheel_steps(&mut self.y, dy))
     }
 }
 
@@ -877,6 +920,17 @@ mod tests {
             assert_eq!(keys.press(unknown), KeyAction::Press);
             assert!(!keys.release(unknown));
         }
+    }
+
+    #[test]
+    fn touchpad_steps_do_not_cross_between_keys_and_mouse_reports() {
+        let mut steps = ScrollSteps::default();
+        assert_eq!(steps.take(0.75, -0.75, true), (0, 0));
+        assert_eq!(steps.take(2.0, 0.0, false), (0, 0));
+        assert_eq!(steps.take(0.0, -0.5, false), (0, 0));
+        assert_eq!(steps.take(0.5, -0.5, true), (0, 0));
+        assert_eq!(steps.take(0.5, -0.5, true), (1, -1));
+        assert_eq!(steps.take(3.0, 2.5, false), (0, 2));
     }
 
     #[test]

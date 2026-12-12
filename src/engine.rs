@@ -1444,6 +1444,9 @@ impl Engine {
         };
         String::from_utf8_lossy(&out[..len]).into_owned()
     }
+    pub(crate) fn alternate_scroll(&self) -> bool {
+        unsafe { gmux_engine_alternate_screen(self.raw.as_ptr()) != 0 && self.mode(1007) }
+    }
     pub fn mode(&self, mode: i32) -> bool {
         unsafe { gmux_engine_mode(self.raw.as_ptr(), mode) != 0 }
     }
