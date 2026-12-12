@@ -159,7 +159,7 @@ bracketed paste is active. A bracketed paste end sequence always needs confirmat
 
 Review the preview and destination, then choose **Paste Anyway** to send the
 entire text once. The preview shows up to 512 characters and marks control
-characters. Cancel, Esc, or no response within 15 seconds discards the paste.
+characters. The dialog stays open for review. Cancel or Esc discards the paste.
 Changing the clipboard or hiding the pane also cancels it. Scripted input
 through the CLI and socket bypasses this prompt.
 
