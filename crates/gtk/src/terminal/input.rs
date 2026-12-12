@@ -585,7 +585,9 @@ impl Terminal {
                         1 => 1,
                         2 => 3,
                         3 => 2,
-                        _ => 0,
+                        8 => 8,
+                        9 => 9,
+                        _ => return,
                     };
                     t.mouse_pressed.set(button);
                     t.mouse_position.set((x, y));
@@ -751,13 +753,13 @@ impl Terminal {
         });
     }
     pub(super) fn install_scrolling(self: &Rc<Self>, canvas: &gtk::Overlay) {
-        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
         scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let mouse_scroll = Rc::new(ValueCell::new(0.0_f64));
+        let mouse_scroll = Rc::new(ValueCell::new((0.0, 0.0)));
         let pending = mouse_scroll.clone();
-        scroll.connect_scroll_begin(move |_| pending.set(0.0));
+        scroll.connect_scroll_begin(move |_| pending.set((0.0, 0.0)));
         let weak = Rc::downgrade(self);
-        scroll.connect_scroll(move |controller, _, dy| {
+        scroll.connect_scroll(move |controller, dx, dy| {
             if let Some(t) = weak.upgrade() {
                 let state = controller.current_event_state();
                 // Shift bypasses terminal mouse tracking and scrolls history.
@@ -773,17 +775,20 @@ impl Terminal {
                     return glib::Propagation::Stop;
                 }
                 if t.session.borrow().mode(0) {
-                    let delta = if controller.unit() == gdk::ScrollUnit::Surface {
-                        dy / t.metrics.get().1
+                    let (dx, dy) = if controller.unit() == gdk::ScrollUnit::Surface {
+                        let (width, height) = t.metrics.get();
+                        (dx / width, dy / height)
                     } else {
-                        dy
+                        (dx, dy)
                     };
-                    let accumulated = mouse_scroll.get() + delta;
-                    let steps = accumulated.trunc() as isize;
-                    mouse_scroll.set(accumulated - steps as f64);
-                    // Mouse buttons four and five represent the wheel.
-                    for _ in 0..steps.unsigned_abs().min(8) {
-                        t.mouse(0, if steps < 0 { 4 } else { 5 }, state);
+                    let (mut x, mut y) = mouse_scroll.get();
+                    let vertical = wheel_steps(&mut y, dy);
+                    let horizontal = wheel_steps(&mut x, dx);
+                    mouse_scroll.set((x, y));
+                    for (steps, negative, positive) in [(vertical, 4, 5), (horizontal, 6, 7)] {
+                        for _ in 0..steps.unsigned_abs() {
+                            t.mouse(0, if steps < 0 { negative } else { positive }, state);
+                        }
                     }
                     return glib::Propagation::Stop;
                 }
@@ -793,6 +798,12 @@ impl Terminal {
         });
         canvas.add_controller(scroll);
     }
+}
+
+fn wheel_steps(remainder: &mut f64, delta: f64) -> i32 {
+    let total = *remainder + delta;
+    *remainder = total.fract();
+    (total as i32).clamp(-8, 8)
 }
 
 fn link_modifiers(modifiers: gdk::ModifierType) -> bool {
@@ -833,6 +844,16 @@ fn modifier_event(controller: &gtk::EventControllerKey) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_steps_preserve_fractions_but_drop_excess_whole_steps() {
+        let mut remainder = 0.0;
+        assert_eq!(wheel_steps(&mut remainder, -0.75), 0);
+        assert_eq!(wheel_steps(&mut remainder, 0.25), 0);
+        assert_eq!(wheel_steps(&mut remainder, -0.75), -1);
+        assert_eq!(wheel_steps(&mut remainder, 12.75), 8);
+        assert_eq!(wheel_steps(&mut remainder, 0.5), 1);
+    }
 
     #[test]
     fn hardware_keys_are_independent_and_tracking_is_bounded() {

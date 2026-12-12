@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check direct remote clients, authentication, saved destinations, and daemon isolation."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import secrets
@@ -185,8 +186,8 @@ with (artifacts / "remote-smoke.log").open("w") as log, \
             # With no attached view, copy returns an empty string, still inside JSON.
             assert command(fixture, *selector, "rpc", json.dumps(dict(method="copy", pane=pane))) == {"text": ""}
 
-    with scenario("local and remote streams preserve explicit keyboard actions"):
-        probe = server.path / "keyboard.py"
+    with scenario("local and remote streams preserve keyboard and mouse actions"):
+        probe = server.path / "input.py"
         probe.write_text("""import os, sys, termios, tty
 from pathlib import Path
 flags, output, ready, size = sys.argv[1:]
@@ -194,25 +195,43 @@ old = termios.tcgetattr(0)
 data = bytearray()
 try:
     tty.setraw(0)
-    os.write(1, f'\\x1b[>{flags}u\\x1b]2;{ready}\\x07'.encode())
+    mode = '\\x1b[?1000h\\x1b[?1006h' if flags == 'mouse' else f'\\x1b[>{flags}u'
+    os.write(1, f'{mode}\\x1b]2;{ready}\\x07'.encode())
     while len(data) < int(size):
         data.extend(os.read(0, int(size) - len(data)))
 finally:
-    os.write(1, b'\\x1b[<u')
+    os.write(1, b'\\x1b[?1000l\\x1b[?1006l' if flags == 'mouse' else b'\\x1b[<u')
     termios.tcsetattr(0, termios.TCSANOW, old)
 Path(output).write_bytes(data)
 """)
+        @contextmanager
+        def input_probe(remote, mode, expected):
+            output = server.path / f"input-{remote}-{mode}"
+            stream = Client(client, pane, connection="server") if remote else Client(server, pane)
+            try:
+                stream.send("paste", text="python3 " + " ".join(map(shlex.quote,
+                    map(str, [probe, mode, output, output.name, len(expected)]))), enter=True)
+                stream.until(lambda h: h.get("meta", {}).get("title") == output.name)
+                yield stream
+                wait_for(output.exists)
+                assert output.read_bytes() == expected, (remote, mode, output.read_bytes(), expected)
+            finally:
+                stream.close()
+
         for remote in (False, True):
+            expected = (b"\x1b[<66;2;2M\x1b[<67;2;2M"
+                        b"\x1b[<144;2;2M\x1b[<144;2;2m\x1b[<137;2;2M\x1b[<137;2;2m")
+            with input_probe(remote, "mouse", expected) as stream:
+                for button, mods in [(6, 0), (7, 0), (8, 2), (9, 4)]:
+                    for action in ([0, 1] if button >= 8 else [0]):
+                        stream.send("mouse", position=[15, 26], metrics=[10, 20], button=button,
+                                    mods=mods, action=action, pressed=button >= 8)
+
             for flags, expected in [(31, b"\x1b[97;;97u\x1b[97;1:2;97u\x1b[97;1:2;97u\x1b[97;1:3u"
                                         b"\x1b[57435;5u\x1b[57435;5:2u\x1b[57435;5:2u\x1b[57435;5:3u"
                                         b"\x1b[49:33;130;33u\x1b[49:33;130:2;33u\x1b[49;130:3u!"),
                                     (0, b"aaa!!!")]:
-                output = server.path / f"keyboard-{remote}-{flags}"
-                stream = Client(client, pane, connection="server") if remote else Client(server, pane)
-                try:
-                    stream.send("paste", text="python3 " + " ".join(map(shlex.quote,
-                        map(str, [probe, flags, output, output.name, len(expected)]))), enter=True)
-                    stream.until(lambda h: h.get("meta", {}).get("title") == output.name)
+                with input_probe(remote, flags, expected) as stream:
                     for action in ("press", "repeat", "repeat", "release"):
                         stream.send("key", name="a", unshifted=97, mods=0, action=action,
                                     text="" if action == "release" else "a")
@@ -224,10 +243,6 @@ Path(output).write_bytes(data)
                                     mods=33, action=action, text="" if action == "release" else "!")
                     # A trailing byte proves that legacy release emitted nothing.
                     stream.send("input", bytes=[ord("!")])
-                    wait_for(output.exists)
-                    assert output.read_bytes() == expected, (remote, flags, output.read_bytes(), expected)
-                finally:
-                    stream.close()
 
     with scenario("any client can consume viewport packets and send input over direct TCP"):
         stream = Client(client, pane, connection="server")
