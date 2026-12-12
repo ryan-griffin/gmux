@@ -2602,6 +2602,33 @@ mod tests {
     }
 
     #[test]
+    fn alternate_scroll_follows_the_active_screen_and_mode_only_updates() {
+        let mut daemon = Daemon::empty_for_test();
+        daemon.sessions.insert(1, session(1));
+        let (mut frontend, peer) = client((80, 24, 8, 16, 640, 384));
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut peer = std::io::BufReader::new(peer);
+        for (output, alternate) in [
+            ("primary", false),
+            ("\x1b[?1049h", true),
+            ("\x1b[?1007l", false),
+            ("\x1b[?1007h", true),
+            ("\x1b[?47l", false),
+            ("\x1b[?1047h", true),
+            ("\x1b[?1007l\x1b[?1047l\x1b[?47h", false),
+            ("\x1bc\x1b[?47h", true),
+        ] {
+            let (changed, _) = daemon.sessions.get_mut(&1).unwrap().feed(output.as_bytes());
+            frontend.panes.get_mut(&1).unwrap().terminal_changed = changed;
+            daemon
+                .update_frontend(&mut frontend, false, &mut HashMap::new())
+                .unwrap();
+            let pane = Packet::read(&mut peer).unwrap().into_pane().unwrap();
+            assert_eq!(pane.header.meta.modes[2], alternate, "{output:?}");
+        }
+    }
+
+    #[test]
     fn same_count_query_changes_send_new_highlights_without_terminal_output() {
         let mut daemon = Daemon::empty_for_test();
         let mut session = session(1);

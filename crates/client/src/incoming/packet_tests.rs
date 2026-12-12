@@ -24,7 +24,7 @@ fn packet() -> Packet {
                 command: Default::default(),
                 progress: Default::default(),
                 program_status: None,
-                modes: [false, true],
+                modes: [false, true, true],
             },
             scroll_serial: 42,
             frame: Some(Frame {

@@ -1283,6 +1283,9 @@ impl RemoteSession {
     pub fn title(&self) -> &str {
         &self.viewport.meta().title
     }
+    pub fn alternate_scroll(&self) -> bool {
+        self.viewport.meta().modes[2]
+    }
     pub fn mode(&self, mode: i32) -> bool {
         match mode {
             0 => self.viewport.meta().modes[0],

@@ -1502,6 +1502,11 @@ size_t gmux_engine_string(GmuxEngine *e, int pwd, uint8_t *out, size_t cap) {
     if (len) memcpy(out, s.ptr, len);
     return len;
 }
+int gmux_engine_alternate_screen(GmuxEngine *e) {
+    GhosttyTerminalScreen screen;
+    return !ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen)
+        && screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE;
+}
 int gmux_engine_mode(GmuxEngine *e, int mode) {
     if (!mode) {
         bool value = false;

@@ -915,6 +915,9 @@ impl TerminalSession {
         }
         Ok(())
     }
+    pub(crate) fn alternate_scroll(&self) -> bool {
+        self.engine.alternate_scroll()
+    }
     pub(crate) fn mode(&self, mode: i32) -> bool {
         self.engine.mode(mode)
     }

@@ -18,7 +18,7 @@ pub use requests::{
     KeyAction, KeyLayout, PasteOptions, SelectionMode, StreamCommand, StreamRequest,
 };
 
-pub const VERSION: u32 = 49;
+pub const VERSION: u32 = 50;
 /// A zero-length record acknowledges a connection heartbeat without a viewport.
 pub const HEARTBEAT_REPLY: &[u8; 4] = &[0; 4];
 pub const MAX_PASTE: usize = 4 * 1024 * 1024;
@@ -84,7 +84,8 @@ pub struct Metadata {
     pub command: crate::shell::CommandState,
     pub progress: crate::progress::Progress,
     pub program_status: Option<crate::program_status::Summary>,
-    pub modes: [bool; 2],
+    /// Mouse tracking, focus reporting, and alternate screen with DECSET 1007.
+    pub modes: [bool; 3],
 }
 
 /// Optional metadata for a pane requested with git-subscribe.
@@ -705,7 +706,7 @@ mod tests {
                     command: Default::default(),
                     progress: Default::default(),
                     program_status: None,
-                    modes: [false, true],
+                    modes: [false, true, true],
                 },
                 scroll_serial: 42,
                 frame: Some(Frame {

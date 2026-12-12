@@ -372,6 +372,7 @@ bool gmux_engine_cursor_at_prompt(GmuxEngine *engine);
 bool gmux_engine_expire_render_hold(GmuxEngine *engine);
 bool gmux_engine_held_graphics(const GmuxEngine *engine);
 size_t gmux_engine_string(GmuxEngine *engine, int pwd, uint8_t *out, size_t cap);
+int gmux_engine_alternate_screen(GmuxEngine *engine);
 int gmux_engine_mode(GmuxEngine *engine, int mode);
 int gmux_engine_paste(GmuxEngine *engine, const uint8_t *data, size_t len);
 size_t gmux_engine_key(GmuxEngine *engine, const char *name, uint16_t physical,

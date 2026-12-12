@@ -78,10 +78,10 @@ port. Omitting the port uses `network::DEFAULT_PORT`, which is `7331`. Use
 `server:8400` or `[::1]:8400` to override it.
 
 TCP listening is opt-in. The connection begins with one newline-terminated JSON
-handshake. The current protocol version is 49.
+handshake. The current protocol version is 50.
 
 ```json
-{"version":49,"channel":"control","token":"shared-token","daemon":"expected-identity"}
+{"version":50,"channel":"control","token":"shared-token","daemon":"expected-identity"}
 ```
 
 Choose `control` or `stream` for `channel`. Omit `token` for a listener configured
@@ -178,7 +178,7 @@ when no daemon is running, so local execution can be disabled after a failed sta
 After a successful TCP stream handshake, send:
 
 ```json
-{"method":"attach","version":49,"daemon":"returned-identity"}
+{"method":"attach","version":50,"daemon":"returned-identity"}
 {"method":"subscribe","panes":[2]}
 {"method":"resize","pane":2,"cols":80,"rows":24}
 ```
@@ -489,6 +489,10 @@ a ping every ten seconds and closes streams that deliver no replies or output fo
 thirty seconds. Heartbeat replies do not wake the UI. `Packet::read_message`
 returns None for these records; `Packet::read` skips them.
 
+The `modes` array reports mouse tracking, focus reporting, and whether the
+alternate screen is active with mode 1007 enabled, in that order. Mouse
+tracking takes precedence over alternate scrolling.
+
 Pane metadata includes required `progress` with named `state` and a validated
 integer `percentage` from 0 through 100. States are `inactive`, `determinate`,
 `error`, `indeterminate`, and `paused`; inactive requires zero. The stream
@@ -516,7 +520,7 @@ three RGB foreground bytes, three RGB background bytes, one flags byte, one
 decoration byte, and three RGB underline-color bytes. The complete UTF-8 text
 immediately follows, without zero padding or a terminator. Length zero represents
 an empty cell. Lengths above 260, malformed UTF-8, embedded NUL, truncated cells, and trailing
-cell data are rejected. This is stream protocol version 49. Clients must match
+cell data are rejected. This is stream protocol version 50. Clients must match
 the daemon's version.
 
 Flag bits 0-5 mean bold, italic, faint, blink, strike, and invisible.
