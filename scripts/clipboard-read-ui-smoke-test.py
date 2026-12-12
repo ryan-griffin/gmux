@@ -109,7 +109,8 @@ with (artifacts / "clipboard-read-ui-smoke.log").open("w") as log, Accessibility
                 for key in (ord("v"), 0xffe1, 0xffe3):
                     native.key(key, False)
                 wait_accessible(lambda: find("Paste Anyway"))
-                assert any("remote daemon has already received" in obj.get_name()
+                assert any("Paste Multiple Lines?" in obj.get_name() for obj in objects())
+                assert any("remote daemon already has" in obj.get_name()
                            for obj in objects()) == (connection == "server")
                 assert len(probe.bytes()) == before
                 native.key(0xff1b, True)
@@ -117,6 +118,11 @@ with (artifacts / "clipboard-read-ui-smoke.log").open("w") as log, Accessibility
                 wait_accessible(lambda: not find("Paste Anyway"))
                 desktop.rpc("action", name="paste")
                 wait_accessible(lambda: find("Paste Anyway"))
+                native.set_clipboard_text("text\x1b[201~")
+                wait_accessible(lambda: not find("Paste Anyway"))
+                desktop.rpc("action", name="paste")
+                wait_accessible(lambda: find("Paste Anyway"))
+                assert any("Paste Text With Control Sequences?" in obj.get_name() for obj in objects())
                 native.set_clipboard_text("replacement\r界")
                 wait_accessible(lambda: not find("Paste Anyway"))
                 assert len(probe.bytes()) == before

@@ -572,9 +572,19 @@ impl Ui {
                         }
                     }
                     connections::ClipboardEvent::Read { pane, event } => {
-                        if let Ok(terminal) = ui.pane(Some(pane)) {
+                        let target = ui.tabs.borrow().iter().find_map(|tab| {
+                            let terminal = tab.panes.get(&pane)?;
+                            let name = if tab.panes.len() > 1 {
+                                format!("{} · {}", tab.name, terminal.title.text())
+                            } else {
+                                tab.name.clone()
+                            };
+                            Some((terminal.clone(), name))
+                        });
+                        if let Some((terminal, name)) = target {
                             ui.clipboard.handle(
                                 &terminal,
+                                &name,
                                 event,
                                 remote.as_deref(),
                                 ui.window.is_active(),

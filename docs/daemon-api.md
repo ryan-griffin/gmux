@@ -434,8 +434,8 @@ then ordinary `paste-data` chunks and `paste-end`. The daemon returns `paste_res
 When `confirm` is false, no reply is needed. When true, the daemon holds the
 rejected text and accepts one `user-paste-decision` with the same pane and
 `serial` and a boolean `approve`. The decision cannot supply replacement text.
-The daemon keeps at most one confirmation per frontend for up to 45 seconds
-including delivery. A new paste, clipboard generation change or loss of the
+The daemon keeps at most one confirmation per frontend until a decision
+or cancellation. A new paste, clipboard generation change or loss of the
 pane revokes it. Approval requires the same paste mode.
 
 Scripted `paste` always inserts

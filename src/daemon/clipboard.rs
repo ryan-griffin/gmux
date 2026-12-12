@@ -44,13 +44,20 @@ struct PasteLease {
     destination: Destination,
     epoch: u64,
     serial: u64,
-    expires: Instant,
     state: PasteState,
 }
 enum PasteState {
-    Kitty,
-    Text,
+    Kitty(Instant),
+    Text(Instant),
     Confirm { text: String, bracketed: bool },
+}
+impl PasteState {
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Kitty(end) | Self::Text(end) => Some(*end),
+            Self::Confirm { .. } => None,
+        }
+    }
 }
 #[derive(Default)]
 pub(super) struct Broker {
@@ -84,7 +91,12 @@ impl Daemon {
             .pending
             .values()
             .map(|p| p.deadline)
-            .chain(self.clipboard.leases.values().map(|p| p.expires))
+            .chain(
+                self.clipboard
+                    .leases
+                    .values()
+                    .filter_map(|p| p.state.deadline()),
+            )
             .chain(self.frontends.values().filter_map(|f| f.binary_deadline))
             .min()
     }
@@ -198,10 +210,9 @@ impl Daemon {
         let frontend = &self.frontends[&frontend_id];
         if request.granted {
             let lease = self.clipboard.leases.get(&pane).filter(|p| {
-                matches!(p.state, PasteState::Kitty)
+                matches!(p.state, PasteState::Kitty(end) if end > now)
                     && p.frontend == frontend_id
                     && p.destination == request.destination
-                    && p.expires > now
                     && p.epoch == frontend.clipboard_epochs[p.destination as usize]
             });
             // A native grant alone cannot authorize a different window or clipboard.
@@ -280,11 +291,10 @@ impl Daemon {
             .leases
             .get_mut(&pane)
             .filter(|p| {
-                matches!(p.state, PasteState::Text)
+                matches!(p.state, PasteState::Text(end) if end > Instant::now())
                     && p.frontend == frontend_id
                     && p.serial == serial
                     && p.epoch == epoch
-                    && p.expires > Instant::now()
                     && epoch == frontend.clipboard_epochs[p.destination as usize]
             })
             .ok_or_else(|| anyhow::anyhow!("Expired desktop paste"))?;
@@ -309,7 +319,6 @@ impl Daemon {
                 text,
                 bracketed: session.mode(2004),
             };
-            lease.expires = Instant::now() + clipboard::DELIVERY_TIMEOUT + clipboard::READ_TIMEOUT;
         }
         Ok(())
     }
@@ -342,7 +351,7 @@ impl Daemon {
                 frontend.paste_serial = *serial;
                 // Only one desktop text transfer or confirmation per window.
                 self.clipboard.leases.retain(|_, p| {
-                    p.frontend != frontend_id || matches!(p.state, PasteState::Kitty)
+                    p.frontend != frontend_id || matches!(p.state, PasteState::Kitty(_))
                 });
                 self.revoke_paste(pane);
                 // Each frontend has at most one unanswered read. A new paste
@@ -362,22 +371,16 @@ impl Daemon {
                 let session = self.sessions.get_mut(&pane).unwrap();
                 anyhow::ensure!(!session.exited(), "Session is closed");
                 let rich = session.mode(5522);
-                let expires = Instant::now()
-                    + if rich {
-                        clipboard::TRANSFER_TIMEOUT
-                    } else {
-                        clipboard::DELIVERY_TIMEOUT
-                    };
+                let now = Instant::now();
                 let lease = PasteLease {
                     frontend: frontend_id,
                     destination: *destination,
                     epoch: *epoch,
                     serial: *serial,
-                    expires,
                     state: if rich {
-                        PasteState::Kitty
+                        PasteState::Kitty(now + clipboard::TRANSFER_TIMEOUT)
                     } else {
-                        PasteState::Text
+                        PasteState::Text(now + clipboard::DELIVERY_TIMEOUT)
                     },
                 };
                 if rich {
@@ -397,17 +400,20 @@ impl Daemon {
             StreamCommand::UserPasteBegin { serial, epoch, .. } => {
                 let now = Instant::now();
                 let lease = self.clipboard.leases.get_mut(&pane).filter(|p| {
-                    matches!(p.state, PasteState::Text)
+                    matches!(p.state, PasteState::Text(end) if end > now)
                         && p.frontend == frontend_id
                         && p.serial == *serial
                         && p.epoch == *epoch
-                        && p.expires > now
                         && *epoch == frontend.clipboard_epochs[p.destination as usize]
                 });
-                let Some(lease) = lease else {
+                let Some(PasteLease {
+                    state: PasteState::Text(end),
+                    ..
+                }) = lease
+                else {
                     anyhow::bail!("Expired desktop paste");
                 };
-                lease.expires = lease.expires.min(now + clipboard::TRANSFER_TIMEOUT);
+                *end = (*end).min(now + clipboard::TRANSFER_TIMEOUT);
                 return Ok(false);
             }
             StreamCommand::UserPasteDecision { serial, approve } => {
@@ -421,7 +427,6 @@ impl Daemon {
                 let valid = *approve
                     && frontend.clipboard_reads
                     && frontend.is_visible(pane)
-                    && lease.expires > Instant::now()
                     && lease.epoch == frontend.clipboard_epochs[lease.destination as usize];
                 let lease = self.clipboard.leases.remove(&pane).unwrap();
                 let session = self.sessions.get_mut(&pane).unwrap();
@@ -638,7 +643,7 @@ impl Daemon {
             .leases
             .iter()
             .filter(|(pane, p)| {
-                p.expires <= now
+                p.state.deadline().is_some_and(|end| end <= now)
                     || self.sessions.get(pane).is_none_or(TerminalSession::exited)
                     || self
                         .frontends

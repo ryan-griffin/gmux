@@ -162,17 +162,18 @@ impl Desktop {
         };
         op.cancel.cancel();
         Self::clear_controls(&op.controls);
-        if let Some(Paste::Confirm(dialog)) = op.paste {
-            dialog.force_close();
+        if let Some(paste) = op.paste {
+            match paste {
+                Paste::Reading => return,
+                Paste::Waiting(_) => (),
+                Paste::Confirm(dialog) => dialog.force_close(),
+            }
             if send && let Some(session) = op.session.upgrade() {
                 let _ = session.borrow().decide_clipboard_paste(op.id, false);
             }
             return;
         }
-        if send
-            && op.paste.is_none()
-            && let Some(session) = op.session.upgrade()
-        {
+        if send && let Some(session) = op.session.upgrade() {
             let _ = session.borrow().clipboard_reply(
                 ReadResult {
                     id: op.id,
@@ -200,6 +201,7 @@ impl Desktop {
     pub(crate) fn handle(
         self: &Rc<Self>,
         terminal: &Rc<crate::terminal::Terminal>,
+        target: &str,
         event: ReadEvent,
         remote: Option<&str>,
         active_window: bool,
@@ -240,7 +242,7 @@ impl Desktop {
                     }
                     return;
                 }
-                self.confirm_paste(terminal, serial, remote, &preview);
+                self.confirm_paste(terminal, serial, preview.dialog(target, remote));
             }
             ReadEvent::PasteText {
                 serial,
@@ -381,10 +383,8 @@ impl Desktop {
         self: &Rc<Self>,
         terminal: &Rc<crate::terminal::Terminal>,
         serial: u64,
-        remote: Option<&str>,
-        preview: &Preview,
+        dialog: adw::AlertDialog,
     ) {
-        let dialog = preview.dialog(terminal.id.id, remote);
         self.active.borrow_mut().as_mut().unwrap().paste = Some(Paste::Confirm(dialog.clone()));
         let weak = Rc::downgrade(self);
         let pane = Rc::downgrade(terminal);
@@ -407,12 +407,6 @@ impl Desktop {
                 {
                     terminal.report_desktop_error("Could not paste", &error.to_string());
                 }
-            }
-        });
-        let weak = dialog.downgrade();
-        glib::timeout_add_local_once(protocol::READ_TIMEOUT, move || {
-            if let Some(dialog) = weak.upgrade() {
-                dialog.force_close();
             }
         });
         dialog.present(Some(&terminal.root));
@@ -532,7 +526,7 @@ impl Desktop {
                                         && matches!(op.paste, Some(Paste::Waiting(_)))
                                 })
                             {
-                                desktop.finish(ReadStatus::Busy, false);
+                                desktop.finish(ReadStatus::Busy, true);
                             }
                         });
                         terminal
