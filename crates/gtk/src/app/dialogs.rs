@@ -464,7 +464,6 @@ impl Ui {
             (
                 "Terminal",
                 &[
-                    ("Select All", "select-all"),
                     ("Copy Selection", "copy"),
                     ("Paste", "paste"),
                     ("Find in Terminal…", "find"),
@@ -492,9 +491,6 @@ impl Ui {
             let section = adw::ShortcutsSection::new(Some(title));
             for (title, action) in *actions {
                 let item = adw::ShortcutsItem::from_action(title, &format!("win.{action}"));
-                if *action == "select-all" {
-                    item.set_subtitle("Adjust a selection with Shift and the arrow, Page Up, Page Down, Home or End keys. Add Ctrl to Home or End for buffer boundaries.");
-                }
                 if *action == "copy" {
                     item.set_subtitle("Ctrl+drag selects a rectangle. Add Shift when an application captures pointer input.");
                 }
@@ -505,6 +501,28 @@ impl Ui {
             }
             dialog.add(section);
         }
+        let selection = adw::ShortcutsSection::new(Some("Text Selection"));
+        selection.add(adw::ShortcutsItem::from_action(
+            "Select All",
+            "win.select-all",
+        ));
+        for (title, keys) in [
+            ("Adjust Selection by Character", "<Shift>Left <Shift>Right"),
+            ("Adjust Selection by Row", "<Shift>Up <Shift>Down"),
+            (
+                "Adjust Selection by Page",
+                "<Shift>Page_Up <Shift>Page_Down",
+            ),
+            (
+                "Adjust Selection to Row Start or End",
+                "<Shift>Home <Shift>End",
+            ),
+            ("Adjust Selection to Buffer Start", "<Control><Shift>Home"),
+            ("Adjust Selection to Buffer End", "<Control><Shift>End"),
+        ] {
+            selection.add(adw::ShortcutsItem::new(title, keys));
+        }
+        dialog.add(selection);
         dialog.present(Some(&self.window));
     }
     pub(super) fn about(&self) {
