@@ -68,6 +68,14 @@ fixed until release, so releasing Ctrl during a drag does not change the selecti
 Ctrl+click on a link still opens it; Ctrl+Shift+drag can start a rectangle there.
 Keyboard Shortcuts describes the rectangle gesture under Copy Selection.
 
+Ctrl+Shift+A selects the active screen’s text, including retained history.
+On the alternate screen, the primary screen’s history stays separate.
+With a selection, hold Shift and use Left or Right to move the free end by
+character, Up or Down by row, Page Up or Page Down by page, and Home or End
+to reach the row edges. Ctrl+Shift+Home and Ctrl+Shift+End move to the buffer
+boundaries. The view scrolls to keep the moving end visible. Without a
+selection, Shift+Page Up and Shift+Page Down scroll history as usual.
+
 Copy a rectangle with Ctrl+Shift+C or Copy. Each selected physical row becomes
 one copied line, including soft-wrapped rows. Blank cells and trailing spaces
 preserve column alignment. Wide glyphs touching an edge are included whole, and

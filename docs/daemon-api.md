@@ -78,10 +78,10 @@ port. Omitting the port uses `network::DEFAULT_PORT`, which is `7331`. Use
 `server:8400` or `[::1]:8400` to override it.
 
 TCP listening is opt-in. The connection begins with one newline-terminated JSON
-handshake. The current protocol version is 50.
+handshake. The current protocol version is 51.
 
 ```json
-{"version":50,"channel":"control","token":"shared-token","daemon":"expected-identity"}
+{"version":51,"channel":"control","token":"shared-token","daemon":"expected-identity"}
 ```
 
 Choose `control` or `stream` for `channel`. Omit `token` for a listener configured
@@ -178,7 +178,7 @@ when no daemon is running, so local execution can be disabled after a failed sta
 After a successful TCP stream handshake, send:
 
 ```json
-{"method":"attach","version":50,"daemon":"returned-identity"}
+{"method":"attach","version":51,"daemon":"returned-identity"}
 {"method":"subscribe","panes":[2]}
 {"method":"resize","pane":2,"cols":80,"rows":24}
 ```
@@ -232,7 +232,8 @@ The [view and search allowances](resource-budgets.md#retained-views-and-searches
 apply across all streams and windows. A refused view or required native snapshot
 disconnects the affected stream; PTYs continue running.
 
-`scroll`, `scroll-to`, `find`, `find-advance`, `select`, `clear-selection`,
+`scroll`, `scroll-to`, `find`, `find-advance`, `select`, `select-all`,
+`adjust-selection`, `clear-selection`,
 `copy`, and `mark-read` operate on an explicit `pane`. `git-subscribe` chooses
 panes whose Git metadata the client needs. The Rust `transport::StreamCommand`
 and `StreamRequest` types define the complete command schema;
@@ -246,6 +247,14 @@ For example, this stream command selects columns 4 through 8 on physical rows
 ```json
 {"method":"select","pane":1,"start":[4,10],"end":[8,12],"mode":"rectangle","serial":7}
 ```
+
+`select-all` takes a selection `serial` and selects the active screen’s text
+including retained history. `adjust-selection` takes a selection `serial`,
+a `scroll_serial` from the same sequence as `scroll-to`, and an `adjustment`.
+Use `left`, `right`, `up`, `down`, `page-up`, `page-down`, `beginning-of-line`,
+`end-of-line`, `home`, or `end`. The last two target the buffer boundaries.
+The view reveals the moving endpoint and acknowledges both serials even
+when there is no selection to move.
 
 A viewport header's `selection` is null or an object such as
 `{"start":804,"end":968,"shape":"rectangle"}` for an 80-column grid.
@@ -520,7 +529,7 @@ three RGB foreground bytes, three RGB background bytes, one flags byte, one
 decoration byte, and three RGB underline-color bytes. The complete UTF-8 text
 immediately follows, without zero padding or a terminator. Length zero represents
 an empty cell. Lengths above 260, malformed UTF-8, embedded NUL, truncated cells, and trailing
-cell data are rejected. This is stream protocol version 50. Clients must match
+cell data are rejected. This is stream protocol version 51. Clients must match
 the daemon's version.
 
 Flag bits 0-5 mean bold, italic, faint, blink, strike, and invisible.

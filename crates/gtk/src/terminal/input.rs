@@ -284,7 +284,14 @@ impl Terminal {
             });
             group.add_action(&action);
         }
-        // Keep clipboard and output actions in the same terminal action group.
+        let select_all = gio::SimpleAction::new("select-all", None);
+        let weak = Rc::downgrade(self);
+        select_all.connect_activate(move |_, _| {
+            if let Some(t) = weak.upgrade() {
+                t.select_all();
+            }
+        });
+        group.add_action(&select_all);
         group.add_action(&self.copy_action);
         group.add_action(&self.paste_action);
         group.add_action(&self.copy_link_action);
@@ -409,7 +416,9 @@ impl Terminal {
     }
     fn clear_selection_for_key(&self) {
         self.stop_selection_drag();
-        if self.selection.borrow_mut().take().is_some() {
+        if self.selection.borrow_mut().take().is_some()
+            || self.session.borrow().selection_requested()
+        {
             let _ = self.session.borrow().clear_selection();
         }
     }
@@ -423,9 +432,7 @@ impl Terminal {
         let weak = Rc::downgrade(self);
         self.im.connect_commit(move |_, text| {
             if let Some(t) = weak.upgrade() {
-                if t.selection.borrow_mut().take().is_some() {
-                    let _ = t.session.borrow().clear_selection();
-                }
+                t.clear_selection_for_key();
                 // Only a synchronous, unchanged text commit belongs to this
                 // physical key. Composition and asynchronous commits are text
                 // input, with no stale key identity, modifiers, or repeat action.
@@ -479,6 +486,17 @@ impl Terminal {
             }
             if shortcut {
                 return glib::Propagation::Proceed;
+            }
+            if let Some(adjustment) = selection_adjustment(key, modifiers)
+                && (t.selection.borrow().is_some() || t.session.borrow().selection_requested())
+            {
+                press_keyboard.borrow_mut().ignored_keys.press(code);
+                t.send_drag_selection();
+                t.stop_selection_drag();
+                if let Err(error) = t.session.borrow_mut().adjust_selection(adjustment) {
+                    t.report_error("Could not adjust selection", &error.to_string());
+                }
+                return glib::Propagation::Stop;
             }
             if let Some(previous) = scroll_shortcut(key, modifiers) {
                 press_keyboard.borrow_mut().ignored_keys.press(code);
@@ -852,6 +870,36 @@ fn wheel_steps(remainder: &mut f64, delta: f64) -> i32 {
 fn link_modifiers(modifiers: gdk::ModifierType) -> bool {
     crate::menu::shortcut_modifiers(modifiers) == gdk::ModifierType::CONTROL_MASK
 }
+fn selection_adjustment(
+    key: gdk::Key,
+    modifiers: gdk::ModifierType,
+) -> Option<SelectionAdjustment> {
+    use SelectionAdjustment::*;
+    let shift = gdk::ModifierType::SHIFT_MASK;
+    let modifiers = crate::menu::shortcut_modifiers(modifiers);
+    if modifiers == shift | gdk::ModifierType::CONTROL_MASK {
+        return match key {
+            gdk::Key::Home => Some(Home),
+            gdk::Key::End => Some(End),
+            _ => None,
+        };
+    }
+    if modifiers != shift {
+        return None;
+    }
+    Some(match key {
+        gdk::Key::Left => Left,
+        gdk::Key::Right => Right,
+        gdk::Key::Up => Up,
+        gdk::Key::Down => Down,
+        gdk::Key::Page_Up => PageUp,
+        gdk::Key::Page_Down => PageDown,
+        gdk::Key::Home => BeginningOfLine,
+        gdk::Key::End => EndOfLine,
+        _ => return None,
+    })
+}
+
 fn scroll_shortcut(key: gdk::Key, modifiers: gdk::ModifierType) -> Option<bool> {
     if crate::menu::shortcut_modifiers(modifiers) != gdk::ModifierType::SHIFT_MASK {
         return None;

@@ -1379,10 +1379,30 @@ fn selection_replies_wait_for_the_latest_range_or_clear() {
         session.borrow().viewport.selection(),
         Some(Selection::linear(0, 1))
     );
+    assert!(!session.borrow().selection_requested());
     send(2, None);
     assert!(manager.poll()[&1].changed);
     assert!(!session.borrow().selection_pending());
     assert_eq!(session.borrow().viewport.selection(), None);
+
+    session.borrow().select_all().unwrap();
+    assert!(session.borrow().selection_requested());
+    session
+        .borrow_mut()
+        .adjust_selection(transport::SelectionAdjustment::Home)
+        .unwrap();
+    send(3, Some(Selection::linear(0, 99)));
+    manager.poll();
+    assert!(session.borrow().scroll_pending());
+    assert!(session.borrow().selection_requested());
+    assert_eq!(session.borrow().viewport.selection(), None);
+    send(4, Some(Selection::linear(0, 0)));
+    assert!(manager.poll()[&1].changed);
+    assert!(!session.borrow().selection_requested());
+    assert_eq!(
+        session.borrow().viewport.selection(),
+        Some(Selection::linear(0, 0))
+    );
 }
 
 #[test]

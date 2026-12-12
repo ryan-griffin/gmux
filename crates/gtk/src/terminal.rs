@@ -10,7 +10,7 @@ use gmux_client::remote::SessionHandle;
 use gmux_protocol::{
     Frame,
     session::SessionUpdate,
-    transport::{KeyAction, KeyLayout, SelectionMode},
+    transport::{KeyAction, KeyLayout, SelectionAdjustment, SelectionMode},
 };
 use gtk::{gdk, gio, glib, graphene, pango, prelude::*};
 use std::{
@@ -24,6 +24,7 @@ const CONTEXT_MENU_SECTIONS: &[&[(&str, &str)]] = &[
     &[
         ("_Copy", "terminal.copy"),
         ("_Paste", "terminal.paste"),
+        ("Select _All", "terminal.select-all"),
         ("_Find…", "win.find"),
         ("Clear _Screen", "win.clear-screen"),
     ],
@@ -875,6 +876,12 @@ impl Terminal {
                 "page_size": adjustment.page_size(),
             },
         })
+    }
+    pub fn select_all(&self) {
+        self.stop_selection_drag();
+        if let Err(error) = self.session.borrow().select_all() {
+            self.report_error("Could not select all", &error.to_string());
+        }
     }
     pub fn copy(&self) {
         self.send_drag_selection();

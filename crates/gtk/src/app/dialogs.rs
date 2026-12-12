@@ -464,6 +464,7 @@ impl Ui {
             (
                 "Terminal",
                 &[
+                    ("Select All", "select-all"),
                     ("Copy Selection", "copy"),
                     ("Paste", "paste"),
                     ("Find in Terminal…", "find"),
@@ -491,6 +492,9 @@ impl Ui {
             let section = adw::ShortcutsSection::new(Some(title));
             for (title, action) in *actions {
                 let item = adw::ShortcutsItem::from_action(title, &format!("win.{action}"));
+                if *action == "select-all" {
+                    item.set_subtitle("Adjust a selection with Shift and the arrow, Page Up, Page Down, Home or End keys. Add Ctrl to Home or End for buffer boundaries.");
+                }
                 if *action == "copy" {
                     item.set_subtitle("Ctrl+drag selects a rectangle. Add Shift when an application captures pointer input.");
                 }

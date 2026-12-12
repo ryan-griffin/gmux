@@ -576,6 +576,13 @@ Path(done).touch()
                 wait_for(lambda: read_keys()[start:].endswith(b"\x1b[97;1:3u"))
                 assert read_keys()[start:] == b"\x1b[57424u\x1b[57424;1:3u\x1b[97;;97u\x1b[97;1:3u", read_keys()[start:]
 
+                start = len(read_keys())
+                native.key(Gdk.KEY_Shift_L, True)
+                tap(Gdk.KEY_Right)
+                native.key(Gdk.KEY_Shift_L, False)
+                wait_for(lambda: read_keys()[start:].endswith(b"\x1b[57441;1:3u"))
+                assert b"\x1b[1;2:1C\x1b[1;2:3C" in read_keys()[start:], read_keys()[start:]
+
             # GTK must provide the layout base of shifted punctuation and the
             # ISO key's physical identity, including synchronous IM commits.
             with keyboard_capture(31) as read_keys:
@@ -1163,6 +1170,28 @@ finally:
             native.click_color((30, 90, 180))
             rpc("send", pane=pane, text="printf '\\033[2J\\033[3J\\033[H\\033[48;2;230;30;45mHISTORY_START\\033[0m\\n'; seq 1 120; printf '\\033[48;2;30;200;80mHISTORY_END\\033[0m\\n'", paste=True, enter=True)
             wait_for(lambda: "HISTORY_END" in rpc("read", pane=pane)["text"])
+
+            # Queue adjustment before Select All has a viewport reply.
+            observed_keys = []
+            proxy.pause()
+            native.key(Gdk.KEY_Control_L, True)
+            native.key(Gdk.KEY_Shift_L, True)
+            tap(Gdk.KEY_a)
+            tap(Gdk.KEY_Home)
+            native.key(Gdk.KEY_Control_L, False)
+            tap(Gdk.KEY_Right)
+            native.key(Gdk.KEY_Shift_L, False)
+            wait_for(lambda: any(event[:2] == ("Shift_L", "release") for event in observed_keys))
+            assert all(event[0] in ("Control_L", "Shift_L") for event in observed_keys), observed_keys
+            proxy.resume()
+            wait_for(lambda: rpc("renderer-info", pane=pane)["viewport"]["selection"] == selection(0, 1))
+            wait_for(lambda: Atspi.Text.get_text(text_iface, 0, 13) == "HISTORY_START")
+            wait_for(lambda: Atspi.Text.get_n_selections(text_iface) == 1)
+            selected = Atspi.Text.get_selection(text_iface, 0)
+            assert (selected.start_offset, selected.end_offset) == (0, 2)
+            copied("HI")
+            native.click_color((230, 30, 45))
+            observed_keys = None
 
             def page(symbol):
                 native.key(Gdk.KEY_Shift_L, True)

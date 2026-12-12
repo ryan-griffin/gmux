@@ -12,6 +12,7 @@ impl Ui {
             ("close-empty-window", &[]),
             ("close-window", &[]),
             ("close-active-tab", &[]),
+            ("select-all", &["<Control><Shift>a"]),
             ("copy", &["<Control><Shift>c"]),
             ("paste", &["<Control><Shift>v"]),
             ("find", &["<Control><Shift>f"]),
@@ -230,6 +231,11 @@ impl Ui {
             "close-empty-window" if self.active.get().is_none() => self.window.close(),
             "close-window" => self.window.close(),
             "close-active-tab" => self.request_close_tab(self.active.get().unwrap()),
+            "select-all" => {
+                if let Some(p) = self.active_pane() {
+                    p.select_all();
+                }
+            }
             "copy" => {
                 if let Some(p) = self.active_pane() {
                     p.copy();
@@ -364,6 +370,7 @@ pub(super) const TAB_ACTIONS: &[&str] = &[
     "split-down",
     "close",
     "close-active-tab",
+    "select-all",
     "copy",
     "paste",
     "find",

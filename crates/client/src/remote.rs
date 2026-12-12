@@ -1458,7 +1458,7 @@ impl RemoteSession {
             mode,
             serial,
         })?;
-        self.viewport.selection_enqueued(serial);
+        self.viewport.selection_enqueued(serial, true);
         Ok(())
     }
     pub fn copy(&self, formats: gmux_protocol::clipboard::Formats) -> anyhow::Result<()> {
@@ -1496,20 +1496,44 @@ impl RemoteSession {
             copy,
             serial,
         })?;
-        self.viewport.selection_enqueued(serial);
+        self.viewport.selection_enqueued(serial, true);
         Ok(())
     }
     pub fn prompt(&mut self, previous: bool) -> anyhow::Result<()> {
         self.send_scroll()?;
-        let serial = self.viewport.next_prompt_serial();
+        let serial = self.viewport.next_navigation_serial();
         self.command(StreamCommand::Prompt { previous, serial })?;
-        self.viewport.prompt_enqueued(serial);
+        self.viewport.navigation_enqueued(serial);
         Ok(())
+    }
+    pub fn select_all(&self) -> anyhow::Result<()> {
+        let serial = self.viewport.next_selection_serial();
+        self.command(StreamCommand::SelectAll { serial })?;
+        self.viewport.selection_enqueued(serial, true);
+        Ok(())
+    }
+    pub fn adjust_selection(
+        &mut self,
+        adjustment: gmux_protocol::transport::SelectionAdjustment,
+    ) -> anyhow::Result<()> {
+        let serial = self.viewport.next_selection_serial();
+        let scroll_serial = self.viewport.next_navigation_serial();
+        self.command(StreamCommand::AdjustSelection {
+            adjustment,
+            serial,
+            scroll_serial,
+        })?;
+        self.viewport.selection_enqueued(serial, true);
+        self.viewport.navigation_enqueued(scroll_serial);
+        Ok(())
+    }
+    pub fn selection_requested(&self) -> bool {
+        self.viewport.selection_requested()
     }
     pub fn clear_selection(&self) -> anyhow::Result<()> {
         let serial = self.viewport.next_selection_serial();
         self.command(StreamCommand::ClearSelection { serial })?;
-        self.viewport.selection_enqueued(serial);
+        self.viewport.selection_enqueued(serial, false);
         Ok(())
     }
     pub fn selection_pending(&self) -> bool {

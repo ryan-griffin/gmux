@@ -4,7 +4,7 @@ use gmux_protocol::{
     model::CursorStyle,
     selection::{Selection, Shape},
     theme::Theme,
-    transport::{KeyAction, KeyLayout, SelectionMode},
+    transport::{KeyAction, KeyLayout, SelectionAdjustment, SelectionMode},
 };
 use std::{
     ffi::{CString, c_void},
@@ -1654,6 +1654,24 @@ impl ActiveView<'_> {
         mode: SelectionMode,
     ) -> anyhow::Result<()> {
         self.engine.select(start, end, mode)
+    }
+    pub(crate) fn select_all(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            unsafe { gmux_engine_select_all(self.engine.raw.as_ptr()) } == 0,
+            "Could not select terminal content"
+        );
+        Ok(())
+    }
+    pub(crate) fn adjust_selection(
+        &mut self,
+        adjustment: SelectionAdjustment,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            unsafe { gmux_engine_adjust_selection(self.engine.raw.as_ptr(), adjustment as u8) }
+                == 0,
+            "Could not adjust terminal selection"
+        );
+        Ok(())
     }
     pub(crate) fn clear_selection(&mut self) {
         self.engine.clear_selection()

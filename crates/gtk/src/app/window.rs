@@ -1042,6 +1042,7 @@ fn terminal_menu_button() -> gtk::MenuButton {
     let terminal = gio::Menu::new();
     terminal.append(Some("Split _Right"), Some("win.split-right"));
     terminal.append(Some("Split _Down"), Some("win.split-down"));
+    terminal.append(Some("Se_lect All"), Some("win.select-all"));
     terminal.append(Some("_Find in Terminal…"), Some("win.find"));
     terminal.append(Some("_Clear Screen"), Some("win.clear-screen"));
     menu.append_section(None, &terminal);

@@ -1325,6 +1325,21 @@ impl Daemon {
                         presentation.selection_serial = serial;
                         active.select(start, end, mode)?
                     }
+                    StreamCommand::SelectAll { serial } => {
+                        presentation.selection_serial = serial;
+                        active.select_all()?;
+                    }
+                    StreamCommand::AdjustSelection {
+                        adjustment,
+                        serial,
+                        scroll_serial,
+                    } => {
+                        presentation.selection_serial = serial;
+                        if scroll_serial >= presentation.scroll_serial {
+                            presentation.scroll_serial = scroll_serial;
+                            active.adjust_selection(adjustment)?;
+                        }
+                    }
                     StreamCommand::ClearSelection { serial } => {
                         presentation.selection_serial = serial;
                         active.clear_selection();

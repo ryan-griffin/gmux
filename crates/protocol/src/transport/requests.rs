@@ -74,6 +74,22 @@ pub enum SelectionMode {
     Rectangle,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[repr(u8)]
+pub enum SelectionAdjustment {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    BeginningOfLine,
+    EndOfLine,
+}
+
 /// Keyboard action supplied by the originating frontend, before terminal encoding.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -202,6 +218,14 @@ pub enum StreamCommand {
         mode: SelectionMode,
         #[serde(default)]
         serial: u64,
+    },
+    SelectAll {
+        serial: u64,
+    },
+    AdjustSelection {
+        adjustment: SelectionAdjustment,
+        serial: u64,
+        scroll_serial: u64,
     },
     ClearSelection {
         #[serde(default)]
