@@ -1041,6 +1041,14 @@ impl Daemon {
                 return Err(error);
             }
         };
+        if let StreamCommand::UserPasteText {
+            serial,
+            epoch,
+            text,
+        } = command
+        {
+            return self.desktop_paste_text(frontend_id, frontend, id, serial, epoch, text);
+        }
         if self.clipboard_input(frontend_id, frontend, id, &command)? {
             return Ok(());
         }

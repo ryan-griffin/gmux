@@ -84,6 +84,10 @@ pub enum ReadEvent {
     Cancel {
         id: u64,
     },
+    PasteResult {
+        serial: u64,
+        confirm: bool,
+    },
     PasteText {
         serial: u64,
         destination: Destination,
@@ -100,6 +104,7 @@ impl<'de> Deserialize<'de> for ReadEvent {
         enum Kind {
             Request,
             Cancel,
+            PasteResult,
             PasteText,
         }
         // Missing fields distinguish variants. A supplied field must contain a
@@ -123,48 +128,36 @@ impl<'de> Deserialize<'de> for ReadEvent {
             destination: Option<Destination>,
             #[serde(default, deserialize_with = "present")]
             epoch: Option<u64>,
+            #[serde(default, deserialize_with = "present")]
+            confirm: Option<bool>,
         }
         let event = Event::deserialize(deserializer)?;
         use serde::de::Error;
-        let valid = match event.kind {
-            Kind::Request => {
-                event.id.is_none()
-                    && event.serial.is_none()
-                    && event.destination.is_none()
-                    && event.epoch.is_none()
+        match (
+            event.kind,
+            event.request,
+            event.id,
+            event.serial,
+            event.destination,
+            event.epoch,
+            event.confirm,
+        ) {
+            (Kind::Request, Some(request), None, None, None, None, None) => {
+                Ok(Self::Request { request })
             }
-            Kind::Cancel => {
-                event.request.is_none()
-                    && event.serial.is_none()
-                    && event.destination.is_none()
-                    && event.epoch.is_none()
+            (Kind::Cancel, None, Some(id), None, None, None, None) => Ok(Self::Cancel { id }),
+            (Kind::PasteText, None, None, Some(serial), Some(destination), Some(epoch), None) => {
+                Ok(Self::PasteText {
+                    serial,
+                    destination,
+                    epoch,
+                })
             }
-            Kind::PasteText => event.request.is_none() && event.id.is_none(),
-        };
-        if !valid {
-            return Err(D::Error::custom("Mixed clipboard read event"));
+            (Kind::PasteResult, None, None, Some(serial), None, None, Some(confirm)) => {
+                Ok(Self::PasteResult { serial, confirm })
+            }
+            _ => Err(D::Error::custom("Invalid clipboard read event")),
         }
-        Ok(match event.kind {
-            Kind::Request => Self::Request {
-                request: event
-                    .request
-                    .ok_or_else(|| D::Error::missing_field("request"))?,
-            },
-            Kind::Cancel => Self::Cancel {
-                id: event.id.ok_or_else(|| D::Error::missing_field("id"))?,
-            },
-            Kind::PasteText => Self::PasteText {
-                serial: event
-                    .serial
-                    .ok_or_else(|| D::Error::missing_field("serial"))?,
-                destination: event
-                    .destination
-                    .ok_or_else(|| D::Error::missing_field("destination"))?,
-                epoch: event
-                    .epoch
-                    .ok_or_else(|| D::Error::missing_field("epoch"))?,
-            },
-        })
     }
 }
 impl ReadEvent {
@@ -263,6 +256,7 @@ mod event_tests {
     fn read_event_envelopes_preserve_variants_and_require_their_fields() {
         for value in [
             serde_json::json!({"request":{"id":1,"destination":"clipboard","mimes":["text/plain"],"list":false,"name":"","granted":false,"epoch":null},"kind":"request"}),
+            serde_json::json!({"kind":"paste_result","serial":4,"confirm":false}),
             serde_json::json!({"id":42,"kind":"cancel"}),
             serde_json::json!({"epoch":3,"serial":4,"destination":"primary","kind":"paste_text"}),
         ] {
@@ -271,6 +265,8 @@ mod event_tests {
             assert_eq!(serde_json::to_value(event).unwrap(), value);
         }
         for text in [
+            r#"{"kind":"paste_result","serial":4}"#,
+            r#"{"kind":"paste_result","serial":4,"confirm":true,"epoch":1}"#,
             r#"{"kind":"request"}"#,
             r#"{"kind":"cancel"}"#,
             r#"{"kind":"paste_text","serial":4,"destination":"primary"}"#,

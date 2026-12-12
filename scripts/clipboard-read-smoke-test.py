@@ -57,6 +57,46 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
             peer.barrier(time.monotonic_ns())
             return peer
         try:
+            with scenario("primary paste decisions are single-use and bound to pane, text and mode"):
+                p, other = Probe(fixture), Probe(fixture)
+                peer = client(p)
+                peer.send("subscribe", panes=[p.pane, other.pane])
+
+                def paste(serial, text, confirm=True):
+                    peer.send("user-paste", serial=serial, destination="primary", epoch=1, mimes=["text/plain"])
+                    peer.until(lambda h: h.get("event") == dict(kind="paste_text", serial=serial,
+                               destination="primary", epoch=1))
+                    peer.send("user-paste-text", serial=serial, epoch=1, text=text)
+                    peer.until(lambda h: h.get("event") == dict(kind="paste_result", serial=serial, confirm=confirm))
+
+                def decide(serial, approve=True):
+                    peer.send("user-paste-decision", serial=serial, approve=approve)
+
+                paste(1, "cancel\r")
+                decide(1, False)
+                decide(1)
+                paste(2, "old\n")
+                paste(3, "界\nnew")
+                decide(2)
+                peer.pane = other.pane
+                decide(3)
+                peer.barrier(2)
+                assert not p.bytes() and not other.bytes()
+                peer.pane = p.pane
+                decide(3)
+                decide(3)
+                paste(4, "changed mode\r")
+                p.write("\x1b[?2004h\x1b]2;BRACKETED\x07")
+                wait_for(lambda: fixture.rpc("_metadata", pane=p.pane)["meta"]["title"] == "BRACKETED")
+                decide(4)
+                paste(5, "one\ntwo", False)
+                paste(6, "\x1b[201~")
+                decide(6, False)
+                peer.send("paste", text="done")
+                wait_for(lambda: b"done" in p.bytes())
+                assert p.bytes() == "界\rnew\x1b[200~one\ntwo\x1b[201~\x1b[200~done\x1b[201~".encode(), p.bytes()
+                assert not other.bytes()
+
             with scenario("a deliberate paste supersedes another pane's unanswered read on the same frontend"):
                 a = Probe(fixture); b = Probe(fixture); peer = client(a)
                 peer.send("subscribe", panes=[a.pane, b.pane]); peer.barrier(1)

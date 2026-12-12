@@ -78,10 +78,10 @@ port. Omitting the port uses `network::DEFAULT_PORT`, which is `7331`. Use
 `server:8400` or `[::1]:8400` to override it.
 
 TCP listening is opt-in. The connection begins with one newline-terminated JSON
-handshake. The current protocol version is 51.
+handshake. The current protocol version is 52.
 
 ```json
-{"version":51,"channel":"control","token":"shared-token","daemon":"expected-identity"}
+{"version":52,"channel":"control","token":"shared-token","daemon":"expected-identity"}
 ```
 
 Choose `control` or `stream` for `channel`. Omit `token` for a listener configured
@@ -204,7 +204,7 @@ when no daemon is running, so local execution can be disabled after a failed sta
 After a successful TCP stream handshake, send:
 
 ```json
-{"method":"attach","version":51,"daemon":"returned-identity"}
+{"method":"attach","version":52,"daemon":"returned-identity"}
 {"method":"subscribe","panes":[2]}
 {"method":"resize","pane":2,"cols":80,"rows":24}
 ```
@@ -387,6 +387,7 @@ The `event` contains one of these objects:
 - `{"kind":"request","request":{"id":42,"destination":"clipboard","mimes":["text/plain"],"list":false,"name":"","granted":false,"epoch":null}}`.
 - `{"kind":"cancel","id":42}`.
 - `{"kind":"paste_text","serial":1,"destination":"primary","epoch":3}`.
+- `{"kind":"paste_result","serial":1,"confirm":true}`.
 
 An event accepts only the fields for its selected kind. Extra fields are invalid
 even when their value is null.
@@ -429,7 +430,15 @@ daemon emits a native paste event and records a short-lived authorization for
 one data read. Otherwise it returns `paste_text`. The frontend asynchronously
 reads bounded text and returns `user-paste-text` with `serial`, `epoch`, and
 `text`. The Rust client streams larger text using `user-paste-begin` with `size`,
-then ordinary `paste-data` chunks and `paste-end`. Scripted `paste` always inserts
+then ordinary `paste-data` chunks and `paste-end`. The daemon returns `paste_result`.
+When `confirm` is false, no reply is needed. When true, the daemon holds the
+rejected text and accepts one `user-paste-decision` with the same pane and
+`serial` and a boolean `approve`. The decision cannot supply replacement text.
+The daemon keeps at most one confirmation per frontend for up to 45 seconds
+including delivery. A new paste, clipboard generation change or loss of the
+pane revokes it. Approval requires the same paste mode.
+
+Scripted `paste` always inserts
 text and cannot create clipboard grants. A client claiming desktop capability
 is a trusted clipboard broker within the existing socket/authentication boundary;
 a JSON field cannot prove a physical gesture.
@@ -556,7 +565,7 @@ three RGB foreground bytes, three RGB background bytes, one flags byte, one
 decoration byte, and three RGB underline-color bytes. The complete UTF-8 text
 immediately follows, without zero padding or a terminator. Length zero represents
 an empty cell. Lengths above 260, malformed UTF-8, embedded NUL, truncated cells, and trailing
-cell data are rejected. This is stream protocol version 51. Clients must match
+cell data are rejected. This is stream protocol version 52. Clients must match
 the daemon's version.
 
 Flag bits 0-5 mean bold, italic, faint, blink, strike, and invisible.

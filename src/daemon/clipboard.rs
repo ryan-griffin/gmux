@@ -45,7 +45,12 @@ struct PasteLease {
     epoch: u64,
     serial: u64,
     expires: Instant,
-    rich: bool,
+    state: PasteState,
+}
+enum PasteState {
+    Kitty,
+    Text,
+    Confirm { text: String, bracketed: bool },
 }
 #[derive(Default)]
 pub(super) struct Broker {
@@ -193,7 +198,7 @@ impl Daemon {
         let frontend = &self.frontends[&frontend_id];
         if request.granted {
             let lease = self.clipboard.leases.get(&pane).filter(|p| {
-                p.rich
+                matches!(p.state, PasteState::Kitty)
                     && p.frontend == frontend_id
                     && p.destination == request.destination
                     && p.expires > now
@@ -261,6 +266,53 @@ impl Daemon {
             },
         );
     }
+    pub(super) fn desktop_paste_text(
+        &mut self,
+        frontend_id: u64,
+        frontend: &mut Frontend,
+        pane: u64,
+        serial: u64,
+        epoch: u64,
+        text: String,
+    ) -> anyhow::Result<()> {
+        let lease = self
+            .clipboard
+            .leases
+            .get_mut(&pane)
+            .filter(|p| {
+                matches!(p.state, PasteState::Text)
+                    && p.frontend == frontend_id
+                    && p.serial == serial
+                    && p.epoch == epoch
+                    && p.expires > Instant::now()
+                    && epoch == frontend.clipboard_epochs[p.destination as usize]
+            })
+            .ok_or_else(|| anyhow::anyhow!("Expired desktop paste"))?;
+        anyhow::ensure!(
+            frontend.is_visible(pane) && text.len() <= clipboard::MAX_READ_BYTES,
+            "Invalid desktop paste"
+        );
+        let session = self.sessions.get_mut(&pane).unwrap();
+        let bytes = session.checked_paste(&text)?;
+        frontend.queue_read(
+            pane,
+            ReadEvent::PasteResult {
+                serial,
+                confirm: bytes.is_none(),
+            },
+        )?;
+        if let Some(bytes) = bytes {
+            self.clipboard.leases.remove(&pane);
+            session.send(&bytes)?;
+        } else {
+            lease.state = PasteState::Confirm {
+                text,
+                bracketed: session.mode(2004),
+            };
+            lease.expires = Instant::now() + clipboard::DELIVERY_TIMEOUT + clipboard::READ_TIMEOUT;
+        }
+        Ok(())
+    }
     /// Called with the current frontend temporarily removed from self.frontends.
     pub(super) fn clipboard_input(
         &mut self,
@@ -288,6 +340,10 @@ impl Daemon {
                     "Clipboard changed before paste"
                 );
                 frontend.paste_serial = *serial;
+                // Only one desktop text transfer or confirmation per window.
+                self.clipboard.leases.retain(|_, p| {
+                    p.frontend != frontend_id || matches!(p.state, PasteState::Kitty)
+                });
                 self.revoke_paste(pane);
                 // Each frontend has at most one unanswered read. A new paste
                 // supersedes it even in another pane. This frontend is removed
@@ -318,7 +374,11 @@ impl Daemon {
                     epoch: *epoch,
                     serial: *serial,
                     expires,
-                    rich,
+                    state: if rich {
+                        PasteState::Kitty
+                    } else {
+                        PasteState::Text
+                    },
                 };
                 if rich {
                     session.user_paste(*destination, mimes)?;
@@ -337,7 +397,7 @@ impl Daemon {
             StreamCommand::UserPasteBegin { serial, epoch, .. } => {
                 let now = Instant::now();
                 let lease = self.clipboard.leases.get_mut(&pane).filter(|p| {
-                    !p.rich
+                    matches!(p.state, PasteState::Text)
                         && p.frontend == frontend_id
                         && p.serial == *serial
                         && p.epoch == *epoch
@@ -350,27 +410,30 @@ impl Daemon {
                 lease.expires = lease.expires.min(now + clipboard::TRANSFER_TIMEOUT);
                 return Ok(false);
             }
-            StreamCommand::UserPasteText {
-                serial,
-                epoch,
-                text,
-            } => {
-                let valid = self.clipboard.leases.get(&pane).is_some_and(|p| {
-                    !p.rich
-                        && p.frontend == frontend_id
+            StreamCommand::UserPasteDecision { serial, approve } => {
+                let Some(lease) = self.clipboard.leases.get(&pane).filter(|p| {
+                    p.frontend == frontend_id
                         && p.serial == *serial
-                        && p.epoch == *epoch
-                        && p.expires > Instant::now()
-                        && *epoch == frontend.clipboard_epochs[p.destination as usize]
-                });
-                anyhow::ensure!(
-                    valid && text.len() <= clipboard::MAX_READ_BYTES,
-                    "Expired desktop paste"
-                );
-                self.revoke_paste(pane);
+                        && matches!(p.state, PasteState::Confirm { .. })
+                }) else {
+                    return Ok(true);
+                };
+                let valid = *approve
+                    && frontend.clipboard_reads
+                    && frontend.is_visible(pane)
+                    && lease.expires > Instant::now()
+                    && lease.epoch == frontend.clipboard_epochs[lease.destination as usize];
+                let lease = self.clipboard.leases.remove(&pane).unwrap();
                 let session = self.sessions.get_mut(&pane).unwrap();
-                let bytes = session.paste(text)?;
-                session.send(&bytes)?;
+                if valid
+                    && !session.exited()
+                    && let PasteState::Confirm { text, bracketed } = lease.state
+                    && session.mode(2004) == bracketed
+                    && !session.mode(5522)
+                {
+                    let bytes = session.paste(&text)?;
+                    session.send(&bytes)?;
+                }
             }
             StreamCommand::ClipboardReadResult { result } => {
                 let Some(p) = self.clipboard.pending.get(&pane) else {

@@ -1522,7 +1522,7 @@ static bool read_paste(void *ud, GhosttyString mime, GhosttyWriter writer) {
     const GhosttyString *text = ud;
     return !text->len || writer.write(writer.userdata, (const uint8_t *)text->ptr, text->len);
 }
-int gmux_engine_paste(GmuxEngine *e, const uint8_t *data, size_t len) {
+int gmux_engine_paste(GmuxEngine *engine, const uint8_t *data, size_t len, bool allow_unsafe, bool *rejected) {
     GhosttyString text = {.ptr = data, .len = len};
     GhosttyString mime = {.ptr = (const uint8_t *)"text/plain", .len = 10};
     GhosttyPaste paste = GHOSTTY_INIT_SIZED(GhosttyPaste);
@@ -1532,10 +1532,10 @@ int gmux_engine_paste(GmuxEngine *e, const uint8_t *data, size_t len) {
     paste.mimes = &mime;
     paste.mimes_len = 1;
     paste.reader = (GhosttyMimeReader){.read = read_paste, .userdata = &text};
-    // Preserve explicit paste/send behavior, including multi-line input.
-    // Ghostty still encodes newlines and strips control bytes for the active mode.
-    paste.allow_unsafe = true;
-    return ghostty_terminal_paste(e->terminal, &paste, NULL);
+    paste.allow_unsafe = allow_unsafe;
+    GhosttyResult result = ghostty_terminal_paste(engine->terminal, &paste, NULL);
+    *rejected = result == GHOSTTY_REJECTED;
+    return result;
 }
 static bool no_paste_data(void *ud, GhosttyString mime, GhosttyWriter writer) {
     (void)ud; (void)mime; (void)writer; return false;

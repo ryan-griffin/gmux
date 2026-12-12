@@ -934,6 +934,9 @@ impl TerminalSession {
         self.engine.mode(mode)
     }
 
+    pub(crate) fn checked_paste(&mut self, text: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        self.engine.encode_paste(text, false)
+    }
     pub(crate) fn paste(&mut self, text: &str) -> anyhow::Result<Vec<u8>> {
         self.engine.paste(text)
     }

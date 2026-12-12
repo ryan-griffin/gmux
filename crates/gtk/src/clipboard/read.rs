@@ -1,5 +1,7 @@
 //! Permission and asynchronous desktop reads for one frontend window.
+use super::paste::Preview;
 use crate::model::PaneRef;
+use adw::prelude::*;
 use gmux_client::remote::{RemoteSession, SessionHandle};
 use gmux_protocol::{
     clipboard as protocol,
@@ -7,8 +9,7 @@ use gmux_protocol::{
         Destination, ReadDescriptor, ReadEvent, ReadRequest, ReadResult, ReadStatus, Representation,
     },
 };
-use gtk::gio;
-use gtk::{gdk, glib, prelude::*};
+use gtk::{gdk, gio, glib};
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
@@ -30,8 +31,14 @@ struct Operation {
     controls: super::Banner,
     cancel: gio::Cancellable,
     started: bool,
-    paste: bool,
+    paste: Option<Paste>,
 }
+enum Paste {
+    Reading,
+    Waiting(Preview),
+    Confirm(adw::AlertDialog),
+}
+
 impl Drop for Desktop {
     fn drop(&mut self) {
         if let Some(op) = self.active.get_mut().take() {
@@ -155,8 +162,15 @@ impl Desktop {
         };
         op.cancel.cancel();
         Self::clear_controls(&op.controls);
+        if let Some(Paste::Confirm(dialog)) = op.paste {
+            dialog.force_close();
+            if send && let Some(session) = op.session.upgrade() {
+                let _ = session.borrow().decide_clipboard_paste(op.id, false);
+            }
+            return;
+        }
         if send
-            && !op.paste
+            && op.paste.is_none()
             && let Some(session) = op.session.upgrade()
         {
             let _ = session.borrow().clipboard_reply(
@@ -196,10 +210,37 @@ impl Desktop {
                     .active
                     .borrow()
                     .as_ref()
-                    .is_some_and(|op| op.pane == terminal.id && op.id == id && !op.paste)
+                    .is_some_and(|op| op.pane == terminal.id && op.id == id && op.paste.is_none())
                 {
                     self.finish(ReadStatus::Denied, false);
                 }
+            }
+            ReadEvent::PasteResult { serial, confirm } => {
+                let preview = {
+                    let mut active = self.active.borrow_mut();
+                    let Some(op) = active.as_mut().filter(|op| {
+                        op.pane == terminal.id
+                            && op.id == serial
+                            && op.session.ptr_eq(&Rc::downgrade(&terminal.session))
+                    }) else {
+                        return;
+                    };
+                    let Some(Paste::Waiting(preview)) = &mut op.paste else {
+                        return;
+                    };
+                    std::mem::take(preview)
+                };
+                if !confirm || !active_window || !terminal.root.is_mapped() {
+                    self.active.borrow_mut().take();
+                    if confirm {
+                        let _ = terminal
+                            .session
+                            .borrow()
+                            .decide_clipboard_paste(serial, false);
+                    }
+                    return;
+                }
+                self.confirm_paste(terminal, serial, remote, &preview);
             }
             ReadEvent::PasteText {
                 serial,
@@ -219,7 +260,7 @@ impl Desktop {
                     controls: terminal.clipboard_controls.clone(),
                     cancel: gio::Cancellable::new(),
                     started: false,
-                    paste: true,
+                    paste: Some(Paste::Reading),
                 }));
                 self.read(
                     terminal,
@@ -281,7 +322,7 @@ impl Desktop {
                     controls: terminal.clipboard_controls.clone(),
                     cancel: gio::Cancellable::new(),
                     started: false,
-                    paste: false,
+                    paste: None,
                 }));
                 let weak = Rc::downgrade(self);
                 let pane = terminal.id;
@@ -292,7 +333,7 @@ impl Desktop {
                             .active
                             .borrow()
                             .as_ref()
-                            .is_some_and(|op| op.pane == pane && op.id == id && !op.paste)
+                            .is_some_and(|op| op.pane == pane && op.id == id && op.paste.is_none())
                     {
                         desktop.finish(ReadStatus::Busy, true);
                     }
@@ -320,7 +361,7 @@ impl Desktop {
                 deny.connect_clicked(move |_| {
                     if let Some(desktop) = weak.upgrade()
                         && desktop.active.borrow().as_ref().is_some_and(|op| {
-                            op.pane == pane && op.id == id && !op.paste && !op.started
+                            op.pane == pane && op.id == id && op.paste.is_none() && !op.started
                         })
                     {
                         desktop.finish(ReadStatus::Denied, true);
@@ -336,6 +377,46 @@ impl Desktop {
             }
         }
     }
+    fn confirm_paste(
+        self: &Rc<Self>,
+        terminal: &Rc<crate::terminal::Terminal>,
+        serial: u64,
+        remote: Option<&str>,
+        preview: &Preview,
+    ) {
+        let dialog = preview.dialog(terminal.id.id, remote);
+        self.active.borrow_mut().as_mut().unwrap().paste = Some(Paste::Confirm(dialog.clone()));
+        let weak = Rc::downgrade(self);
+        let pane = Rc::downgrade(terminal);
+        dialog.connect_response(None, move |dialog, response| {
+            let Some(desktop) = weak.upgrade() else {
+                return;
+            };
+            if !desktop.active.borrow().as_ref().is_some_and(
+                |op| matches!(&op.paste, Some(Paste::Confirm(current)) if current == dialog),
+            ) {
+                return;
+            }
+            desktop.active.borrow_mut().take();
+            if let Some(terminal) = pane.upgrade() {
+                let approve = response == "paste" && terminal.root.is_mapped();
+                if let Err(error) = terminal
+                    .session
+                    .borrow()
+                    .decide_clipboard_paste(serial, approve)
+                {
+                    terminal.report_desktop_error("Could not paste", &error.to_string());
+                }
+            }
+        });
+        let weak = dialog.downgrade();
+        glib::timeout_add_local_once(protocol::READ_TIMEOUT, move || {
+            if let Some(dialog) = weak.upgrade() {
+                dialog.force_close();
+            }
+        });
+        dialog.present(Some(&terminal.root));
+    }
     fn read(
         self: &Rc<Self>,
         terminal: &Rc<crate::terminal::Terminal>,
@@ -345,7 +426,10 @@ impl Desktop {
         let (cancel, epoch) = {
             let mut active = self.active.borrow_mut();
             let Some(op) = active.as_mut().filter(|op| {
-                op.pane == terminal.id && op.id == request.id && op.paste == paste && !op.started
+                op.pane == terminal.id
+                    && op.id == request.id
+                    && op.paste.is_some() == paste
+                    && !op.started
             }) else {
                 return;
             };
@@ -414,13 +498,16 @@ impl Desktop {
                 }
                 Ok::<_, anyhow::Error>(contents)
             };
-            let outcome = gio::CancellableFuture::new(operation, cancel).await;
+            let outcome = gio::CancellableFuture::new(operation, cancel.clone()).await;
             let (Some(desktop), Some(terminal)) = (weak.upgrade(), pane.upgrade()) else {
                 return;
             };
-            if !desktop.active.borrow().as_ref().is_some_and(|op| {
-                op.pane == terminal.id && op.id == request.id && op.paste == paste
-            }) {
+            if !desktop
+                .active
+                .borrow()
+                .as_ref()
+                .is_some_and(|op| op.cancel == cancel)
+            {
                 return;
             }
             if desktop.epochs[request.destination as usize].get() != epoch {
@@ -429,19 +516,31 @@ impl Desktop {
             }
             match outcome {
                 Ok(Ok(contents)) => {
-                    let op = desktop.active.borrow_mut().take().unwrap();
-                    Self::clear_controls(&op.controls);
                     let result = if paste {
                         let text = contents
                             .into_iter()
                             .next()
                             .map(|c| String::from_utf8(c.data).unwrap())
                             .unwrap_or_default();
+                        desktop.active.borrow_mut().as_mut().unwrap().paste =
+                            Some(Paste::Waiting(Preview::new(&text)));
+                        let weak = Rc::downgrade(&desktop);
+                        glib::timeout_add_local_once(protocol::DELIVERY_TIMEOUT, move || {
+                            if let Some(desktop) = weak.upgrade()
+                                && desktop.active.borrow().as_ref().is_some_and(|op| {
+                                    op.cancel == cancel
+                                        && matches!(op.paste, Some(Paste::Waiting(_)))
+                                })
+                            {
+                                desktop.finish(ReadStatus::Busy, false);
+                            }
+                        });
                         terminal
                             .session
                             .borrow()
                             .reply_clipboard_paste_text(request.id, epoch, text)
                     } else {
+                        desktop.active.borrow_mut().take();
                         let result = ReadResult {
                             id: request.id,
                             status: ReadStatus::Success,
@@ -458,7 +557,12 @@ impl Desktop {
                         terminal.session.borrow().clipboard_reply(result, contents)
                     };
                     if let Err(error) = result {
-                        eprintln!("Could not deliver clipboard read: {error}");
+                        if paste {
+                            desktop.finish(ReadStatus::IoError, false);
+                            terminal.report_desktop_error("Could not paste", &error.to_string());
+                        } else {
+                            eprintln!("Could not deliver clipboard read: {error}");
+                        }
                     }
                 }
                 Ok(Err(error)) => {
