@@ -51,6 +51,11 @@ pub const COMMANDS: &[Command] = &[
         keywords: "remove terminals whole all panes",
     },
     Command {
+        title: "Select All",
+        action: "select-all",
+        keywords: "terminal text history scrollback selection",
+    },
+    Command {
         title: "Find in Terminal…",
         action: "find",
         keywords: "search text match locate",

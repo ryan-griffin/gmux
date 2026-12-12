@@ -63,6 +63,7 @@ pub(super) struct Viewport {
     find: gmux_protocol::search::FindState,
     selection: Option<Selection>,
     selection_serial: ValueCell<u64>,
+    selection_requested: ValueCell<bool>,
     selection_acknowledged: u64,
     selection_origin: Option<u64>,
     row_flags: Vec<u8>,
@@ -117,6 +118,7 @@ impl Viewport {
             find: gmux_protocol::search::FindState::default(),
             selection: None,
             selection_serial: ValueCell::new(0),
+            selection_requested: ValueCell::new(false),
             selection_acknowledged: 0,
             selection_origin: None,
             row_flags: vec![0; 24],
@@ -533,13 +535,17 @@ impl Viewport {
     pub fn next_selection_serial(&self) -> u64 {
         self.selection_serial.get() + 1
     }
-    pub fn selection_enqueued(&self, serial: u64) {
+    pub fn selection_requested(&self) -> bool {
+        self.selection_pending() && self.selection_requested.get()
+    }
+    pub fn selection_enqueued(&self, serial: u64, requested: bool) {
+        self.selection_requested.set(requested);
         self.selection_serial.set(serial);
     }
-    pub fn next_prompt_serial(&self) -> u64 {
+    pub fn next_navigation_serial(&self) -> u64 {
         self.scroll_serial.get() + 1
     }
-    pub fn prompt_enqueued(&mut self, serial: u64) {
+    pub fn navigation_enqueued(&mut self, serial: u64) {
         self.scroll_serial.set(serial);
         self.scroll_sent.set(serial);
         self.scroll_target = None;

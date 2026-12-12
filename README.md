@@ -49,6 +49,8 @@ Shortcuts dialog to find other actions.
 | Close pane | Ctrl+Shift+W |
 | Next / previous tab | Ctrl+Tab / Ctrl+Shift+Tab |
 | Copy / paste | Ctrl+Shift+C / Ctrl+Shift+V |
+| Select all, including scrollback | Ctrl+Shift+A |
+| Adjust selection | Shift+arrows, Page Up/Down, Home/End |
 | Find | Ctrl+Shift+F |
 | Previous / next prompt | Ctrl+Shift+Up / Ctrl+Shift+Down |
 | Command palette | Ctrl+Shift+P |

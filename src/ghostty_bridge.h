@@ -318,6 +318,8 @@ int gmux_engine_history_row(GmuxEngine *engine, uint32_t row, GmuxCellFn write, 
     size_t cols, bool *wrapped);
 // mode: 0 = cells, 1 = words, 2 = logical lines, 3 = rectangle.
 // Clear to begin a new gesture. Bounds are inclusive physical history cells.
+int gmux_engine_select_all(GmuxEngine *engine);
+int gmux_engine_adjust_selection(GmuxEngine *engine, uint8_t adjustment);
 int gmux_engine_select(GmuxEngine *engine, uint16_t sx, uint32_t sy, uint16_t ex, uint32_t ey, uint8_t mode);
 void gmux_engine_clear_selection(GmuxEngine *engine);
 // Clear primary screen/history at the next VT ground boundary. Reject alternate

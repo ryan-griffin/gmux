@@ -2138,9 +2138,59 @@ int gmux_engine_select(GmuxEngine *e, uint16_t sx, uint32_t sy, uint16_t ex, uin
     cache->current = b; cache->current_empty = b_empty; cache->valid |= 2;
     start = selection_point(a.start < b.start ? a.start : b.start, cols);
     end = selection_point(a.end > b.end ? a.end : b.end, cols);
+    if (endpoint < origin) {
+        GhosttyPoint swap = start; start = end; end = swap;
+    }
     if (track_selection_point(e, &e->selection_start, start)) return -1;
     return track_selection_point(e, &e->selection_end, end);
 }
+int gmux_engine_select_all(GmuxEngine *e) {
+    GhosttySelection selection = {0};
+    GhosttyResult result = ghostty_terminal_select_all(e->terminal, &selection);
+    if (result == GHOSTTY_NO_VALUE) {
+        gmux_engine_clear_selection(e);
+        return 0;
+    }
+    GhosttyPointCoordinate start, end;
+    if (result ||
+        ghostty_terminal_point_from_grid_ref(e->terminal, &selection.start, GHOSTTY_POINT_TAG_SCREEN, &start) ||
+        ghostty_terminal_point_from_grid_ref(e->terminal, &selection.end, GHOSTTY_POINT_TAG_SCREEN, &end)) return -1;
+    gmux_engine_clear_selection(e);
+    return gmux_engine_select(e, start.x, start.y, end.x, end.y, 0);
+}
+
+int gmux_engine_adjust_selection(GmuxEngine *e, uint8_t adjustment) {
+    static const GhosttySelectionAdjust operations[] = {
+        GHOSTTY_SELECTION_ADJUST_LEFT, GHOSTTY_SELECTION_ADJUST_RIGHT,
+        GHOSTTY_SELECTION_ADJUST_UP, GHOSTTY_SELECTION_ADJUST_DOWN,
+        GHOSTTY_SELECTION_ADJUST_HOME, GHOSTTY_SELECTION_ADJUST_END,
+        GHOSTTY_SELECTION_ADJUST_PAGE_UP, GHOSTTY_SELECTION_ADJUST_PAGE_DOWN,
+        GHOSTTY_SELECTION_ADJUST_BEGINNING_OF_LINE, GHOSTTY_SELECTION_ADJUST_END_OF_LINE,
+    };
+    if (adjustment >= sizeof(operations) / sizeof(operations[0])) return -1;
+    GhosttyTerminalScreen screen;
+    if (ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen)) return -1;
+    // A screen switch or history pruning can race a frontend key event.
+    GhosttySelection selection = {.rectangle = e->selection_rectangle};
+    if (screen != e->selection_screen || !e->selection_start || !e->selection_end ||
+        ghostty_tracked_grid_ref_snapshot(e->selection_start, &selection.start) ||
+        ghostty_tracked_grid_ref_snapshot(e->selection_end, &selection.end)) return 0;
+
+    GhosttyPoint end = {.tag = GHOSTTY_POINT_TAG_SCREEN};
+    GhosttyTerminalScrollbar bar;
+    if (ghostty_terminal_selection_adjust(e->terminal, &selection, operations[adjustment]) ||
+        ghostty_terminal_point_from_grid_ref(e->terminal, &selection.end, end.tag, &end.value.coordinate) ||
+        ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &bar) ||
+        track_selection_point(e, &e->selection_end, end)) return -1;
+    ghostty_tracked_grid_ref_free(e->selection_anchor);
+    e->selection_anchor = NULL;
+    e->selection_cache.valid = 0;
+    uint64_t row = end.value.coordinate.y;
+    if (row < bar.offset) gmux_engine_scroll_to(e, row);
+    else if (row >= bar.offset + bar.len) gmux_engine_scroll_to(e, row + 1 - bar.len);
+    return 0;
+}
+
 void gmux_engine_clear_selection(GmuxEngine *e) {
     e->selection_cache.valid = 0;
     clear_selection_bounds(e);

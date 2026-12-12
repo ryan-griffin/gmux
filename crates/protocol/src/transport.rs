@@ -15,10 +15,11 @@ pub use record::{
 };
 mod requests;
 pub use requests::{
-    KeyAction, KeyLayout, PasteOptions, SelectionMode, StreamCommand, StreamRequest,
+    KeyAction, KeyLayout, PasteOptions, SelectionAdjustment, SelectionMode, StreamCommand,
+    StreamRequest,
 };
 
-pub const VERSION: u32 = 50;
+pub const VERSION: u32 = 51;
 /// A zero-length record acknowledges a connection heartbeat without a viewport.
 pub const HEARTBEAT_REPLY: &[u8; 4] = &[0; 4];
 pub const MAX_PASTE: usize = 4 * 1024 * 1024;

@@ -130,3 +130,97 @@ fn rectangles_belong_to_views_and_follow_retained_rows_until_pruned() {
         })
         .unwrap();
 }
+
+#[test]
+fn keyboard_selection_tracks_history_and_reveals_only_the_moving_endpoint() {
+    use SelectionAdjustment::*;
+    let mut engine = Engine::new().unwrap();
+    engine.resize(10, 3, 8, 16).unwrap();
+    let mut first = engine.new_view().unwrap();
+    let mut other = engine.new_view().unwrap();
+    let text = "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven";
+    engine.write(text.as_bytes());
+    engine
+        .with_view(&mut first, |v| {
+            v.select_all().unwrap();
+            assert_eq!(v.copy().unwrap(), text.replace('\r', ""));
+            for (movement, end, offset) in [
+                (PageUp, 34, 3),
+                (Up, 24, 2),
+                (Down, 34, 2),
+                (PageDown, 64, 4),
+                (Home, 0, 0),
+                (End, 69, 4),
+                (BeginningOfLine, 60, 4),
+                (EndOfLine, 69, 4),
+            ] {
+                v.adjust_selection(movement).unwrap();
+                assert_eq!(
+                    v.selection(),
+                    Some(Selection::linear(0, end)),
+                    "{movement:?}"
+                );
+                v.snapshot().unwrap();
+                assert_eq!(v.frame().scrollback.offset, offset, "{movement:?}");
+            }
+            v.adjust_selection(Home).unwrap();
+        })
+        .unwrap();
+    engine
+        .with_view(&mut other, |v| {
+            v.adjust_selection(Home).unwrap();
+            assert!(v.selection().is_none());
+            v.snapshot().unwrap();
+            assert_eq!(v.frame().scrollback.offset, 4);
+        })
+        .unwrap();
+    engine.write(b"\x1b[?1049h\x1b[H");
+    engine
+        .with_view(&mut other, |v| {
+            v.select_all().unwrap();
+            assert!(v.selection().is_none());
+        })
+        .unwrap();
+    engine.write(b"alt");
+    engine
+        .with_view(&mut other, |v| {
+            v.select_all().unwrap();
+            assert_eq!(v.copy().unwrap(), "alt");
+        })
+        .unwrap();
+    engine.write(b"\x1b[?1049l");
+    engine
+        .with_view(&mut first, |v| {
+            assert_eq!(v.copy().unwrap(), "o");
+            v.snapshot().unwrap();
+            assert_eq!(v.frame().scrollback.offset, 0);
+        })
+        .unwrap();
+}
+
+#[test]
+fn keyboard_adjustment_keeps_the_fixed_end_of_reverse_drags() {
+    use SelectionAdjustment::*;
+    let mut engine = Engine::new().unwrap();
+    engine.resize(14, 3, 8, 16).unwrap();
+    engine.write("a界b two end\r\n0123456789".as_bytes());
+    let mut view = engine.new_view().unwrap();
+    engine
+        .with_view(&mut view, |v| {
+            v.select((9, 0), (6, 0), SelectionMode::Word).unwrap();
+            assert_eq!(v.copy().unwrap(), "two end");
+            v.adjust_selection(Right).unwrap();
+            assert_eq!(v.copy().unwrap(), "wo end");
+            v.clear_selection();
+            v.select((3, 0), (3, 0), SelectionMode::Cell).unwrap();
+            v.adjust_selection(Left).unwrap();
+            assert_eq!(v.copy().unwrap(), "界b");
+            v.adjust_selection(Left).unwrap();
+            assert_eq!(v.copy().unwrap(), "a界b");
+            v.clear_selection();
+            v.select((6, 1), (4, 0), SelectionMode::Rectangle).unwrap();
+            v.adjust_selection(Right).unwrap();
+            assert_eq!(v.copy().unwrap(), "tw\n56");
+        })
+        .unwrap();
+}
