@@ -219,6 +219,9 @@ with AppFixture(prefix="gmux-semantic-") as f:
             check_html(rich, "result7")
             result = subprocess.check_output([str(binary), "command-output", "--pane", str(pane)], env=f.env, text=True)
             assert result.rstrip("\n") == "result7", repr(result)
+            ansi = subprocess.check_output([str(binary), "command-output", "--pane", str(pane), "--ansi"],
+                                           env=f.env, text=True)
+            assert ansi == "\x1b[0mresult7\x1b[0m\n", repr(ansi)
         with scenario("captured output rejects reused cells without affecting another client"):
             first.send("resize", cols=40, rows=10)
             first.barrier(2)

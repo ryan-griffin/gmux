@@ -33,7 +33,15 @@ impl<P, T> ExecutionRequest<P, T> {
                 name,
             },
             Self::ResetName { tab } => ExecutionRequest::ResetName { tab: map_tab(tab)? },
-            Self::Read { pane } => ExecutionRequest::Read {
+            Self::Read {
+                pane,
+                ansi,
+                start,
+                end,
+            } => ExecutionRequest::Read {
+                ansi,
+                start,
+                end,
                 pane: map_pane(pane)?,
             },
             Self::Links { pane } => ExecutionRequest::Links {
@@ -184,7 +192,15 @@ impl<P> PaneRequest<P> {
                 point,
                 formats,
             },
-            Self::Read { pane } => PaneRequest::Read {
+            Self::Read {
+                pane,
+                ansi,
+                start,
+                end,
+            } => PaneRequest::Read {
+                ansi,
+                start,
+                end,
                 pane: pane.map(&mut *map_pane).transpose()?,
             },
             Self::Links { pane } => PaneRequest::Links {

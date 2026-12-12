@@ -127,7 +127,8 @@ Local and TCP control connections support these methods:
 - `send` writes `text` to `pane`. Set `paste` for terminal paste handling and
   `enter` to append a carriage return and submit the text as a command.
   `enter` works with both raw input and paste handling.
-- `read` returns a pane's visible terminal contents in `text`.
+- `read` returns a pane's visible terminal contents in `text`. Optional `start`,
+  `end`, and `ansi` fields control [terminal export](#terminal-export).
 - `links` returns `frame` and `hyperlinks` for the daemon's default viewport.
   `gmux links --pane ID` prints the same JSON. This inspection does not select
   a frontend's scrolled view; use its stream snapshot or `gmux-gtk links` for that.
@@ -154,6 +155,31 @@ Pane targets must be explicit over TCP. Destination directories must be absolute
 or begin with `~/`, which the destination daemon expands. Local CLI commands
 resolve relative paths against the calling shell. The daemon CLI never uses a
 local shell's `GMUX_PANE` to select a remote pane.
+
+### Terminal export
+
+```sh
+gmux read --pane 2 --ansi
+gmux --connection server read --pane 2 --start 0 --end 49 --ansi > rows.ansi
+gmux rpc '{"method":"read","pane":2,"start":0,"end":49,"ansi":true}'
+gmux rpc '{"method":"command-output","pane":2,"formats":"ansi"}'
+```
+
+Without bounds, `read` uses the visible rows. With either bound, rows are
+zero-based and inclusive from the oldest retained row through the active screen.
+An omitted start or end means the first or last retained row respectively.
+Invalid ranges fail. Row numbers can change as history is pruned or reflowed.
+Reading preserves physical line breaks without moving the viewport.
+`command-output --ansi` joins soft wraps like ordinary command output.
+
+ANSI exports contain UTF-8 text, line feeds, and SGR styling with a final reset.
+Links retain their labels only. Cursor movement, clipboard commands, and other
+terminal operations are excluded. Plain text is the default. Each range or ANSI
+export is limited to 4,194,304 cells and 4 MiB of formatter and returned data.
+Request smaller ranges if a limit is exceeded. During synchronized screen
+updates, retry after the terminal publishes the new frame.
+
+### Remote access configuration
 
 Remote access configuration uses `remote-access-get` and `remote-access-set` on
 the local control socket. The `remote_access` object contains `enabled`,
@@ -268,7 +294,8 @@ frontend as a fallback. `gmux rpc '{"method":"copy","pane":1}'` returns its
 text; it does not write the desktop clipboard. Control and stream `copy`
 requests accept `formats: "text"` (the default) or `"text-html"`. The latter
 returns plain `text` and optional `html` from the same selection. Only requested
-representations are generated. `command-output` accepts the same `formats`.
+representations are generated. `command-output` also accepts `"ansi"` for
+[terminal export](#terminal-export).
 For stream `select-output`, `copy` is null to select only, `"text"` to copy
 plain text, or `"text-html"` to copy both representations.
 

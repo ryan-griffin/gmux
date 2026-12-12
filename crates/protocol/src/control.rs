@@ -36,6 +36,15 @@ pub fn pane_method(method: &str) -> bool {
     )
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OutputFormat {
+    #[default]
+    Text,
+    TextHtml,
+    Ansi,
+}
+
 /// Numeric selectors are the wire format. Clients can carry qualified pane/tab
 /// references until choosing their execution endpoint.
 #[derive(Serialize, Deserialize)]
@@ -83,6 +92,12 @@ pub enum ExecutionRequest<P = u64, T = u64> {
     },
     Read {
         pane: P,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ansi: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        start: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        end: Option<u32>,
     },
     Links {
         pane: P,
@@ -109,7 +124,7 @@ pub enum ExecutionRequest<P = u64, T = u64> {
         pane: P,
         point: Option<(u16, u32)>,
         #[serde(default)]
-        formats: crate::clipboard::Formats,
+        formats: OutputFormat,
     },
     Copy {
         pane: P,
@@ -227,10 +242,16 @@ pub enum PaneRequest<P = u64> {
         pane: Option<P>,
         point: Option<(u16, u32)>,
         #[serde(default)]
-        formats: crate::clipboard::Formats,
+        formats: OutputFormat,
     },
     Read {
         pane: Option<P>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ansi: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        start: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        end: Option<u32>,
     },
     Links {
         pane: Option<P>,
@@ -289,7 +310,7 @@ impl Request {
                 match &mut request {
                     ExecutionRequest::Split { pane: id, .. }
                     | ExecutionRequest::Close { pane: id }
-                    | ExecutionRequest::Read { pane: id }
+                    | ExecutionRequest::Read { pane: id, .. }
                     | ExecutionRequest::Links { pane: id }
                     | ExecutionRequest::Send { pane: id, .. }
                     | ExecutionRequest::Notify { pane: id, .. }
@@ -320,6 +341,9 @@ impl Request {
             Self::Internal(InternalRequest::Read { pane: id }) => (
                 ExecutionRequest::Read {
                     pane: resolve_pane(id)?,
+                    ansi: false,
+                    start: None,
+                    end: None,
                 },
                 false,
             ),
@@ -456,7 +480,15 @@ impl PaneRequest {
             Self::Links { pane } => ExecutionRequest::Links {
                 pane: resolve_pane(pane)?,
             },
-            Self::Read { pane } => ExecutionRequest::Read {
+            Self::Read {
+                pane,
+                ansi,
+                start,
+                end,
+            } => ExecutionRequest::Read {
+                ansi,
+                start,
+                end,
                 pane: resolve_pane(pane)?,
             },
             Self::Send {
@@ -498,7 +530,7 @@ mod tests {
                 .unwrap();
             assert!(matches!(
                 request,
-                ExecutionRequest::Split { pane: 7, .. } | ExecutionRequest::Read { pane: 7 }
+                ExecutionRequest::Split { pane: 7, .. } | ExecutionRequest::Read { pane: 7, .. }
             ));
             let remote = Request::decode(body.clone())
                 .unwrap()

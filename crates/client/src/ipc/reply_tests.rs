@@ -116,7 +116,7 @@ fn sync_async_and_queued_execution_preserve_payloads_and_errors_on_both_transpor
                     &ExecutionRequest::CommandOutput {
                         pane: 7,
                         point: None,
-                        formats: gmux_protocol::clipboard::Formats::TextHtml,
+                        formats: gmux_protocol::control::OutputFormat::TextHtml,
                     },
                     None,
                 )
@@ -317,7 +317,12 @@ fn unix_control_replies_do_not_require_resolving_implicit_targets() {
         .request(gmux_protocol::control::InternalRequest::<u64, u64>::Read { pane: None })
         .unwrap();
     client
-        .request(gmux_protocol::control::PaneRequest::<u64>::Read { pane: None })
+        .request(gmux_protocol::control::PaneRequest::<u64>::Read {
+            pane: None,
+            ansi: false,
+            start: None,
+            end: None,
+        })
         .unwrap();
     client
         .request(

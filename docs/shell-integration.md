@@ -73,7 +73,11 @@ optional `point`, a selection `serial`, and `copy: null`, `"text"`, or
 `"text-html"`. A missing or null `copy` only selects. A format value copies
 through the frontend clipboard channel using that stream's view. GTK requests
 `"text-html"`. `command-output` also accepts `formats: "text-html"` to return
-plain text and optional HTML; `gmux command-output --html` prints this JSON. Context menus send `anchor-output` with `point`
+plain text and optional HTML. `gmux command-output --html` prints this JSON.
+Use `formats: "ansi"` or `gmux command-output --ansi` for [styled terminal
+text](daemon-api.md#terminal-export).
+
+Context menus send `anchor-output` with `point`
 when opened, then `select-output` with `anchored: true` when chosen. This keeps
 the target attached to its command across output and reflow. Discarded or replaced
 commands fail instead of selecting text that reuses their cells. Targets older

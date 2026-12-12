@@ -93,11 +93,20 @@ enum Command {
         #[arg(long)]
         enter: bool,
     },
-    /// Read a pane's visible terminal contents.
+    /// Read the visible screen or a range of retained rows.
     Read {
         /// Pane ID; defaults to GMUX_PANE or the active pane when GTK is open.
         #[arg(long, env = "GMUX_PANE")]
         pane: Option<u64>,
+        /// Include ANSI colors and text attributes.
+        #[arg(long)]
+        ansi: bool,
+        /// First retained row (zero-based, inclusive). Defaults to the oldest with --end.
+        #[arg(long)]
+        start: Option<u32>,
+        /// Last retained row (inclusive). Defaults to the newest with --start.
+        #[arg(long)]
+        end: Option<u32>,
     },
     /// Read OSC 8 targets and ranges from the displayed GTK viewport.
     Links {
@@ -383,7 +392,17 @@ fn main() -> anyhow::Result<()> {
                 enter,
             })?,
             Command::Links { pane } => serde_json::to_value(PaneRequest::Links { pane })?,
-            Command::Read { pane } => serde_json::to_value(PaneRequest::Read { pane })?,
+            Command::Read {
+                pane,
+                ansi,
+                start,
+                end,
+            } => serde_json::to_value(PaneRequest::Read {
+                pane,
+                ansi,
+                start,
+                end,
+            })?,
             Command::Notify { message, pane } => {
                 serde_json::to_value(PaneRequest::Notify { message, pane })?
             }

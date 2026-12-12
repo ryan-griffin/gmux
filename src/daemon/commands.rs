@@ -509,9 +509,18 @@ impl Daemon {
             ExecutionRequest::Links { pane: id } => Ok(ControlValue::Execution(
                 ExecutionReply::Links(self.sessions.get_mut(&id).unwrap().links()?),
             )),
-            ExecutionRequest::Read { pane: id } => Ok(ControlValue::Execution(
-                ExecutionReply::Content(self.sessions.get_mut(&id).unwrap().text()?.into()),
-            )),
+            ExecutionRequest::Read {
+                pane: id,
+                ansi,
+                start,
+                end,
+            } => Ok(ControlValue::Execution(ExecutionReply::Content(
+                self.sessions
+                    .get_mut(&id)
+                    .unwrap()
+                    .read(ansi, start, end)?
+                    .into(),
+            ))),
             ExecutionRequest::Stop => {
                 let Mutation { value, effects } = self.shutdown();
                 return Ok(Mutation {

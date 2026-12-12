@@ -332,6 +332,8 @@ typedef struct {
 // Formats this view's tracked selection synchronously. A rejecting writer stops
 // generation immediately. HTML callers receive the effective terminal colors;
 // Ghostty's CSS palette references use these colors, never selection colors.
+int gmux_engine_export(GmuxEngine *e, uint64_t start, uint64_t end, bool ansi,
+    bool unwrap, GmuxWriterFn write, void *userdata);
 int gmux_engine_copy(GmuxEngine *engine, bool html, GmuxWriterFn write,
     void *userdata, GmuxCopyColors *colors);
 int gmux_engine_theme(GmuxEngine *engine, const uint8_t *background,
