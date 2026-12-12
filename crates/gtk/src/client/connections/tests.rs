@@ -534,13 +534,18 @@ fn pane_routing_requires_one_connection_and_valid_qualified_ids() {
     let route = f
         .hub
         .route_request(InternalRequest::Execution {
-            request: execution::ExecutionRequest::Read { pane: remote },
+            request: execution::ExecutionRequest::Read {
+                pane: remote,
+                ansi: true,
+                start: Some(1),
+                end: Some(2),
+            },
         })
         .unwrap();
     assert!(matches!(route, RoutedRequest::Execution {
         target: Target::Remote { daemon, .. },
         request: execution::Request::Internal(execution::InternalRequest::Execution {
-            request: execution::ExecutionRequest::Read { pane: 2 },
+            request: execution::ExecutionRequest::Read { pane: 2, ansi: true, start: Some(1), end: Some(2) },
         }),
     } if daemon == f.ids[1]));
 }

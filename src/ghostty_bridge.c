@@ -2234,6 +2234,24 @@ static int format_copy_range(GhosttyTerminal terminal, GhosttyFormatter formatte
     range.end = selection->end;
     return format_terminal_range(formatter, &range, writer);
 }
+int gmux_engine_export(GmuxEngine *e, uint64_t start, uint64_t end, bool ansi,
+    bool unwrap, GmuxWriterFn write, void *userdata) {
+    uint16_t cols;
+    size_t rows;
+    GhosttySelection selection = {0};
+    if (e->held || !write || gmux_engine_history_size(e, &cols, &rows) || !cols ||
+        start > end || end / cols >= rows || end / cols > UINT32_MAX ||
+        ghostty_terminal_grid_ref(e->terminal, selection_point(start, cols), &selection.start) ||
+        ghostty_terminal_grid_ref(e->terminal, selection_point(end, cols), &selection.end)) return -1;
+    GhosttyFormatter formatter;
+    GhosttyFormatterFormat emit = ansi ? GHOSTTY_FORMATTER_FORMAT_VT : GHOSTTY_FORMATTER_FORMAT_PLAIN;
+    if (formatter_new(NULL, e->terminal, emit, unwrap, true, &formatter)) return -1;
+    GhosttyWriter writer = {.write = write, .userdata = userdata};
+    int result = format_terminal_range(formatter, &selection, writer);
+    ghostty_formatter_free(formatter);
+    return result;
+}
+
 int gmux_engine_copy(GmuxEngine *e, bool html, GmuxWriterFn write,
     void *userdata, GmuxCopyColors *colors) {
     uint64_t start, end;

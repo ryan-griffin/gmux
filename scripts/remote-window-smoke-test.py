@@ -531,6 +531,8 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         a.rpc("send", text="printf '\\n%s%s\\n' REMOTE_UI_ INPUT", paste=True, enter=True)
         wait_for(lambda: "REMOTE_UI_INPUT" in b.rpc("read", pane=created["pane"])["text"].splitlines())
         wait_for(lambda: "REMOTE_UI_INPUT" in a.rpc("read")["text"].splitlines(), message="Remote viewport did not reach GTK")
+        styled = a.rpc("read", ansi=True)["text"]
+        assert "REMOTE_UI_INPUT" in styled and styled.endswith("\x1b[0m"), repr(styled)
         assert "REMOTE_UI_INPUT" not in a.rpc("read", pane=own[0]["pane"])["text"]
         a.rpc("action", name="split-down")
         assert view()["active_reference"]["daemon"] == identities[1]

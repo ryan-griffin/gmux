@@ -68,6 +68,7 @@ mod retention_tests;
 
 #[path = "engine/copy_html.rs"]
 mod copy_html;
+mod export;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CompressionResult {
@@ -579,10 +580,22 @@ impl Engine {
     pub(crate) fn command_output(
         &mut self,
         point: Option<(u16, u32)>,
-        formats: gmux_protocol::clipboard::Formats,
+        formats: gmux_protocol::control::OutputFormat,
     ) -> anyhow::Result<gmux_protocol::clipboard::Content> {
+        use gmux_protocol::{clipboard::Formats, control::OutputFormat};
         self.select_output(point)?;
-        self.copy_content(formats)
+        match formats {
+            OutputFormat::Text => self.copy_content(Formats::Text),
+            OutputFormat::TextHtml => self.copy_content(Formats::TextHtml),
+            OutputFormat::Ansi => {
+                let Some(range) = self.selection() else {
+                    return Ok(String::new().into());
+                };
+                Ok(self
+                    .export_range(range.start, range.end, true, true)?
+                    .into())
+            }
+        }
     }
     fn select_anchored_output(&mut self) -> anyhow::Result<()> {
         self.select_output_target(2, (0, 0))
@@ -1349,6 +1362,20 @@ impl Engine {
         Ok(content)
     }
     fn format_copy(&self, html: bool, limit: usize) -> anyhow::Result<(String, GmuxCopyColors)> {
+        let mut colors = GmuxCopyColors {
+            foreground: [0; 3],
+            background: [0; 3],
+            palette: [[0; 3]; 256],
+        };
+        let bytes = Self::formatted_bytes(limit, |write, ud| unsafe {
+            gmux_engine_copy(self.raw.as_ptr(), html, write, ud, &mut colors)
+        })?;
+        Ok((String::from_utf8(bytes)?, colors))
+    }
+    fn formatted_bytes(
+        limit: usize,
+        format: impl FnOnce(GmuxWriterFn, *mut c_void) -> i32,
+    ) -> anyhow::Result<Vec<u8>> {
         struct Output {
             bytes: Vec<u8>,
             limit: usize,
@@ -1366,25 +1393,12 @@ impl Engine {
             bytes: Vec::new(),
             limit,
         };
-        let mut colors = GmuxCopyColors {
-            foreground: [0; 3],
-            background: [0; 3],
-            palette: [[0; 3]; 256],
-        };
-        let result = unsafe {
-            gmux_engine_copy(
-                self.raw.as_ptr(),
-                html,
-                Some(write),
-                (&mut out as *mut Output).cast(),
-                &mut colors,
-            )
-        };
+        let result = format(Some(write), (&mut out as *mut Output).cast());
         anyhow::ensure!(
             result == 0,
             "Could not copy terminal selection within its size limit"
         );
-        Ok((String::from_utf8(out.bytes)?, colors))
+        Ok(out.bytes)
     }
     pub(crate) fn enable_local_graphics_transfers(
         &mut self,

@@ -958,6 +958,9 @@ impl Ui {
         }
         if let Request::Public(PublicRequest::Pane(gmux_protocol::control::PaneRequest::Read {
             pane,
+            ansi,
+            mut start,
+            mut end,
         })) = request
         {
             let pane = match pane
@@ -971,12 +974,24 @@ impl Ui {
                     return;
                 }
             };
-            if ui.sessions.borrow().is_visible(pane.id) {
-                let _ = reply.try_send(json!({"text":pane.text()}));
-                return;
+            if start.is_none() && end.is_none() && ui.sessions.borrow().is_visible(pane.id) {
+                if !ansi {
+                    let _ = reply.try_send(json!({"text":pane.text()}));
+                    return;
+                }
+                let frame = pane.session.borrow().snapshot().frame;
+                if frame.rows == 0 {
+                    let _ = reply.try_send(json!({"text":""}));
+                    return;
+                }
+                start = Some(frame.scrollback.offset as u32);
+                end = Some((frame.scrollback.offset + u64::from(frame.rows) - 1) as u32);
             }
-            let body = InternalRequest::Read {
+            let body = PaneRequest::Read {
                 pane: Some(pane.id),
+                ansi,
+                start,
+                end,
             };
             ui.request_reply(body, move |_, result| {
                 let result = result.and_then(BackendReply::into_value);

@@ -3,7 +3,7 @@ use clap::{
 };
 use gmux_client::ipc;
 use gmux_protocol::control::{
-    Command as TerminalCommand, PaneRequest, PublicRequest, TabCommand, pane_method,
+    Command as TerminalCommand, OutputFormat, PaneRequest, PublicRequest, TabCommand, pane_method,
 };
 use serde_json::{Value, json};
 use std::{net::SocketAddr, path::PathBuf};
@@ -64,11 +64,20 @@ enum Command {
         #[arg(long)]
         enter: bool,
     },
-    /// Read a pane's visible terminal contents.
+    /// Read the visible screen or a range of retained rows.
     Read {
         /// Pane ID; defaults to GMUX_PANE or the only pane locally.
         #[arg(long, env = "GMUX_PANE")]
         pane: Option<u64>,
+        /// Include ANSI colors and text attributes.
+        #[arg(long)]
+        ansi: bool,
+        /// First retained row (zero-based, inclusive). Defaults to the oldest with --end.
+        #[arg(long)]
+        start: Option<u32>,
+        /// Last retained row (inclusive). Defaults to the newest with --start.
+        #[arg(long)]
+        end: Option<u32>,
     },
     /// Read OSC 8 targets and cell ranges in the default daemon viewport.
     Links {
@@ -94,6 +103,9 @@ enum Command {
         /// Return JSON with plain text and optional styled HTML.
         #[arg(long)]
         html: bool,
+        /// Include ANSI colors and text attributes.
+        #[arg(long, conflicts_with = "html")]
+        ansi: bool,
     },
     /// Deliver a notification to clients viewing a pane.
     Notify {
@@ -369,16 +381,29 @@ fn run() -> anyhow::Result<()> {
             column,
             row,
             html,
+            ansi,
         } => serde_json::to_value(PaneRequest::CommandOutput {
             pane,
             point: column.zip(row),
-            formats: if html {
-                gmux_protocol::clipboard::Formats::TextHtml
+            formats: if ansi {
+                OutputFormat::Ansi
+            } else if html {
+                OutputFormat::TextHtml
             } else {
-                gmux_protocol::clipboard::Formats::Text
+                OutputFormat::Text
             },
         })?,
-        Command::Read { pane } => serde_json::to_value(PaneRequest::Read { pane })?,
+        Command::Read {
+            pane,
+            ansi,
+            start,
+            end,
+        } => serde_json::to_value(PaneRequest::Read {
+            pane,
+            ansi,
+            start,
+            end,
+        })?,
         Command::Notify { message, pane } => {
             serde_json::to_value(PaneRequest::Notify { pane, message })?
         }

@@ -797,7 +797,7 @@ impl TerminalSession {
     pub(crate) fn command_output(
         &mut self,
         point: Option<(u16, u32)>,
-        formats: gmux_protocol::clipboard::Formats,
+        formats: gmux_protocol::control::OutputFormat,
     ) -> anyhow::Result<gmux_protocol::clipboard::Content> {
         self.engine.command_output(point, formats)
     }
@@ -900,6 +900,18 @@ impl TerminalSession {
             },
             omitted_images,
         ))
+    }
+
+    pub(crate) fn read(
+        &mut self,
+        ansi: bool,
+        start: Option<u32>,
+        end: Option<u32>,
+    ) -> anyhow::Result<String> {
+        if !ansi && start.is_none() && end.is_none() {
+            return self.text();
+        }
+        self.engine.read_rows(ansi, start, end)
     }
 
     pub(crate) fn text(&mut self) -> anyhow::Result<String> {

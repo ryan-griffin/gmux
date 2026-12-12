@@ -174,6 +174,19 @@ with (artifacts / "remote-smoke.log").open("w") as log, \
         assert catalog_path.stat().st_mode & 0o777 == 0o600
         assert not (server.config / "connections.json").exists()
 
+    with scenario("local and remote reads export the same styled history row"):
+        command(client, "--connection", "server", "send",
+                r"printf '\033c\033[1;31mstyled界\033[0m\n'; printf 'line\n%.0s' {1..60}; echo EXPORT_DONE",
+                "--pane", pane, "--enter")
+        wait_for(lambda: "EXPORT_DONE" in server.rpc("read", pane=pane)["text"].splitlines())
+        for fixture, selector in ((server, ()), (client, ("--connection", "server"))):
+            request = dict(method="read", pane=pane, start=0, end=0)
+            assert command(fixture, *selector, "rpc", json.dumps(request)) == {"text": "styled界"}
+            styled = command(fixture, *selector, "rpc", json.dumps(dict(request, ansi=True)))["text"]
+            assert "\x1b[1m" in styled and styled.endswith("styled界\x1b[0m"), repr(styled)
+            assert command(fixture, *selector, "read", "--pane", pane, "--start", 0,
+                           "--end", 0, "--ansi")["text"] == styled + "\n"
+
     with scenario("raw send submits input independently of paste and RPC retains JSON text replies"):
         for fixture, selector, label in ((server, (), "local"), (client, ("--connection", "server"), "remote")):
             marker = server.path / f"raw-enter-{label}"
