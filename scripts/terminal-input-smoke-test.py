@@ -993,8 +993,30 @@ finally:
             repeat_click(1, 0, 3)
             wait_for(lambda: mouse_result.read_bytes().count(b"\x1b[<0;") == 6)
             assert rpc("renderer-info", pane=pane)["viewport"]["selection"] is None
+            before = mouse_result.read_bytes()
+            native.key(Gdk.KEY_Control_L, True)
+            for button in (275, 276):  # BTN_SIDE, BTN_EXTRA
+                for pressed in (True, False):
+                    native.call(REMOTE, native.remote, REMOTE + ".Session",
+                                "NotifyPointerButton", "(ib)", (button, pressed))
+            native.key(Gdk.KEY_Control_L, False)
+            for axis in (1, 0):
+                for step in (-1, 1):
+                    native.call(REMOTE, native.remote, REMOTE + ".Session",
+                                "NotifyPointerAxisDiscrete", "(ui)", (axis, step))
+            for _ in range(2):
+                native.call(REMOTE, native.remote, REMOTE + ".Session", "NotifyPointerAxis",
+                            "(ddu)", (-0.625 * cw, 0.25 * ch, 4))
+            expected = (b"\x1b[<144;2;1M\x1b[<144;2;1m\x1b[<145;2;1M\x1b[<145;2;1m"
+                        b"\x1b[<66;2;1M\x1b[<67;2;1M\x1b[<64;2;1M\x1b[<65;2;1M\x1b[<66;2;1M")
+            native.key(Gdk.KEY_x, True)
+            native.key(Gdk.KEY_x, False)
+            wait_for(lambda: mouse_result.read_bytes().endswith(b"x"))
             reported = mouse_result.read_bytes()
+            assert reported == before + expected + b"x", reported
             native.key(Gdk.KEY_Shift_L, True)
+            native.call(REMOTE, native.remote, REMOTE + ".Session",
+                        "NotifyPointerAxisDiscrete", "(ui)", (1, 1))
             repeat_click(1, 0, 2)
             copied("one")
             native.key(Gdk.KEY_Shift_L, False)

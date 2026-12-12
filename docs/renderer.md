@@ -167,7 +167,8 @@ glyph. Faint text uses node opacity so color emoji dim with other text.
 `TerminalCanvas` implements `GtkScrollable` inside a `GtkScrolledWindow`.
 Its vertical adjustment maps logical pixels to Ghostty history rows. GTK handles
 scrollbars, wheel and touchpad scrolling, and momentum. Mouse-tracking programs
-receive wheel buttons instead of history scrolling.
+receive vertical and horizontal wheel presses and side-button presses and
+releases. Hold Shift to scroll history or select text locally.
 
 The canvas also implements `GtkAccessibleText`. It exposes Unicode viewport
 text, character offsets, caret, selection, text boundaries, and cell extents.
