@@ -101,6 +101,29 @@ with (artifacts / "clipboard-read-ui-smoke.log").open("w") as log, Accessibility
                 assert probe.bytes()[before:] == text.encode()
                 wait_accessible(lambda: not find("Allow Once"))
 
+            with scenario(f"{connection} unsafe paste requires a fresh explicit decision"):
+                before = len(probe.bytes())
+                native.set_clipboard_text("first\nsecond")
+                for key in (0xffe3, 0xffe1, ord("v")):
+                    native.key(key, True)
+                for key in (ord("v"), 0xffe1, 0xffe3):
+                    native.key(key, False)
+                wait_accessible(lambda: find("Paste Anyway"))
+                assert any("remote daemon has already received" in obj.get_name()
+                           for obj in objects()) == (connection == "server")
+                assert len(probe.bytes()) == before
+                native.key(0xff1b, True)
+                native.key(0xff1b, False)
+                wait_accessible(lambda: not find("Paste Anyway"))
+                desktop.rpc("action", name="paste")
+                wait_accessible(lambda: find("Paste Anyway"))
+                native.set_clipboard_text("replacement\r界")
+                wait_accessible(lambda: not find("Paste Anyway"))
+                assert len(probe.bytes()) == before
+                desktop.rpc("action", name="paste")
+                click("Paste Anyway")
+                wait_for(lambda: probe.bytes()[before:] == "replacement\r界".encode())
+
             with scenario(f"{connection} denial completes with no clipboard data"):
                 # The first three read requests used the burst allowance. Let one refill.
                 GLib.usleep(1_100_000)

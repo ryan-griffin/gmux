@@ -78,6 +78,10 @@ HTML together. Compatible destinations preserve terminal colors and formatting;
 text destinations receive plain text. See [clipboard behavior](docs/clipboard.md)
 for limits and formatting support.
 
+Gmux asks before a clipboard or middle-click paste could run commands.
+Choose **Paste Anyway** to continue or press Esc to cancel. Multiline text
+pastes directly when the application uses bracketed paste.
+
 Terminal programs can write text with OSC 52 or iTerm2 Copy, and offer PNG,
 HTML, and plain-text alternatives together with Kitty OSC 5522, including over
 remote connections. Gmux sends each write to one window viewing the pane, preferring

@@ -262,6 +262,25 @@ done.touch()
             native.call(REMOTE, native.remote, REMOTE + ".Session", "NotifyPointerButton", "(ib)", (274, False))
             wait_for(lambda: primary_text.encode() in appearance_events.read_bytes(), context=GLib.MainContext.default())
             assert native.clipboard_text() == clipboard_text
+            def paste_control(name):
+                return next((obj for obj in descendants(Atspi.get_desktop(0))
+                             if obj.get_process_id() == app.pid and obj.get_name() == name
+                             and obj.get_state_set().contains(Atspi.StateType.SHOWING)), None)
+
+            program_clipboard("PRIMARY_UNSAFE\n", "p")
+            program_clipboard("MENU_UNSAFE\n", "c")
+            wait_for(lambda: native.clipboard_text() == "MENU_UNSAFE\n")
+            for button in (274, 273):
+                for pressed in (True, False):
+                    native.call(REMOTE, native.remote, REMOTE + ".Session", "NotifyPointerButton", "(ib)", (button, pressed))
+                if button == 273:
+                    item = wait_for(lambda: paste_control("Paste"))
+                    Atspi.Action.do_action(item.get_action_iface(), 0)
+                wait_for(lambda: paste_control("Paste Anyway"))
+                native.key(Gdk.KEY_Return, True)
+                native.key(Gdk.KEY_Return, False)
+                wait_for(lambda: not paste_control("Paste Anyway"))
+            assert b"UNSAFE" not in appearance_events.read_bytes()
             wait_for(lambda: appearance(lambda s: not s["cursor_phase_visible"]))
             native.set_clipboard_text("PASTE_ACTIVITY")
             rpc("action", name="paste")

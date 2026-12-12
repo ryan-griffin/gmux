@@ -1335,6 +1335,12 @@ impl RemoteSession {
     pub fn cancel_clipboard_paste(&self) {
         self.connection.pastes.revoke(self.id());
     }
+    pub fn decide_clipboard_paste(&self, serial: u64, approve: bool) -> anyhow::Result<()> {
+        self.connection.send(StreamRequest::pane(
+            self.id(),
+            StreamCommand::UserPasteDecision { serial, approve },
+        ))
+    }
     pub fn reply_clipboard_paste_text(
         &self,
         serial: u64,

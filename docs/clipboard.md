@@ -149,6 +149,20 @@ are omitted. Plain text must be NUL-free UTF-8; other MIME data preserves exact
 bytes. Gmux does not render HTML, decode images, or open files named in clipboard
 data.
 
+## Pasting text
+
+Ctrl+Shift+V and Paste use the clipboard. Middle-click uses the primary
+selection. For local and remote panes, the pane's daemon checks the text with
+libghostty before sending it to the terminal program. The daemon receives the
+text even if you cancel. A newline or carriage return needs confirmation unless
+bracketed paste is active. A bracketed paste end sequence always needs confirmation.
+
+Review the preview and destination, then choose **Paste Anyway** to send the
+entire text once. The preview shows up to 512 characters and marks control
+characters. Cancel, Esc, or no response within 15 seconds discards the paste.
+Changing the clipboard or hiding the pane also cancels it. Scripted input
+through the CLI and socket bypasses this prompt.
+
 The standard clipboard and primary selection are separate destinations. User
 paste preserves that destination. With terminal mode 5522 enabled, a genuine
 keyboard, menu, or middle-click paste sends a native targets event with a one-use

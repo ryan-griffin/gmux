@@ -162,6 +162,10 @@ pub enum StreamCommand {
         epoch: u64,
         mimes: Vec<String>,
     },
+    UserPasteDecision {
+        serial: u64,
+        approve: bool,
+    },
     UserPasteBegin {
         serial: u64,
         epoch: u64,

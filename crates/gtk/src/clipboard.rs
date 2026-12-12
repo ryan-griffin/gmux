@@ -33,6 +33,7 @@ pub(crate) fn publish(clipboard: &gdk::Clipboard, content: Option<Offer>) -> any
 }
 
 mod banner;
+mod paste;
 mod prompt;
 pub(crate) use banner::Banner;
 mod read;

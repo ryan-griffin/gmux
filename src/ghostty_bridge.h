@@ -378,7 +378,7 @@ bool gmux_engine_held_graphics(const GmuxEngine *engine);
 size_t gmux_engine_string(GmuxEngine *engine, int pwd, uint8_t *out, size_t cap);
 int gmux_engine_alternate_screen(GmuxEngine *engine);
 int gmux_engine_mode(GmuxEngine *engine, int mode);
-int gmux_engine_paste(GmuxEngine *engine, const uint8_t *data, size_t len);
+int gmux_engine_paste(GmuxEngine *engine, const uint8_t *data, size_t len, bool allow_unsafe, bool *rejected);
 size_t gmux_engine_key(GmuxEngine *engine, const char *name, uint16_t physical,
     uint32_t unshifted, uint16_t consumed_mods, uint16_t mods,
     uint8_t action, const char *text, size_t len, uint8_t *out, size_t cap);

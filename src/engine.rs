@@ -1465,12 +1465,32 @@ impl Engine {
         unsafe { gmux_engine_mode(self.raw.as_ptr(), mode) != 0 }
     }
     pub fn paste(&mut self, text: &str) -> anyhow::Result<Vec<u8>> {
+        self.encode_paste(text, true)?
+            .ok_or_else(|| anyhow::anyhow!("Ghostty rejected approved paste"))
+    }
+    pub(crate) fn encode_paste(
+        &mut self,
+        text: &str,
+        allow_unsafe: bool,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
         let start = self.events.replies.len();
-        let result = unsafe { gmux_engine_paste(self.raw.as_ptr(), text.as_ptr(), text.len()) };
+        let mut rejected = false;
+        let result = unsafe {
+            gmux_engine_paste(
+                self.raw.as_ptr(),
+                text.as_ptr(),
+                text.len(),
+                allow_unsafe,
+                &mut rejected,
+            )
+        };
+        if rejected {
+            return Ok(None);
+        }
         anyhow::ensure!(result == 0, "Ghostty paste failed ({result})");
         // Return only this paste's bytes. Device replies already queued by
         // terminal output remain available to the PTY update loop.
-        Ok(self.events.replies.split_off(start))
+        Ok(Some(self.events.replies.split_off(start)))
     }
     pub fn take_events(&mut self) -> (Vec<u8>, Vec<String>) {
         (
@@ -3359,6 +3379,22 @@ mod tests {
         engine.resize(20, 7, 8, 16).unwrap();
         engine.write("\r\n  界é   \r\n\r\n second  \r\n\r\n".as_bytes());
         assert_eq!(engine.text().unwrap(), "\n  界é\n\n second");
+    }
+    #[test]
+    fn interactive_paste_checks_the_active_mode_before_writing() {
+        let mut engine = Engine::new().unwrap();
+        engine.write(b"\x1b[6n");
+        for text in ["one\rtwo", "one\ntwo", "\x1b[201~"] {
+            assert_eq!(engine.encode_paste(text, false).unwrap(), None);
+        }
+        assert_eq!(engine.take_events().0, b"\x1b[1;1R");
+        engine.write(b"\x1b[?2004h");
+        assert_eq!(
+            engine.encode_paste("one\ntwo", false).unwrap().unwrap(),
+            b"\x1b[200~one\ntwo\x1b[201~"
+        );
+        assert_eq!(engine.encode_paste("\x1b[201~", false).unwrap(), None);
+        assert!(engine.take_events().0.is_empty());
     }
     #[test]
     fn paste_uses_terminal_modes_and_preserves_queued_device_replies() {
