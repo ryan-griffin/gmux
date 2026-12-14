@@ -168,9 +168,10 @@ Missing state files use defaults. Invalid or unreadable JSON produces an error
 and remains untouched. Writers use a lock, a private temporary file, syncing,
 and atomic rename so readers see a complete state file.
 
-The daemon creates its identity and validates saved execution during startup.
-If a saved pane's shell cannot start, the daemon exits and leaves the saved
-layout and checkpoints intact. Fix the reported error and start the daemon again.
+The daemon validates all saved tabs and pane IDs before starting any shells.
+If the layout is invalid or a saved pane's shell cannot start, the daemon exits
+and leaves the saved layout and checkpoints intact. Fix the reported error and
+start the daemon again.
 Detached startup failures return a nonzero status and write details to `daemon.log`.
 Execution restores only from `execution.json`. Desktop records cannot create
 shells or alter pane topology. Presentation and workspace changes write desktop

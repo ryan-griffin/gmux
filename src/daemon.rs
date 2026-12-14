@@ -81,6 +81,29 @@ fn poll_timeout(deadline: Option<Instant>, now: Instant) -> Option<libc::timespe
     })
 }
 
+fn load_execution() -> anyhow::Result<SavedExecution> {
+    let mut saved = storage::load::<SavedExecution>("execution.json")?;
+    let mut used = HashSet::new();
+    for (index, tab) in saved.tabs.iter().enumerate() {
+        tab.validate().with_context(|| {
+            format!(
+                "Invalid tab at position {} (ID {}) in execution.json",
+                index + 1,
+                tab.id
+            )
+        })?;
+        for id in std::iter::once(tab.id).chain(tab.layout.ids()) {
+            anyhow::ensure!(
+                used.insert(id),
+                "Duplicate saved ID {id} in tab {} in execution.json",
+                tab.id
+            );
+            saved.last_id = saved.last_id.max(id);
+        }
+    }
+    Ok(saved)
+}
+
 fn reserve_id_range(last_id: &mut u64, count: u64) -> anyhow::Result<u64> {
     let last = last_id
         .checked_add(count)
@@ -158,18 +181,8 @@ impl Daemon {
         let limits =
             storage::load::<gmux_protocol::retention::ScrollbackLimits>("daemon-settings.json")?
                 .resolve()?;
-        let mut execution = storage::load::<SavedExecution>("execution.json")?;
+        let saved = load_execution()?;
         let id = crate::persistence::daemon_id()?;
-        let scrollback = std::mem::take(&mut execution.scrollback);
-        let last_id = execution
-            .tabs
-            .iter()
-            .flat_map(|tab| std::iter::once(tab.id).chain(tab.layout.ids()))
-            .filter(|id| *id < u64::MAX)
-            .chain(std::iter::once(execution.last_id))
-            .max()
-            .unwrap_or(0);
-        let saved = execution;
         let mut daemon = Self {
             sessions: HashMap::new(),
             kitty_media,
@@ -178,7 +191,7 @@ impl Daemon {
             id,
             remote_access: Default::default(),
             state: SavedExecution {
-                last_id,
+                last_id: saved.last_id,
                 ..Default::default()
             },
             frontends: HashMap::new(),
@@ -204,27 +217,17 @@ impl Daemon {
             git: None,
             git_dirty: false,
         };
-        let mut used = HashSet::new();
         let mut checkpoint_bytes = 0;
         let mut checkpoint_panes = 0;
-        for tab in saved.tabs {
-            if let Err(e) = tab.validate() {
-                eprintln!("Skipping invalid saved tab: {e}");
-                continue;
-            }
-            let ids = tab.layout.ids();
-            if used.contains(&tab.id) || ids.iter().any(|id| used.contains(id)) {
-                eprintln!("Skipping duplicate saved IDs");
-                continue;
-            }
-            for id in &ids {
+        for tab in &saved.tabs {
+            for id in tab.layout.ids() {
                 let directory = tab
                     .directories
-                    .get(id)
+                    .get(&id)
                     .filter(|p| p.is_dir())
                     .cloned()
                     .unwrap_or_else(gmux_platform::unix::paths::home);
-                let checkpoint = scrollback.get(id).and_then(|name| {
+                let checkpoint = saved.scrollback.get(&id).and_then(|name| {
                     if checkpoint_panes >= crate::scrollback::MAX_PANES {
                         eprintln!(
                             "Skipping terminal checkpoint for pane {id}: restore pane limit reached"
@@ -233,7 +236,7 @@ impl Daemon {
                     }
                     checkpoint_panes += 1;
                     match crate::scrollback::load(
-                        *id,
+                        id,
                         name,
                         crate::scrollback::MAX_TOTAL_BYTES - checkpoint_bytes,
                     ) {
@@ -248,7 +251,7 @@ impl Daemon {
                     }
                 });
                 let session = TerminalSession::spawn(
-                    *id,
+                    id,
                     tab.id,
                     directory,
                     CursorStyle::default(),
@@ -260,16 +263,14 @@ impl Daemon {
                     format!("Could not restore shell for pane {id} in tab {}", tab.id)
                 })?;
                 if checkpoint.is_some()
-                    && let Some(name) = scrollback.get(id)
+                    && let Some(name) = saved.scrollback.get(&id)
                 {
-                    daemon.state.scrollback.insert(*id, name.clone());
+                    daemon.state.scrollback.insert(id, name.clone());
                 }
                 daemon.insert_session(session);
             }
-            used.insert(tab.id);
-            used.extend(ids);
-            daemon.state.tabs.push(tab);
         }
+        daemon.state.tabs = saved.tabs;
         Ok(daemon)
     }
     fn metadata(session: &TerminalSession, unread_sequence: u64) -> Metadata {
