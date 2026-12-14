@@ -215,20 +215,33 @@ with AppFixture({"appearance": "dark"}, prefix="gmux-scrollback-") as fixture, (
     survivor_path = fixture.config / "scrollback" / saved["scrollback"][str(survivor)]
     survivor_bytes = survivor_path.read_bytes()
 
-    with scenario("a failed shell restore aborts startup and preserves both tabs for retry"):
-        # Only the first tab in restore order has ./shell in its working directory.
-        shell = fixture.env["SHELL"]
-        fixture.env["SHELL"] = "./shell"
-        failed = fixture.start(cargo_binary("gmux"), "serve", stderr=subprocess.PIPE, text=True)
-        fixture.env["SHELL"] = shell
-        _, error = failed.communicate(timeout=8)
-        assert failed.returncode > 0, error
-        assert f"pane {pane}" in error and f"tab {created['tab']}" in error, error
-        assert str(fixture.config) in error, error
-        assert session_path.read_bytes() == baseline
+    def failed_restore(shell):
+        layout = session_path.read_bytes()
+        failed = subprocess.run([cargo_binary("gmux"), "serve"], env=dict(fixture.env, SHELL=shell),
+                                capture_output=True, text=True, timeout=8)
+        assert failed.returncode > 0, failed.stderr
+        assert session_path.read_bytes() == layout
         assert snapshot_path.read_bytes() == valid
         assert survivor_path.read_bytes() == survivor_bytes
+        return failed.stderr
 
+    with scenario("all saved IDs are validated before starting the first shell"):
+        for bad_id, reason in [(0, "Invalid saved tab ID"), (survivor, "Duplicate saved ID")]:
+            damaged = json.loads(baseline)
+            damaged["tabs"][1]["id"] = bad_id
+            session_path.write_text(json.dumps(damaged))
+            # Spawning the first tab would fail before reaching the invalid second tab.
+            error = failed_restore(fixture.path / "missing-shell")
+            assert "execution.json" in error and reason in error, error
+        session_path.write_bytes(baseline)
+
+    with scenario("a failed shell restore aborts startup and preserves both tabs for retry"):
+        # Only the first tab in restore order has ./shell in its working directory.
+        error = failed_restore("./shell")
+        assert f"pane {pane}" in error and f"tab {created['tab']}" in error, error
+        assert str(fixture.config) in error, error
+
+    with scenario("a repaired layout restores both histories and prunes orphaned snapshots"):
         orphan = snapshot_path.parent / ("99-" + "f" * 32 + ".snapshot")
         orphan.write_bytes(b"interrupted publication")
         daemon = start()
