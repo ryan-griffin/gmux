@@ -252,8 +252,29 @@ pub fn viewport_text(frame: Frame, cells: &[Cell]) -> String {
             let glyph = cell.text();
             text.push_str(if glyph.is_empty() { " " } else { glyph });
         }
-        text.truncate(start + text[start..].trim_end().len());
+        // Blank cells pad rows with ASCII spaces. Other Unicode spaces are
+        // content and must survive, unlike Rust's Unicode-aware `trim_end`.
+        text.truncate(start + text[start..].trim_end_matches(' ').len());
     }
-    text.truncate(text.trim_end().len());
+    text.truncate(text.trim_end_matches('\n').len());
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewport_text_trims_ascii_padding_but_preserves_unicode_spaces() {
+        let mut cells = vec![Cell::default(); 8 * 4];
+        for (index, text) in [(0, "A\u{a0}"), (8, "B\u{3000}"), (16, "C\u{a0}")] {
+            cells[index].set_text(text).unwrap();
+        }
+        let frame = Frame {
+            cols: 8,
+            rows: 4,
+            ..Frame::default()
+        };
+        assert_eq!(viewport_text(frame, &cells), "A\u{a0}\nB\u{3000}\nC\u{a0}");
+    }
 }
