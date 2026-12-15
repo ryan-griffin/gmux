@@ -170,9 +170,35 @@ fn bounded_output(
     result
 }
 
+fn git_command(directory: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(directory);
+    // Inherited repository-selection variables would bind every lookup to the
+    // daemon's repository instead of discovering the pane's own repository.
+    for variable in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_DIR",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    ] {
+        command.env_remove(variable);
+    }
+    command
+}
+
 fn lookup(directory: &Path, cancel: Option<&gmux_platform::unix::ipc::Wake>) -> Option<Branch> {
     let output = bounded_output(
-        Command::new("git").arg("-C").arg(directory).args([
+        git_command(directory).args([
             "rev-parse",
             "--path-format=absolute",
             "--git-path",
@@ -198,10 +224,7 @@ fn lookup(directory: &Path, cancel: Option<&gmux_platform::unix::ipc::Wake>) -> 
     } else {
         // An unborn branch has no commit for rev-parse to resolve.
         let output = bounded_output(
-            Command::new("git")
-                .arg("-C")
-                .arg(directory)
-                .args(["branch", "--show-current"]),
+            git_command(directory).args(["branch", "--show-current"]),
             LOOKUP_TIMEOUT,
             cancel,
         )

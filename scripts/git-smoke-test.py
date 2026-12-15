@@ -185,4 +185,30 @@ with (artifacts / "git-smoke.log").open("w") as log, AppFixture() as owner, AppF
             client.close()
         wait_for(lambda: stats(missing)["workers"] == 0)
 
+    with scenario("inherited Git repository selection does not bind pane metadata"), AppFixture() as inherited:
+        repositories = []
+        for name in ("one", "two"):
+            path = inherited.path / name
+            path.mkdir()
+            git(path, "init", "--initial-branch=" + name)
+            repositories.append(path)
+        plain = inherited.path / "plain"
+        plain.mkdir()
+        inherited.env["GIT_DIR"] = str(repositories[0] / ".git")
+        inherited.env["GIT_WORK_TREE"] = str(repositories[0])
+        inherited.start(daemon, "serve", stdout=log, stderr=log)
+        wait_for(lambda: inherited.rpc("status"))
+        panes = [inherited.rpc("new", directory=str(path))["pane"]
+                 for path in (*repositories, plain)]
+        client = Client(inherited, panes[0])
+        try:
+            client.send("git-subscribe", panes=panes)
+            branch(client, "one", pane=panes[0], directory=repositories[0])
+            branch(client, "two", pane=panes[1], directory=repositories[1])
+            branch(client, "", pane=panes[2], directory=plain)
+            client.send("paste", text="printf '%s\\n' \"$GIT_WORK_TREE\"", enter=True)
+            client.output(str(repositories[0]))
+        finally:
+            client.close()
+
 print("PASS: optional Git metadata, shared repository watches, remote routing, checkout/worktree/CWD updates, and cleanup")
