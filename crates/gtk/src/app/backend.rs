@@ -3,6 +3,7 @@ use super::window::{WINDOW_HEIGHT, WINDOW_WIDTH};
 use super::*;
 use crate::client::{
     connections::Route,
+    control::{FocusTarget, focus_target},
     request::{OrganizationRequest, RoutedRequest},
     window::{CommandId, Controller, Effect, Selection, TabSelection, Update},
 };
@@ -602,37 +603,33 @@ impl Ui {
                 tab,
                 workspace,
             } => {
-                if let Some(pane) = pane {
-                    let pane = self
-                        .sessions
-                        .borrow()
-                        .external_pane(connection.as_deref(), pane)?;
-                    self.pane(Some(pane))?;
-                    self.jump_to_pane(pane);
-                } else if let Some(id) = tab {
-                    let id = self
-                        .sessions
-                        .borrow()
-                        .external_tab(connection.as_deref(), id)?;
-                    anyhow::ensure!(
-                        self.tabs.borrow().iter().any(|w| w.id == id),
-                        "Tab {id} does not exist"
-                    );
-                    self.switch(id);
-                    self.window.present();
-                } else if let Some(id) = workspace {
-                    anyhow::ensure!(
-                        self.catalog
-                            .borrow()
-                            .workspaces
-                            .iter()
-                            .any(|workspace| workspace.id == id),
-                        "Workspace {id} does not exist"
-                    );
-                    self.set_filter(TabFilter::Workspace(id));
-                    self.window.present();
-                } else {
-                    anyhow::bail!("focus requires a tab, workspace, or pane");
+                match focus_target(connection.as_deref(), pane, tab, workspace)? {
+                    FocusTarget::Pane { connection, id } => {
+                        let pane = self.sessions.borrow().external_pane(connection, id)?;
+                        self.pane(Some(pane))?;
+                        self.jump_to_pane(pane);
+                    }
+                    FocusTarget::Tab { connection, id } => {
+                        let id = self.sessions.borrow().external_tab(connection, id)?;
+                        anyhow::ensure!(
+                            self.tabs.borrow().iter().any(|w| w.id == id),
+                            "Tab {id} does not exist"
+                        );
+                        self.switch(id);
+                        self.window.present();
+                    }
+                    FocusTarget::Workspace(id) => {
+                        anyhow::ensure!(
+                            self.catalog
+                                .borrow()
+                                .workspaces
+                                .iter()
+                                .any(|workspace| workspace.id == id),
+                            "Workspace {id} does not exist"
+                        );
+                        self.set_filter(TabFilter::Workspace(id));
+                        self.window.present();
+                    }
                 }
                 Ok(json!({"ok":true}))
             }

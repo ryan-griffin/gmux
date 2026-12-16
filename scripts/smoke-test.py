@@ -5,6 +5,7 @@ Run with scripts/check.py --native --only smoke for the isolated Wayland fixture
 """
 import argparse
 from contextlib import ExitStack
+import json
 from pathlib import Path
 from cargo_test_support import cargo_binary
 import shlex
@@ -86,7 +87,27 @@ def reconnect_and_empty_restore(fixture, log):
     app = fixture.start_app(binary, "--directory", root, cwd=root, stdout=log, stderr=log)
     first = fixture.rpc("list")["tabs"][0]
     split = fixture.rpc("split", pane=first["active_pane"], down=True)
-    fixture.rpc("new", name="Saved tab", directory=str(fixture.path))
+    second = fixture.rpc("new", name="Saved tab", directory=str(fixture.path))
+    assert fixture.rpc("list")["active_tab"] == second["tab"] != first["id"]
+    for params in (
+        {"pane": split["pane"], "tab": second["tab"]},
+        {"pane": split["pane"], "workspace": 1},
+        {"tab": first["id"], "workspace": 1},
+        {"workspace": 1, "connection": "local"},
+        {},
+    ):
+        assert "error" in fixture.rpc("focus", check=False, **params), params
+        assert fixture.rpc("list")["active_tab"] == second["tab"]
+    cli_rpc = subprocess.run(
+        [str(binary), "rpc", json.dumps({"method": "focus", "pane": split["pane"], "tab": second["tab"]})],
+        env=fixture.env,
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=10,
+    )
+    assert cli_rpc.returncode != 0 and "one target" in cli_rpc.stderr, cli_rpc
+    assert fixture.rpc("list")["active_tab"] == second["tab"]
     fixture.rpc("focus", pane=split["pane"])
     expected = fixture.rpc("list")
     assert expected["active_tab"] == first["id"] != expected["tabs"][0]["id"]

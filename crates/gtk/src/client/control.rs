@@ -144,6 +144,41 @@ pub enum PublicRequest {
     Pane(gmux_protocol::control::PaneRequest),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum FocusTarget<'a> {
+    Pane {
+        connection: Option<&'a str>,
+        id: u64,
+    },
+    Tab {
+        connection: Option<&'a str>,
+        id: u64,
+    },
+    Workspace(u64),
+}
+
+/// Validate that a focus request specifies exactly one target and honors workspace routing.
+pub fn focus_target(
+    connection: Option<&str>,
+    pane: Option<u64>,
+    tab: Option<u64>,
+    workspace: Option<u64>,
+) -> anyhow::Result<FocusTarget<'_>> {
+    match (pane, tab, workspace) {
+        (Some(id), None, None) => Ok(FocusTarget::Pane { connection, id }),
+        (None, Some(id), None) => Ok(FocusTarget::Tab { connection, id }),
+        (None, None, Some(id)) => {
+            anyhow::ensure!(
+                connection.is_none(),
+                "Workspace focus controls the GTK app; omit connection"
+            );
+            Ok(FocusTarget::Workspace(id))
+        }
+        (None, None, None) => anyhow::bail!("focus requires a tab, workspace, or pane"),
+        _ => anyhow::bail!("focus accepts one target at a time"),
+    }
+}
+
 pub enum Request {
     Layout(Command<u64, u64>),
     Internal(InternalRequest<u64, u64>),
@@ -163,7 +198,17 @@ impl Request {
         } else if method.starts_with('_') {
             Self::Internal(serde_json::from_value(value)?)
         } else {
-            Self::Public(serde_json::from_value(value)?)
+            let request: PublicRequest = serde_json::from_value(value)?;
+            if let PublicRequest::Focus {
+                connection,
+                pane,
+                tab,
+                workspace,
+            } = &request
+            {
+                focus_target(connection.as_deref(), *pane, *tab, *workspace)?;
+            }
+            Self::Public(request)
         })
     }
     pub fn uses_ui(&self) -> bool {
@@ -517,6 +562,31 @@ mod tests {
             json!({"method":"action","name":7}),
         ] {
             assert!(Request::decode(wire).is_err());
+        }
+    }
+
+    #[test]
+    fn focus_requests_require_a_single_target() {
+        for wire in [
+            json!({"method":"focus","pane":2}),
+            json!({"method":"focus","connection":null,"pane":2,"tab":null,"workspace":null}),
+            json!({"method":"focus","tab":3,"connection":"server"}),
+            json!({"method":"focus","workspace":1}),
+            json!({"method":"focus","workspace":1,"connection":null}),
+        ] {
+            assert!(Request::decode(wire.clone()).is_ok(), "{wire}");
+        }
+        for wire in [
+            json!({"method":"focus"}),
+            json!({"method":"focus","pane":null,"tab":null,"workspace":null}),
+            json!({"method":"focus","pane":2,"tab":3}),
+            json!({"method":"focus","pane":2,"workspace":1}),
+            json!({"method":"focus","tab":3,"workspace":1}),
+            json!({"method":"focus","pane":2,"tab":3,"workspace":1}),
+            json!({"method":"focus","workspace":1,"connection":"local"}),
+            json!({"method":"focus","workspace":1,"connection":"server"}),
+        ] {
+            assert!(Request::decode(wire.clone()).is_err(), "{wire}");
         }
     }
 }
