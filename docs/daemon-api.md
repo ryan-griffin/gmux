@@ -172,8 +172,9 @@ request opens `/tmp/a-` followed by byte `0xff`.
 
 Both forms reject NUL bytes. The object form rejects valid UTF-8 paths,
 duplicate keys and extra fields.
-Control replies, handshakes, stream events and saved directories use the same
-encoding. Titles and labels may show replacement characters for invalid bytes.
+Control replies, handshakes, stream events, saved directories, and
+authentication token file paths use the same encoding. Titles and labels may
+show replacement characters for invalid bytes.
 
 ### Terminal export
 
