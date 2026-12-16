@@ -122,10 +122,6 @@ fn update_status(label: &gtk::Label, status: ConnectionStatus<'_>) {
     set_status(label, text, style, error);
 }
 
-fn authentication_changed(initial: &Authentication, selected: u32, token: &str) -> bool {
-    authentication_value(selected, token).map_or(true, |value| &value != initial)
-}
-
 fn authentication_value(selected: u32, token: &str) -> anyhow::Result<Authentication> {
     if selected == 0 {
         return Ok(Authentication::None);
@@ -140,10 +136,41 @@ fn authentication_value(selected: u32, token: &str) -> anyhow::Result<Authentica
     })
 }
 
+/// Keep the exact native path behind programmatic token-field text, so
+/// unmodified non-UTF-8 paths survive edits and file-chooser selections.
+#[derive(Clone, Default)]
+struct TokenPath(Rc<RefCell<Option<(String, PathBuf)>>>);
+impl TokenPath {
+    fn set(&self, entry: &adw::EntryRow, path: &Path) {
+        let display = path.to_string_lossy().into_owned();
+        // Update first: `set_text` can synchronously trigger validation.
+        *self.0.borrow_mut() = Some((display.clone(), path.to_owned()));
+        entry.set_text(&display);
+    }
+    fn authentication(&self, selected: u32, token: &str) -> anyhow::Result<Authentication> {
+        if selected == 1
+            && let Some((display, path)) = self.0.borrow().as_ref()
+            && display == token
+        {
+            return Ok(Authentication::Token { file: path.clone() });
+        }
+        authentication_value(selected, token)
+    }
+    fn changed(&self, initial: &Authentication, selected: u32, token: &str) -> bool {
+        self.authentication(selected, token)
+            .map_or(true, |value| &value != initial)
+    }
+}
+
 fn authentication_fields(
     ui: &Ui,
     initial: &Authentication,
-) -> (adw::PreferencesGroup, adw::ComboRow, adw::EntryRow) {
+) -> (
+    adw::PreferencesGroup,
+    adw::ComboRow,
+    adw::EntryRow,
+    TokenPath,
+) {
     let group = adw::PreferencesGroup::builder().description("None allows anyone who can reach the address to connect. Token requires matching token contents on both computers. Use a private network or an encrypted tunnel").build();
     let authentication = adw::ComboRow::builder()
         .title("Authentication")
@@ -163,9 +190,10 @@ fn authentication_fields(
     browse.add_css_class("flat");
     browse.update_property(&[gtk::accessible::Property::Label("Choose Token File")]);
     token.add_suffix(&browse);
+    let native = TokenPath::default();
     if let Authentication::Token { file } = initial {
         authentication.set_selected(1);
-        token.set_text(&file.to_string_lossy());
+        native.set(&token, file);
     }
     token.set_visible(authentication.selected() == 1);
     let entry = token.downgrade();
@@ -176,11 +204,13 @@ fn authentication_fields(
     });
     let parent = ui.window.downgrade();
     let entry = token.downgrade();
+    let chosen = native.clone();
     browse.connect_clicked(move |_| {
         let Some(parent) = parent.upgrade() else {
             return;
         };
         let entry = entry.clone();
+        let chosen = chosen.clone();
         gtk::FileDialog::builder()
             .title("Choose Token File")
             .build()
@@ -188,13 +218,13 @@ fn authentication_fields(
                 if let (Ok(file), Some(entry)) = (result, entry.upgrade())
                     && let Some(path) = file.path()
                 {
-                    entry.set_text(&path.to_string_lossy());
+                    chosen.set(&entry, &path);
                 }
             });
     });
     group.add(&authentication);
     group.add(&token);
-    (group, authentication, token)
+    (group, authentication, token, native)
 }
 
 impl ConnectionControls {
@@ -462,7 +492,7 @@ impl Ui {
         connection.add(&name);
         connection.add(&address);
         page.add(&connection);
-        let (credentials, authentication, token) = authentication_fields(
+        let (credentials, authentication, token, token_path) = authentication_fields(
             self,
             &remote
                 .as_ref()
@@ -519,6 +549,7 @@ impl Ui {
             error: error.downgrade(),
         };
         let original = remote.clone();
+        let validate_path = token_path.clone();
         let validate = Rc::new(move || {
             if let Some(error) = fields.error.upgrade() {
                 error.set_visible(false);
@@ -537,7 +568,7 @@ impl Ui {
                     name.trim() != remote.name
                         || gmux_protocol::network::with_default_port(address.trim()).as_ref()
                             != remote.address
-                        || authentication_changed(&remote.authentication, auth.selected(), &token)
+                        || validate_path.changed(&remote.authentication, auth.selected(), &token)
                 });
                 submit.set_sensitive(
                     changed
@@ -560,7 +591,7 @@ impl Ui {
         submit.connect_clicked(move |_| {
             let Some(ui) = weak.upgrade() else { return };
             let authentication =
-                match authentication_value(authentication.selected(), &token.text()) {
+                match token_path.authentication(authentication.selected(), &token.text()) {
                     Ok(value) => value,
                     Err(message) => {
                         show_error(&error, message);
@@ -673,7 +704,7 @@ impl Ui {
         access_group.add(&enabled);
         access_group.add(&address);
         page.add(&access_group);
-        let (credentials, authentication, token) =
+        let (credentials, authentication, token, token_path) =
             authentication_fields(self, &remote_access.authentication);
         page.add(&credentials);
         let original_address = remote_access.listen_address;
@@ -696,6 +727,7 @@ impl Ui {
         let original_name = current.to_owned();
         let original_remote_access = remote_access.clone();
         let original_execution = self.settings.borrow().local_daemon_enabled;
+        let validate_path = token_path.clone();
         let validate = Rc::new(move || {
             if let (
                 Some(enabled),
@@ -730,7 +762,7 @@ impl Ui {
                     || enabled.is_active() != original_remote_access.enabled
                     || address
                         .is_none_or(|address| address != original_remote_access.listen_address)
-                    || authentication_changed(
+                    || validate_path.changed(
                         &original_remote_access.authentication,
                         auth.selected(),
                         &token,
@@ -769,7 +801,7 @@ impl Ui {
         let editor = management::EditorRequest::new(&dialog, &view, &save, &error);
         save.connect_clicked(move |_| {
             let Some(ui) = weak.upgrade() else { return };
-            let authentication = match authentication_value(authentication.selected(), &token.text()) {
+            let authentication = match token_path.authentication(authentication.selected(), &token.text()) {
                 Ok(value) => value,
                 Err(message) => { show_error(&error, message); return; }
             };
@@ -844,18 +876,31 @@ mod tests {
         let initial = Authentication::Token {
             file: std::env::current_dir().unwrap().join("tokens/shared"),
         };
+        let path = TokenPath::default();
         assert!(authentication_value(1, " tokens/shared ").unwrap() == initial);
-        assert!(!authentication_changed(&initial, 1, " tokens/shared "));
+        assert!(!path.changed(&initial, 1, " tokens/shared "));
         assert!(
             authentication_value(1, "~/gmux-token").unwrap()
                 == Authentication::Token {
                     file: gmux_platform::unix::paths::home().join("gmux-token"),
                 }
         );
-        assert!(!authentication_changed(
-            &Authentication::None,
-            0,
-            "hidden token path"
-        ));
+        assert!(!path.changed(&Authentication::None, 0, "hidden token path"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_token_field_text_preserves_non_utf8_paths() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let file: PathBuf = OsStr::from_bytes(b"/tmp/token-\xff").into();
+        let initial = Authentication::Token { file: file.clone() };
+        let display = file.to_string_lossy().into_owned();
+        let path = TokenPath::default();
+        *path.0.borrow_mut() = Some((display.clone(), file.clone()));
+        assert!(path.authentication(1, &display).unwrap() == initial);
+        assert!(!path.changed(&initial, 1, &display));
+        let edited = path.authentication(1, "/tmp/other").unwrap();
+        assert!(edited == authentication_value(1, "/tmp/other").unwrap());
+        assert!(path.changed(&initial, 1, "/tmp/other"));
     }
 }

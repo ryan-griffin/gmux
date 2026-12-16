@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Check direct remote clients, authentication, saved destinations, and daemon isolation."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
+import os
 from pathlib import Path
 import secrets
 import shlex
@@ -12,7 +13,7 @@ import time
 
 from cargo_test_support import cargo_binary
 from stream_test_support import clipboard_value, Client, PROTOCOL_VERSION
-from test_support import AppFixture, scenario, wait_for, rpc
+from test_support import AppFixture, directory_value, scenario, wait_for, rpc
 
 binary = cargo_binary("gmux")
 artifacts = Path(__file__).resolve().parent.parent / "artifacts"
@@ -173,6 +174,19 @@ with (artifacts / "remote-smoke.log").open("w") as log, \
         assert token not in catalog_path.read_text()
         assert catalog_path.stat().st_mode & 0o777 == 0o600
         assert not (server.config / "connections.json").exists()
+
+    with scenario("connection token files preserve non-UTF-8 Unix paths"), \
+            AppFixture(prefix="gmux-raw-client-") as raw_client:
+        raw_token_file = raw_client.path / os.fsdecode(b"token-\xff")
+        raw_token_file.write_text(token + "\n")
+        raw_token_file.chmod(0o600)
+        command(raw_client, "connection", "add", address, "--name", "raw-token",
+                "--auth", "token", "--token-file", raw_token_file)
+        assert command(raw_client, "--connection", "raw-token", "list")["tabs"][0]["id"] == own["tab"]
+        catalog = json.loads((raw_client.config / "connections.json").read_text())
+        assert catalog["remotes"][0]["authentication"]["file"] == directory_value(raw_token_file)
+        with closing(Client(raw_client, own["pane"], connection="raw-token")) as stream:
+            stream.until(lambda header: header.get("frame") is not None)
 
     with scenario("local and remote reads export the same styled history row"):
         command(client, "--connection", "server", "send",

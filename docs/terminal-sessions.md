@@ -161,8 +161,9 @@ State lives under `$XDG_CONFIG_HOME/gmux/`, normally `~/.config/gmux/`:
 - `.control-socket` records the control socket’s device and inode so clients can
   recognize aliases during startup.
 
-Pane and workspace directories preserve the original Unix pathname bytes
-using the [API directory encoding](daemon-api.md#directory-encoding).
+Directories for panes and workspaces, along with authentication token file
+paths, preserve the original Unix pathname bytes using the
+[API directory encoding](daemon-api.md#directory-encoding).
 
 Missing state files use defaults. Invalid or unreadable JSON produces an error
 and remains untouched. Writers use a lock, a private temporary file, syncing,

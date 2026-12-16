@@ -50,7 +50,10 @@ fn deserialize_listen_address<'de, D: serde::Deserializer<'de>>(
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Authentication {
     None,
-    Token { file: PathBuf },
+    Token {
+        #[serde(with = "crate::directory")]
+        file: PathBuf,
+    },
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -212,6 +215,34 @@ mod tests {
         ] {
             assert!(parse_listen_address(input).is_err(), "Accepted {input}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn authentication_token_paths_preserve_non_utf8_bytes() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let path = OsStr::from_bytes(b"/tmp/token-\xff");
+        let auth = Authentication::Token { file: path.into() };
+        let encoded = serde_json::to_value(&auth).unwrap();
+        assert_eq!(
+            encoded,
+            json!({"mode":"token","file":{"unix_base64":"L3RtcC90b2tlbi3/"}})
+        );
+        assert!(serde_json::from_value::<Authentication>(encoded.clone()).unwrap() == auth);
+        let text = Authentication::Token {
+            file: "/tmp/token".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&text).unwrap(),
+            json!({"mode":"token","file":"/tmp/token"})
+        );
+        assert!(
+            serde_json::from_value::<Authentication>(json!({
+                "mode":"token","file":"/tmp/token"
+            }))
+            .unwrap()
+                == text
+        );
     }
 
     #[test]

@@ -1,5 +1,7 @@
 """Stream clients for local and direct remote terminal checks."""
+from base64 import b64decode
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -101,6 +103,12 @@ def clipboard_value(event):
     return None
 
 
+def directory_path(value):
+    if isinstance(value, dict):
+        return os.fsdecode(b64decode(value["unix_base64"]))
+    return value
+
+
 class Client:
     def __init__(self, fixture, pane, *, connection=None, address=None, token=None, graphics=True):
         if connection:
@@ -108,7 +116,7 @@ class Client:
             remote = next(remote for remote in catalog["remotes"] if remote["name"] == connection)
             address = remote["address"]
             if remote["authentication"]["mode"] == "token":
-                token = Path(remote["authentication"]["file"]).read_text().rstrip("\r\n")
+                token = Path(directory_path(remote["authentication"]["file"])).read_text().rstrip("\r\n")
         self.pane = pane
         if address:
             if address.startswith("["):
