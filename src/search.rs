@@ -99,6 +99,13 @@ impl Drop for Storage {
     }
 }
 
+// Lowercase one scalar at a time and fold final sigma into sigma so queries
+// match terminal text regardless of each spelling's word position.
+fn lowercase(ch: char) -> impl Iterator<Item = char> {
+    ch.to_lowercase()
+        .map(|lower| if lower == 'ς' { 'σ' } else { lower })
+}
+
 /// Keep only the unmatched suffix needed to search across a soft wrap.
 #[derive(Default)]
 struct Matcher {
@@ -140,7 +147,7 @@ impl Matcher {
                     append(byte.to_ascii_lowercase())?;
                 }
             } else {
-                for ch in value.chars().flat_map(char::to_lowercase) {
+                for ch in value.chars().flat_map(lowercase) {
                     let mut encoded = [0; 4];
                     for &byte in ch.encode_utf8(&mut encoded).as_bytes() {
                         append(byte)?;
@@ -228,10 +235,9 @@ impl HistorySearch {
             self.limited();
             return;
         }
-        // Match the per-grapheme lowering used for terminal text so context-sensitive
-        // forms, such as final sigma, normalize identically. Expansion is bounded by
-        // the input limit.
-        let query: String = query.chars().flat_map(char::to_lowercase).collect();
+        // Match the per-grapheme lowercase normalization used for terminal text,
+        // including folding both sigma variants together.
+        let query: String = query.chars().flat_map(lowercase).collect();
         if self.query == query.as_bytes() && !self.resource_limited {
             return;
         }
@@ -578,26 +584,36 @@ mod tests {
     }
 
     #[test]
-    fn query_and_terminal_text_lowercase_graphemes_consistently() {
+    fn query_and_terminal_text_normalize_sigma_forms_consistently() {
         let mut search = HistorySearch::default();
-        let cells: Vec<Cell> = "ΟΣ DONE"
-            .chars()
-            .map(|ch| {
-                let mut cell = Cell::default();
-                cell.set_text(&ch.to_string()).unwrap();
-                cell
-            })
-            .collect();
-        for query in ["ΟΣ", "οσ"] {
-            search.set_query(query);
+        for spelling in ["ΟΣ DONE", "ος DONE", "οσ DONE"] {
+            let cells: Vec<Cell> = spelling
+                .chars()
+                .map(|ch| {
+                    let mut cell = Cell::default();
+                    cell.set_text(&ch.to_string()).unwrap();
+                    cell
+                })
+                .collect();
+            for query in ["ΟΣ", "ος", "οσ"] {
+                search.set_query(query);
+                scan(&mut search, 1, &cells);
+                let state = search.state(0, cells.len());
+                assert_eq!(
+                    (state.total, state.highlights),
+                    (1, vec![(0, 2, 2)]),
+                    "query {query:?} in {spelling:?}"
+                );
+            }
+            search.set_query("DONE");
             scan(&mut search, 1, &cells);
             let state = search.state(0, cells.len());
-            assert_eq!((state.total, state.highlights), (1, vec![(0, 2, 2)]));
+            assert_eq!(
+                (state.total, state.highlights),
+                (1, vec![(3, 7, 2)]),
+                "DONE after {spelling:?}"
+            );
         }
-        search.set_query("DONE");
-        scan(&mut search, 1, &cells);
-        let state = search.state(0, cells.len());
-        assert_eq!((state.total, state.highlights), (1, vec![(3, 7, 2)]));
     }
 
     #[test]
