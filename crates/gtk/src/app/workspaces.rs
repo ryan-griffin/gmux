@@ -283,12 +283,9 @@ impl Ui {
                         .iter()
                         .find(|workspace| workspace.id == id)
                 })
-                .map(|workspace| workspace.name.as_str());
-            if let Some(name) = workspace_name {
-                tab.workspace_label.set_text(name);
-            } else {
-                tab.workspace_label.set_text("");
-            }
+                .map_or("", |workspace| workspace.name.as_str());
+            tab.workspace_label.set_text(workspace_name);
+            tab.workspace_label.set_visible(!workspace_name.is_empty());
             let menu = gio::Menu::new();
             let rename = gio::MenuItem::new(Some("_Rename Tab…"), None);
             rename.set_action_and_target_value(

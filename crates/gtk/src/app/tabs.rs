@@ -176,9 +176,9 @@ impl Ui {
         row_box.attach(&path_label, 0, 1, 2, 1);
         let branch_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         branch_box.add_css_class("dimmed");
+        branch_box.set_visible(false);
         let branch_icon = gtk::Image::from_icon_name("gmux-branch-symbolic");
         branch_icon.set_pixel_size(16);
-        branch_icon.set_visible(false);
         branch_icon.set_tooltip_text(Some("Git Branch"));
         branch_icon.update_property(&[gtk::accessible::Property::Label("Git Branch")]);
         branch_box.append(&branch_icon);
@@ -193,12 +193,12 @@ impl Ui {
         ellipsized_tooltip(&branch_label);
         branch_box.append(&branch_label);
         row_box.attach(&branch_box, 0, 2, 1, 1);
-        // Keep the footer as tall as its 16px icon even when metadata is absent.
         let workspace_label = gtk::Label::builder()
+            .height_request(16)
             .xalign(1.0)
             .max_width_chars(12)
             .valign(gtk::Align::Center)
-            .height_request(16)
+            .visible(false)
             .single_line_mode(true)
             .ellipsize(pango::EllipsizeMode::End)
             .build();
@@ -288,7 +288,7 @@ impl Ui {
                 machine_box,
                 workspace_label,
                 path_label,
-                branch_icon,
+                branch_box,
                 branch_label,
                 unread,
                 activity,

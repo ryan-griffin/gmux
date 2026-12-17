@@ -19,7 +19,7 @@ impl Ui {
                 .map_or_else(String::new, |pane| pane.branch());
             if tab.branch_label.text() != name {
                 tab.branch_label.set_label(&name);
-                tab.branch_icon.set_visible(!name.is_empty());
+                tab.branch_box.set_visible(!name.is_empty());
                 changed = true;
             }
         }
