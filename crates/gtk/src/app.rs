@@ -68,7 +68,7 @@ struct Tab {
     machine_box: gtk::Box,
     workspace_label: gtk::Label,
     path_label: gtk::Label,
-    branch_icon: gtk::Image,
+    branch_box: gtk::Box,
     branch_label: gtk::Label,
     unread: HashSet<PaneRef>,
     activity: crate::activity::Indicator,
