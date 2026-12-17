@@ -240,7 +240,10 @@ pub fn run() -> anyhow::Result<()> {
         }
         for (id, result) in persistence.results() {
             if saving.as_ref().is_some_and(|pending| pending.id() == id) {
-                saving.take().unwrap().complete(&mut daemon, result);
+                saving = saving
+                    .take()
+                    .unwrap()
+                    .complete(&mut daemon, &persistence, result);
             } else if let Err(error) = result {
                 eprintln!("Could not save layout: {error}");
             }
@@ -563,7 +566,15 @@ pub fn run() -> anyhow::Result<()> {
     persistence.finish();
     for (id, result) in persistence.results() {
         if shutdown.as_ref().is_some_and(|pending| pending.id == id) {
-            match shutdown.take().unwrap().complete(&mut daemon, result) {
+            let Progress::Complete(completion) =
+                shutdown
+                    .take()
+                    .unwrap()
+                    .complete(&mut daemon, &persistence, result)
+            else {
+                unreachable!("Shutdown has only one save")
+            };
+            match completion {
                 Completion::Saved => (),
                 Completion::SavedWithWarning(warning) => {
                     eprintln!("Shutdown checkpoint: {warning}")

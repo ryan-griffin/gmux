@@ -1,5 +1,5 @@
 //! Ordered disk writes outside the daemon's PTY owner thread.
-use crate::scrollback::Checkpoint;
+use crate::scrollback::{Checkpoint, Refresh};
 use gmux_platform::unix::storage;
 use gmux_protocol::model::DaemonId;
 use std::{
@@ -32,7 +32,8 @@ fn identity_at(path: &Path) -> anyhow::Result<DaemonId> {
 }
 pub(crate) enum Save {
     Execution(SavedExecution),
-    Settings(gmux_protocol::retention::ScrollbackLimits),
+    Settings(gmux_protocol::retention::ScrollbackLimits, Option<Refresh>),
+    Refresh(Refresh),
     Checkpoint(Checkpoint),
     Prune,
 }
@@ -41,7 +42,14 @@ pub(crate) type SaveResult = Result<Option<String>, String>;
 impl Save {
     fn write(self) -> anyhow::Result<Option<String>> {
         match self {
-            Self::Settings(value) => storage::save("daemon-settings.json", &value),
+            Self::Settings(value, refresh) => {
+                storage::with_state_lock("daemon-settings.json", |path| {
+                    storage::save_prepared_locked_at(path, &value, || {
+                        refresh.map_or(Ok(()), Refresh::write)
+                    })
+                })
+            }
+            Self::Refresh(refresh) => refresh.write(),
             Self::Execution(value) => crate::scrollback::save_execution(&value),
             Self::Checkpoint(value) => return value.write(),
             Self::Prune => crate::scrollback::prune_committed(),

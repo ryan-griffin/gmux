@@ -3,7 +3,11 @@ use crate::persistence::SavedExecution;
 use anyhow::Context;
 use gmux_platform::unix::storage;
 use std::{
-    collections::HashSet, fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::Path,
+    collections::{HashMap, HashSet},
+    fs::OpenOptions,
+    io::Read,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
 };
 
 pub(crate) const MAX_PANE_BYTES: usize = 8 * 1024 * 1024;
@@ -117,6 +121,59 @@ impl Checkpoint {
         }
         anyhow::ensure!(!directory_failed, "{}", self.warnings.join("; "));
         Ok((!self.warnings.is_empty()).then(|| self.warnings.join("; ")))
+    }
+}
+
+pub(crate) struct Refresh {
+    pub(crate) references: HashMap<u64, String>,
+    pub(crate) panes: HashMap<u64, PaneCheckpoint>,
+}
+
+impl Refresh {
+    // Keep references valid for layout saves queued during the settings update.
+    pub(crate) fn write(mut self) -> anyhow::Result<()> {
+        storage::with_state_lock("execution.json", |path| {
+            let committed: SavedExecution = storage::load_at(path)?;
+            let directory = path.parent().unwrap().join("scrollback");
+            let mut remaining = MAX_TOTAL_BYTES;
+            let mut writes = Vec::new();
+            // Only checkpoints accepted at startup belong to the live layout.
+            for (id, name) in self.references {
+                anyhow::ensure!(
+                    owned_name(&name) == Some(id) && committed.scrollback.get(&id) == Some(&name),
+                    "Saved checkpoint reference changed or missing for pane {id}"
+                );
+                let target = directory.join(name);
+                let old_size = match target.symlink_metadata() {
+                    Ok(meta)
+                        if meta.is_file() && meta.len() <= (HEADER + MAX_PANE_BYTES) as u64 =>
+                    {
+                        (meta.len() as usize).saturating_sub(HEADER)
+                    }
+                    Ok(_) => 0,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+                    Err(error) => return Err(error.into()),
+                };
+                let size = if let Some(pane) = self.panes.remove(&id) {
+                    let size = pane.snapshot.len();
+                    writes.push((size > old_size, target, id, pane));
+                    size
+                } else {
+                    old_size
+                };
+                remaining = remaining
+                    .checked_sub(size)
+                    .context("Checkpoint exceeds aggregate budget")?;
+            }
+            anyhow::ensure!(self.panes.is_empty(), "Missing checkpoint references");
+            // Shrink first so even an interrupted refresh fits the restore budget.
+            writes.sort_unstable_by_key(|write| write.0);
+            for (_, target, id, pane) in writes {
+                write_pane(&target, id, &pane)?;
+            }
+            std::fs::File::open(directory)?.sync_all()?;
+            Ok(())
+        })
     }
 }
 
@@ -296,7 +353,6 @@ fn temporary_name(name: &str) -> bool {
 mod tests {
     use super::*;
     use gmux_protocol::model::{ExecutionTab, PaneTree};
-    use std::collections::HashMap;
 
     fn test_directory() -> std::path::PathBuf {
         let directory = std::env::temp_dir().join(format!(

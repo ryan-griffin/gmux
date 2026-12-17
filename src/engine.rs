@@ -621,6 +621,18 @@ impl Engine {
         anyhow::ensure!(result == 0, "No command output available");
         Ok(())
     }
+    pub(crate) fn checkpoint_stale(&self) -> bool {
+        unsafe { gmux_engine_checkpoint_stale(self.raw.as_ptr()) }
+    }
+
+    pub(crate) fn checkpoint_captured(&mut self) {
+        unsafe { gmux_engine_checkpoint_captured(self.raw.as_ptr()) }
+    }
+
+    pub(crate) fn checkpoint_saved(&mut self) {
+        unsafe { gmux_engine_checkpoint_saved(self.raw.as_ptr()) }
+    }
+
     pub(crate) fn set_scrollback_limits(
         &mut self,
         limits: gmux_protocol::retention::ScrollbackLimits,

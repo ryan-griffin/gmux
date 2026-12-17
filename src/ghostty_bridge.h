@@ -133,6 +133,9 @@ typedef struct { size_t value; bool unlimited; } GmuxRetentionLimit;
 typedef struct {
     GmuxRetentionLimit max_bytes, max_lines;
 } GmuxRetentionLimits;
+bool gmux_engine_checkpoint_stale(GmuxEngine *engine);
+void gmux_engine_checkpoint_captured(GmuxEngine *engine);
+void gmux_engine_checkpoint_saved(GmuxEngine *engine);
 int gmux_engine_retention(GmuxEngine *engine, const GmuxRetentionLimits *limits);
 int gmux_engine_memory_usage(GmuxEngine *engine, GmuxMemoryUsage *out);
 int gmux_engine_compression_activity(GmuxEngine *engine, uint64_t *activity);

@@ -102,6 +102,22 @@ impl TerminalSession {
         self.engine.attach_graphics_budget(budget);
     }
 
+    pub(crate) fn refresh_checkpoint(
+        &mut self,
+        limit: usize,
+    ) -> anyhow::Result<Option<PaneCheckpoint>> {
+        if !self.engine.checkpoint_stale() {
+            return Ok(None);
+        }
+        let (pane, _) = self.checkpoint(limit)?;
+        self.engine.checkpoint_captured();
+        Ok(Some(pane))
+    }
+
+    pub(crate) fn checkpoint_saved(&mut self) {
+        self.engine.checkpoint_saved();
+    }
+
     pub(crate) fn set_scrollback_limits(
         &mut self,
         limits: gmux_protocol::retention::ScrollbackLimits,
