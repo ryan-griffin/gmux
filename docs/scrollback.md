@@ -77,13 +77,22 @@ ordered disk worker and existing locked, synced atomic writes. PTY processing,
 input, and read-only controls continue while saving. The daemon applies an
 update to its terminals only after durable publication succeeds.
 
-A save error returns `saved:false` and `applied:false`; running limits and history
-remain unchanged. A durability error after rename can leave the new file
-published, so inspect the file before restarting after such an error. If native
-application unexpectedly fails after publication, the response has `saved:true`,
-`applied:false`, an error, and per-pane failures. The saved policy remains in
-force for new terminals. Retrying the update reapplies the policy; reverting it
-cannot restore discarded history.
+When an update prunes a restored pane, the daemon saves its current screen and
+remaining history before reporting success. If later output evicts checkpointed
+rows, the daemon refreshes that checkpoint before raising either limit. This
+prevents a crash from bringing discarded rows back under the higher limit.
+
+If a checkpoint write fails after pruning, the response includes an error even
+when `saved` and `applied` are both true. The new policy remains in effect.
+Retry the update to save the pruned history.
+
+A failure before settings publication returns `saved:false` and `applied:false`.
+Running limits and history remain unchanged. A durability error after rename
+can leave the new file published, so inspect the file before restarting after
+such an error. If a terminal cannot apply the saved policy, the response has
+`saved:true`, `applied:false`, an error, and per-pane failures. The saved policy
+remains in force for new terminals. Retrying the update reapplies the policy.
+Reverting it cannot restore discarded history.
 
 Restoration applies the current policy before loading older native history pages.
 Checkpoint safety budgets are 8 MiB per pane, 64 MiB per layout, 128 panes, and a

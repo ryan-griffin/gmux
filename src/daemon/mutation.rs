@@ -1,6 +1,7 @@
 //! Effects of owner-thread mutations, separate from control reply delivery.
 use super::*;
 use crate::persistence::{SaveMode, SaveResult};
+use crate::scrollback::Refresh;
 use gmux_protocol::{
     control::{PaneFailure, ScrollbackReply, StopReply},
     retention::ScrollbackLimits,
@@ -35,6 +36,7 @@ pub(super) enum Effects {
 enum AfterSave {
     None,
     ScrollbackSettings(ScrollbackLimits),
+    Refreshed(ScrollbackReply),
     Shutdown,
 }
 pub(super) enum Completion {
@@ -62,32 +64,64 @@ impl Effects {
                 daemon.revision += 1;
                 (Save::Execution(execution), AfterSave::None)
             }
-            Self::ScrollbackSettings(limits) => (
-                Save::Settings(limits),
-                AfterSave::ScrollbackSettings(limits),
-            ),
+            Self::ScrollbackSettings(limits) => {
+                // A looser policy must not expose rows evicted by earlier output.
+                let save = daemon.prepare_settings(limits);
+                return AfterSave::ScrollbackSettings(limits).submit(daemon, worker, mode, save);
+            }
             Self::Shutdown(save) => {
                 daemon.quitting = true;
                 (save, AfterSave::Shutdown)
             }
         };
-        match worker.submit(save, mode) {
-            Ok(id) => Progress::Saving(PendingEffects { id, after_save }),
-            Err(error) => Progress::Complete(after_save.complete(daemon, Err(error.to_string()))),
-        }
+        after_save.submit(daemon, worker, mode, Ok(save))
     }
 }
 impl PendingEffects {
-    pub(super) fn complete(self, daemon: &mut Daemon, result: SaveResult) -> Completion {
-        self.after_save.complete(daemon, result)
+    pub(super) fn complete(
+        self,
+        daemon: &mut Daemon,
+        worker: &Worker,
+        result: SaveResult,
+    ) -> Progress {
+        self.after_save.complete(daemon, worker, result)
     }
 }
 impl AfterSave {
-    fn complete(self, daemon: &mut Daemon, result: SaveResult) -> Completion {
-        match self {
-            Self::ScrollbackSettings(limits) => Completion::Scrollback(match result {
-                Ok(_) => daemon.apply_scrollback_limits(limits),
-                Err(error) => ScrollbackReply {
+    fn submit(
+        self,
+        daemon: &mut Daemon,
+        worker: &Worker,
+        mode: SaveMode,
+        save: anyhow::Result<Save>,
+    ) -> Progress {
+        match save.and_then(|save| worker.submit(save, mode)) {
+            Ok(id) => Progress::Saving(PendingEffects {
+                id,
+                after_save: self,
+            }),
+            Err(error) => self.complete(daemon, worker, Err(error.to_string())),
+        }
+    }
+
+    fn complete(self, daemon: &mut Daemon, worker: &Worker, result: SaveResult) -> Progress {
+        let completion = match self {
+            Self::ScrollbackSettings(limits) => match result {
+                Ok(_) => {
+                    if daemon.raises_limit(limits) {
+                        daemon.checkpoints_saved();
+                    }
+                    let reply = daemon.apply_scrollback_limits(limits);
+                    // Capture after pruning. Even an old active screen may now
+                    // contain rows that the new policy erased.
+                    let save = match daemon.prepare_refresh() {
+                        Ok(None) => return Progress::Complete(Completion::Scrollback(reply)),
+                        Ok(Some(refresh)) => Ok(Save::Refresh(refresh)),
+                        Err(error) => Err(error),
+                    };
+                    return Self::Refreshed(reply).submit(daemon, worker, SaveMode::Explicit, save);
+                }
+                Err(error) => Completion::Scrollback(ScrollbackReply {
                     limits: daemon.limits,
                     saved: Some(false),
                     applied: Some(false),
@@ -95,8 +129,22 @@ impl AfterSave {
                     error: Some(format!(
                         "Could not durably save scrollback settings; running limits and history are unchanged: {error}"
                     )),
-                },
-            }),
+                }),
+            },
+            Self::Refreshed(mut reply) => {
+                match result {
+                    Ok(_) => daemon.checkpoints_saved(),
+                    Err(error) => {
+                        let message =
+                            format!("Could not save pruned terminal checkpoints: {error}");
+                        reply.error = Some(match reply.error {
+                            Some(previous) => format!("{previous}. {message}"),
+                            None => message,
+                        });
+                    }
+                }
+                Completion::Scrollback(reply)
+            }
             Self::None | Self::Shutdown => {
                 if matches!(self, Self::Shutdown) {
                     // Failed explicit checkpoints get another attempt at final
@@ -109,14 +157,58 @@ impl AfterSave {
                     Err(error) => Completion::SaveFailed(error),
                 }
             }
-        }
+        };
+        Progress::Complete(completion)
     }
 }
 impl Daemon {
-    fn apply_scrollback_limits(
-        &mut self,
-        limits: gmux_protocol::retention::ScrollbackLimits,
-    ) -> ScrollbackReply {
+    fn raises_limit(&self, limits: ScrollbackLimits) -> bool {
+        use gmux_protocol::retention::Limit;
+        // Both policies have already resolved defaults.
+        let raised = |old, new| match (old, new) {
+            (Limit::Count(a), Limit::Count(b)) => b > a,
+            (Limit::Count(_), Limit::Mode(_)) => true,
+            _ => false,
+        };
+        raised(self.limits.max_bytes, limits.max_bytes)
+            || raised(self.limits.max_lines, limits.max_lines)
+    }
+
+    fn prepare_settings(&mut self, limits: ScrollbackLimits) -> anyhow::Result<Save> {
+        let refresh = if self.raises_limit(limits) {
+            self.prepare_refresh()?
+        } else {
+            None
+        };
+        Ok(Save::Settings(limits, refresh))
+    }
+
+    fn prepare_refresh(&mut self) -> anyhow::Result<Option<Refresh>> {
+        let mut panes = HashMap::new();
+        let mut remaining = crate::scrollback::MAX_TOTAL_BYTES;
+        for &id in self.state.scrollback.keys() {
+            let session = self.sessions.get_mut(&id).unwrap();
+            if let Some(pane) = session
+                .refresh_checkpoint(remaining)
+                .with_context(|| format!("Could not refresh checkpoint for pane {id}"))?
+            {
+                remaining -= pane.snapshot.len();
+                panes.insert(id, pane);
+            }
+        }
+        Ok((!panes.is_empty()).then(|| Refresh {
+            references: self.state.scrollback.clone(),
+            panes,
+        }))
+    }
+
+    fn checkpoints_saved(&mut self) {
+        for &id in self.state.scrollback.keys() {
+            self.sessions.get_mut(&id).unwrap().checkpoint_saved();
+        }
+    }
+
+    fn apply_scrollback_limits(&mut self, limits: ScrollbackLimits) -> ScrollbackReply {
         // Publication precedes irreversible pruning. Never roll back a policy
         // after applying it to only part of the history.
         self.limits = limits;

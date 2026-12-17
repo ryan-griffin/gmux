@@ -116,7 +116,12 @@ impl PendingControl {
             result,
             output_only,
         };
-        match effects.start(daemon, worker, SaveMode::Explicit) {
+        let progress = effects.start(daemon, worker, SaveMode::Explicit);
+        Self::progress(daemon, reply, progress)
+    }
+
+    fn progress(daemon: &Daemon, reply: ControlReply, progress: Progress) -> Option<Self> {
+        match progress {
             Progress::Saving(effects) => Some(Self { reply, effects }),
             Progress::Complete(completion) => {
                 reply.complete(completion).send(daemon);
@@ -127,9 +132,14 @@ impl PendingControl {
     pub(super) fn id(&self) -> u64 {
         self.effects.id
     }
-    pub(super) fn complete(self, daemon: &mut Daemon, result: SaveResult) {
-        let completion = self.effects.complete(daemon, result);
-        self.reply.complete(completion).send(daemon);
+    pub(super) fn complete(
+        self,
+        daemon: &mut Daemon,
+        worker: &Worker,
+        result: SaveResult,
+    ) -> Option<Self> {
+        let progress = self.effects.complete(daemon, worker, result);
+        Self::progress(daemon, self.reply, progress)
     }
 }
 impl ControlReply {
@@ -623,7 +633,7 @@ mod tests {
         worker.finish();
         let (id, result) = worker.results().next().unwrap();
         assert_eq!(pending.id(), id);
-        pending.complete(&mut daemon, result);
+        assert!(pending.complete(&mut daemon, &worker, result).is_none());
         let reply = reply.recv().unwrap();
         assert_eq!(reply["revision"], 1);
         assert!(
@@ -679,7 +689,7 @@ mod tests {
         assert!(!daemon.checkpointed);
         worker.finish();
         let (_, result) = worker.results().next().unwrap();
-        pending.complete(&mut daemon, result);
+        assert!(pending.complete(&mut daemon, &worker, result).is_none());
         assert!(
             reply.recv().unwrap()["warning"]
                 .as_str()
@@ -703,8 +713,8 @@ mod tests {
         retry.finish();
         let (_, result) = retry.results().next().unwrap();
         assert!(matches!(
-            pending.complete(&mut daemon, result),
-            Completion::SavedWithWarning(warning) if warning == "Pane omitted"
+            pending.complete(&mut daemon, &retry, result),
+            Progress::Complete(Completion::SavedWithWarning(warning)) if warning == "Pane omitted"
         ));
         assert!(daemon.checkpointed);
     }

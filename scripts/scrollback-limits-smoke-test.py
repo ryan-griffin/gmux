@@ -40,7 +40,91 @@ def scroll(client, row, serial):
     return client.until(lambda h: h.get("scroll_serial") == serial and h.get("frame"))
 
 
+def crash_recovery(binary, *, later_output):
+    shell = """#!/bin/sh
+stty -echo
+echo READY
+while read action; do
+    case "$action" in
+        initial) echo OLD_HISTORY; seq 70; echo OLD_SCREEN ;;
+        more) seq 1500; echo NEW_SCREEN ;;
+    esac
+done
+"""
+    with AppFixture(prefix="gmux-retention-crash-", shell_script=shell) as fixture:
+        def start():
+            daemon = fixture.start(binary, "serve")
+            wait_for(lambda: fixture.rpc("status")["pid"] == daemon.pid)
+            return daemon
+
+        def crash(daemon):
+            daemon.kill()
+            daemon.wait(timeout=10)
+            return start()
+
+        def history():
+            return fixture.rpc("read", pane=pane, start=0)["text"]
+
+        def retained_screen():
+            text = history()
+            assert "OLD_HISTORY" not in text and "OLD_SCREEN" not in text
+            assert "NEW_SCREEN" in text
+
+        def update(**limits):
+            result = fixture.rpc("scrollback", **limits)
+            assert result["saved"] and result["applied"], result
+
+        daemon = start()
+        created = fixture.rpc("new")
+        pane = created["pane"]
+        wait_for(lambda: "READY" in history())
+        fixture.rpc("send", pane=pane, text="initial", enter=True)
+        wait_for(lambda: "OLD_SCREEN" in history())
+        if not later_output:
+            other = fixture.rpc("new")["pane"]
+        fixture.rpc("stop")
+        assert daemon.wait(timeout=10) == 0
+        layout = fixture.config / "execution.json"
+        if not later_output:
+            # A rejected checkpoint must not consume another pane's refresh budget.
+            name = json.loads(layout.read_text())["scrollback"][str(other)]
+            with (fixture.config / "scrollback" / name).open("r+b") as file:
+                file.truncate(65 * 1024 * 1024)
+
+        daemon = start()
+        assert "OLD_HISTORY" in history() and "OLD_SCREEN" in history()
+        if later_output:
+            update(max_lines=300)
+            assert "OLD_HISTORY" in history()
+        fixture.rpc("send", pane=pane, text="more", enter=True)
+        wait_for(lambda: "NEW_SCREEN" in history())
+        if later_output:
+            retained_screen()
+            backup = layout.rename(layout.with_suffix(".bak"))
+            rejected = fixture.rpc("scrollback", max_lines="default", check=False)
+            assert "error" in rejected and not rejected["saved"] and not rejected["applied"], rejected
+            assert fixture.rpc("scrollback")["limits"]["max_lines"] == 300
+            backup.rename(layout)
+            update(max_lines="default")
+        else:
+            assert "OLD_SCREEN" in history()
+            update(max_bytes=0)
+            retained_screen()
+            daemon = crash(daemon)
+            retained_screen()
+            update(max_bytes="default")
+
+        fixture.rpc("rename", tab=created["tab"], name="After pruning")
+        crash(daemon)
+        assert any(t["id"] == created["tab"] and t["name"] == "After pruning" for t in fixture.rpc("list")["tabs"])
+        retained_screen()
+
+
 def correctness(binary, report):
+    with scenario("byte zero persists the current screen despite an unrelated oversized checkpoint"):
+        crash_recovery(binary, later_output=False)
+    with scenario("later eviction survives a failed reset with a missing layout, retry and crash"):
+        crash_recovery(binary, later_output=True)
     with AppFixture(prefix="gmux-retention-", shell_script=HISTORY_SHELL) as fixture, \
             AppFixture(prefix="gmux-retention-client-") as remote, \
             report.with_suffix(".log").open("w") as log:

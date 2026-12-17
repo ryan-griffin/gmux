@@ -155,6 +155,8 @@ struct GmuxEngine {
     bool held;
     bool held_graphics;
     bool status_reported;
+    bool history_pruned;
+    GhosttyTrackedGridRef checkpoint_row;
     GhosttyTrackedGridRef selection_start, selection_end, selection_anchor;
     OutputAnchor output_anchor;
     SelectionCache selection_cache;
@@ -1010,6 +1012,7 @@ void gmux_engine_free(GmuxEngine *e) {
     shell_output_clear(&e->output_anchor);
     ghostty_tracked_grid_ref_free(e->history.anchor);
     ghostty_tracked_grid_ref_free(e->history.previous);
+    ghostty_tracked_grid_ref_free(e->checkpoint_row);
     shell_clear(e);
     ghostty_key_event_free(e->key);
     ghostty_mouse_event_free(e->mouse);
@@ -1115,11 +1118,46 @@ static void retention_clear_output(OutputAnchor *anchor) {
     if (retention_in_history(anchor->point)) shell_output_clear(anchor);
 }
 
+static bool primary_history_rows(GhosttyTerminal terminal, size_t *rows) {
+    GhosttyTerminalScreen screen;
+    return !ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen) &&
+        screen == GHOSTTY_TERMINAL_SCREEN_PRIMARY &&
+        !ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS, rows);
+}
+
+// Eviction clamps a discarded reference to the first row. Track the second
+// so that even a whole page discarded during ordinary output is detectable.
+static void track_checkpoint(GmuxEngine *e) {
+    ghostty_tracked_grid_ref_free(e->checkpoint_row);
+    e->checkpoint_row = NULL;
+    GhosttyPoint point = {.tag=GHOSTTY_POINT_TAG_SCREEN, .value.coordinate={0, 1}};
+    if (!gmux_engine_alternate_screen(e))
+        ghostty_terminal_grid_ref_track(e->terminal, point, &e->checkpoint_row);
+}
+
+bool gmux_engine_checkpoint_stale(GmuxEngine *e) {
+    GhosttyPointCoordinate point;
+    return e->history_pruned || !e->checkpoint_row ||
+        ghostty_tracked_grid_ref_point(e->checkpoint_row, GHOSTTY_POINT_TAG_SCREEN, &point) ||
+        point.y != 1;
+}
+
+void gmux_engine_checkpoint_captured(GmuxEngine *e) {
+    // Keep a failed write retryable while tracking eviction during the write.
+    e->history_pruned = true;
+    track_checkpoint(e);
+}
+
+void gmux_engine_checkpoint_saved(GmuxEngine *e) {
+    e->history_pruned = false;
+}
+
 int gmux_engine_retention(GmuxEngine *e, const GmuxRetentionLimits *limits) {
     // Validate the complete pair before either setter can discard history.
     if (!limits || (!limits->max_bytes.unlimited && limits->max_bytes.value == SIZE_MAX) ||
         (!limits->max_lines.unlimited && limits->max_lines.value == SIZE_MAX)) return -1;
     if (!limits->max_bytes.unlimited && limits->max_bytes.value == 0) {
+        e->history_pruned = true;
         // Byte zero also erases the historical portion of the boundary page.
         // That path clamps erased refs to the first active cell. Discard those
         // references before erasure so they cannot select unrelated live text.
@@ -1140,7 +1178,11 @@ int gmux_engine_retention(GmuxEngine *e, const GmuxRetentionLimits *limits) {
             swap_view(e, v);
         }
     }
+    size_t before, after;
+    bool known = primary_history_rows(e->terminal, &before);
     int result = terminal_retention(e->terminal, limits);
+    if (!known || !primary_history_rows(e->terminal, &after) || after < before)
+        e->history_pruned = true;
     // Pruning is terminal activity even without a VT write. Retain tracked
     // references so surviving selections and each view's viewport stay put.
     e->text_generation++;
@@ -1255,6 +1297,11 @@ int gmux_engine_restore(const uint8_t *data, size_t len, const GmuxRetentionLimi
             GHOSTTY_SNAPSHOT_DECODER_DATA_SOURCE_OFFSET, &consumed);
         if (!result && consumed != len) result = GHOSTTY_INVALID_VALUE;
     }
+    uint64_t saved_rows = 0;
+    size_t restored_rows;
+    bool pruned = !result && (ghostty_snapshot_decoder_get(decoder,
+        GHOSTTY_SNAPSHOT_DECODER_DATA_HISTORY_ROWS_PRIMARY, &saved_rows) ||
+        !primary_history_rows(terminal, &restored_rows) || restored_rows < saved_rows);
     ghostty_snapshot_decoder_free(decoder);
     snapshot_usage = NULL;
     if (result) {
@@ -1262,6 +1309,10 @@ int gmux_engine_restore(const uint8_t *data, size_t len, const GmuxRetentionLimi
         return result;
     }
     *out = engine_new(terminal, userdata, callback);
+    if (*out) {
+        (*out)->history_pruned = pruned;
+        track_checkpoint(*out);
+    }
     return *out ? GHOSTTY_SUCCESS : GHOSTTY_OUT_OF_MEMORY;
 }
 
