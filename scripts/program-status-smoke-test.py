@@ -216,8 +216,8 @@ os._exit(0)
             peer = Client(owner, dead)
             peer.until(lambda h: h.get("meta", {}).get("id") == dead and h.get("meta", {}).get("exited"))
             peer.send("key", name="Return", unshifted=13, mods=0, action="press", text="\r")
-            wait_for(lambda: "error" in owner.rpc("metadata", pane=dead, check=False))
             peer.close()
+            wait_for(lambda: "error" in owner.rpc("metadata", pane=dead, check=False))
     finally:
         for peer in clients:
             peer.close()

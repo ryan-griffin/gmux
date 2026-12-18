@@ -749,9 +749,7 @@ impl TerminalSession {
             self.read_reservation.set(0);
             self.clipboard_queued.set(0);
             self.after_response.take();
-            if let Some(pty) = &self.pty {
-                pty.pending.take();
-            }
+            self.pty.take();
             self.engine.clear_progress();
             self.engine.program_status_mut().end_execution();
         }
@@ -1178,6 +1176,7 @@ mod tests {
         assert_eq!(unsafe { libc::poll(&mut ready, 1, 0) }, 0);
         assert!(session.poll_until(Instant::now()).exited);
         assert!(!session.needs_output_poll());
+        assert!(session.pty.is_none());
         assert!(session.text().unwrap().contains("FINAL"));
     }
 
