@@ -191,13 +191,15 @@ with AppFixture({"appearance": "dark"}, prefix="gmux-scrollback-") as fixture, (
     with scenario("checkpoint disk locks leave PTY processing active"):
         daemon = start()
         ready(pane)
+        send(pane, 'echo WAITING_FOR_CHECKPOINT; while [ ! -f "$GMUX_TEST_DIR/release" ]; do sleep .01; done; echo OUTPUT_DURING_CHECKPOINT')
+        wait_for(lambda: "WAITING_FOR_CHECKPOINT" in fixture.rpc("read", pane=pane)["text"])
         lock = (fixture.config / ".execution.json.lock").open("a")
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             with ThreadPoolExecutor() as pool:
                 pending = pool.submit(fixture.rpc, "stop")
                 wait_for(lambda: fixture.rpc("_hello")["quitting"])
-                send(pane, "printf 'OUTPUT_DURING_CHECKPOINT\\n'")
+                (fixture.path / "release").touch()
                 wait_for(lambda: "OUTPUT_DURING_CHECKPOINT" in fixture.rpc("read", pane=pane)["text"])
                 assert not pending.done(), "Stop replied before the durable layout commit"
                 fcntl.flock(lock, fcntl.LOCK_UN)

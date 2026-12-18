@@ -551,6 +551,7 @@ impl Daemon {
                 paste,
                 enter,
             } => {
+                anyhow::ensure!(!self.quitting, "Daemon is shutting down");
                 let session = self.sessions.get_mut(&id).unwrap();
                 if paste {
                     session.send_text(&text, enter)?;

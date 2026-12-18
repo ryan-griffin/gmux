@@ -3,6 +3,8 @@
 from contextlib import contextmanager
 import fcntl
 import json
+import os
+import signal
 from pathlib import Path
 import select
 import socket
@@ -36,8 +38,10 @@ def name(state, tab):
 
 artifacts = Path(__file__).resolve().parent.parent / "artifacts"
 artifacts.mkdir(exist_ok=True)
-with AppFixture(prefix="gmux-mutations-", shell_script=HISTORY_SHELL) as fixture, \
+shell = HISTORY_SHELL.replace("exec python3", 'echo $$ > "$GMUX_TEST_DIR/$GMUX_PANE.pid"\nexec python3')
+with AppFixture(prefix="gmux-mutations-", shell_script=shell) as fixture, \
         (artifacts / "mutation-smoke.log").open("w") as log:
+    fixture.env["GMUX_TEST_DIR"] = str(fixture.path)
     prepare_history(fixture, 4000)
 
     def start():
@@ -136,7 +140,7 @@ with AppFixture(prefix="gmux-mutations-", shell_script=HISTORY_SHELL) as fixture
             with pending(fixture, "stop") as stop:
                 wait_for(lambda: fixture.rpc("_hello")["quitting"])
                 wait_for(lambda: blocked(daemon))
-                fixture.rpc("send", pane=pane, text="q")
+                os.kill(int((fixture.path / f"{pane}.pid").read_text()), signal.SIGTERM)
                 wait_for(lambda: fixture.rpc("_metadata", pane=pane)["meta"]["exited"])
                 during = fixture.rpc("_state")
                 assert during["revision"] == before["revision"]
@@ -160,8 +164,8 @@ with AppFixture(prefix="gmux-mutations-", shell_script=HISTORY_SHELL) as fixture
                 wait_for(lambda: blocked(daemon))
                 daemon.terminate()
                 wait_for(lambda: fixture.rpc("_hello")["quitting"])
-                fixture.rpc("send", pane=pane, text="x")
-                wait_for(lambda: "ACK000001" in fixture.rpc("read", pane=pane)["text"])
+                rejected = fixture.rpc("send", pane=pane, text="x", check=False)
+                assert "shutting down" in rejected["error"]
                 assert daemon.poll() is None
                 fcntl.flock(lock, fcntl.LOCK_UN)
                 assert reply(rename)["ok"]
