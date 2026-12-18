@@ -124,6 +124,13 @@ with AppFixture(prefix="gmux-multi-client-") as fixture:
                     states.append(state)
                 assert states[0] == states[1], "Clients received different snapshots of the same revision"
             split_pane = result["execution"]["tabs"][0]["layout"]["Split"]["second"]["Pane"]
+            third = Client(fixture, split_pane)
+            try:
+                third.send("focused", active=True)
+                third.barrier(1)
+                assert fixture.rpc("_metadata", pane=pane)["meta"]["size"] == [70, 20]
+            finally:
+                third.close()
             result = fixture.rpc("_command", command=dict(method="close", pane=split_pane))
             for client in (first, second):
                 assert client.state(result["revision"])["execution"]["tabs"][0]["layout"] == {"Pane": pane}
