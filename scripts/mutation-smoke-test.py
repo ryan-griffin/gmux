@@ -140,6 +140,11 @@ with AppFixture(prefix="gmux-mutations-", shell_script=shell) as fixture, \
             with pending(fixture, "stop") as stop:
                 wait_for(lambda: fixture.rpc("_hello")["quitting"])
                 wait_for(lambda: blocked(daemon))
+                rejected = fixture.rpc("send", pane=pane, text="echo late", check=False)
+                assert rejected["error"] == "Daemon is shutting down"
+                client.send("ping")
+                while client.heartbeats == 0:
+                    client.read_record()
                 os.kill(int((fixture.path / f"{pane}.pid").read_text()), signal.SIGTERM)
                 wait_for(lambda: fixture.rpc("_metadata", pane=pane)["meta"]["exited"])
                 during = fixture.rpc("_state")
