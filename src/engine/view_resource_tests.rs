@@ -151,7 +151,7 @@ fn unwinding_restores_native_view_search_and_normal_or_held_snapshot_scratch() {
             .unwrap();
         engine
             .with_view(&mut first, |active| {
-                assert_eq!(active.copy().unwrap(), "alpha");
+                assert!(active.selection().is_some());
                 assert_eq!(active.find_state().total, 1);
                 assert!(active.text().unwrap().starts_with("alpha"));
                 assert_eq!(active.frame().background, Theme::adwaita(false).background);
@@ -160,6 +160,11 @@ fn unwinding_restores_native_view_search_and_normal_or_held_snapshot_scratch() {
         if held {
             engine.write(b"\x1b[?2026l");
         }
+        engine
+            .with_view(&mut first, |active| {
+                assert_eq!(active.copy().unwrap(), "alpha")
+            })
+            .unwrap();
         assert!(
             engine
                 .text()
