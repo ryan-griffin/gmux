@@ -13,6 +13,11 @@ use std::{
     sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
+
+async fn connect_unix(path: &std::path::Path) -> std::io::Result<tokio::net::UnixStream> {
+    tokio::net::UnixStream::connect(gmux_platform::unix::ipc::connect_path(path)?.as_path()).await
+}
+
 /// An execution destination. Connecting never starts a daemon.
 #[derive(Clone)]
 pub enum Endpoint {
@@ -198,14 +203,12 @@ impl Endpoint {
         runtime::deadline(
             std::time::Instant::now() + gmux_platform::unix::ipc::RESPONSE_TIMEOUT,
             async {
-                let mut stream = tokio::net::UnixStream::connect(control)
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "Cannot connect to gmux at {}: {e}. Run gmux serve first.",
-                            control.display()
-                        )
-                    })?;
+                let mut stream = connect_unix(control).await.map_err(|e| {
+                    anyhow::anyhow!(
+                        "Cannot connect to gmux at {}: {e}. Run gmux serve first.",
+                        control.display()
+                    )
+                })?;
                 runtime::deadline(
                     std::time::Instant::now() + gmux_platform::unix::ipc::REQUEST_TIMEOUT,
                     io::write_json(&mut stream, body),
@@ -270,7 +273,7 @@ impl Endpoint {
             runtime::deadline(
                 std::time::Instant::now() + gmux_platform::unix::ipc::RESPONSE_TIMEOUT,
                 async {
-                    let mut stream = match tokio::net::UnixStream::connect(control).await {
+                    let mut stream = match connect_unix(control).await {
                         Ok(stream) => stream,
                         Err(error)
                             if matches!(
@@ -423,9 +426,7 @@ impl Endpoint {
     }
     pub(crate) async fn connect_stream_async(&self) -> anyhow::Result<io::Socket> {
         match self {
-            Self::Unix { stream, .. } => Ok(io::Socket::Unix(
-                tokio::net::UnixStream::connect(stream).await?,
-            )),
+            Self::Unix { stream, .. } => Ok(io::Socket::Unix(connect_unix(stream).await?)),
             Self::Tcp {
                 address,
                 credentials,

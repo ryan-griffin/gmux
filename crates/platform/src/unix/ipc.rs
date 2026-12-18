@@ -113,6 +113,40 @@ pub fn socket_path() -> PathBuf {
         })
 }
 
+/// Keep the socket inode open while connecting through a short Linux pathname.
+pub struct ConnectPath<'a> {
+    path: std::borrow::Cow<'a, Path>,
+    _socket: Option<std::fs::File>,
+}
+
+impl ConnectPath<'_> {
+    pub fn as_path(&self) -> &Path {
+        &self.path
+    }
+}
+
+pub fn connect_path(path: &Path) -> std::io::Result<ConnectPath<'_>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if std::os::unix::net::SocketAddr::from_pathname(path).is_ok() {
+        return Ok(ConnectPath {
+            path: path.into(),
+            _socket: None,
+        });
+    }
+    let socket = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(path)?;
+    Ok(ConnectPath {
+        path: PathBuf::from(format!("/proc/self/fd/{}", socket.as_raw_fd())).into(),
+        _socket: Some(socket),
+    })
+}
+
+fn connect(path: &Path) -> std::io::Result<UnixStream> {
+    UnixStream::connect(connect_path(path)?.as_path())
+}
+
 pub struct SocketCleanup {
     path: PathBuf,
     identity: (u64, u64),
@@ -287,7 +321,7 @@ pub fn call_if_running(
     if let Some(cancellation) = cancellation {
         cancellation.check()?;
     }
-    let stream = match UnixStream::connect(path) {
+    let stream = match connect(path) {
         Ok(stream) => stream,
         Err(error)
             if matches!(
@@ -370,7 +404,7 @@ pub fn call_at_cancellable(
     if let Some(cancellation) = cancellation {
         cancellation.check()?;
     }
-    let stream = UnixStream::connect(path).map_err(|e| {
+    let stream = connect(path).map_err(|e| {
         anyhow::anyhow!(
             "Cannot connect to gmux at {}: {e}. Run gmux serve first.",
             path.display()

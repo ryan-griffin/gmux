@@ -75,16 +75,23 @@ with AppFixture() as fixture, scenario("shutdown preserves replaced control and 
 with AppFixture(shell_script="#!/bin/sh\ngmux status > status.json && exec sleep 20\n") as fixture, scenario("pane CLI resolves relative daemon socket"):
     deep = fixture.path / ("d" * 110)
     deep.mkdir()
-    alias = fixture.path / "alias"
-    alias.symlink_to(deep)
-    fixture.env["GMUX_SOCKET"] = str(alias / "socket")
-    daemon = subprocess.Popen([binary, "serve"], cwd=deep, env=dict(fixture.env, GMUX_SOCKET="./socket"))
+    socket_name = "s" * 99
+    client_env = dict(fixture.env, GMUX_SOCKET=str(deep / socket_name))
+    daemon = subprocess.Popen([binary, "serve"], cwd=deep, env=dict(fixture.env, GMUX_SOCKET=socket_name))
     fixture.processes.append(daemon)
-    wait_for(lambda: fixture.rpc("status")["pid"] == daemon.pid)
-    fixture.rpc("new", directory=str(fixture.config))
+
+    def request(method, **params):
+        result = subprocess.run([binary, "rpc", json.dumps(dict(method=method, **params))],
+                                env=client_env, capture_output=True, text=True, timeout=5)
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    wait_for(lambda: (deep / (socket_name + ".stream")).is_socket())
+    assert request("status")["pid"] == daemon.pid
+    request("new", directory=str(fixture.config))
     wait_for(lambda: (fixture.config / "status.json").stat().st_size)
     assert json.loads((fixture.config / "status.json").read_text())["pid"] == daemon.pid
-    assert fixture.rpc("stop")["ok"]
+    assert request("stop")["ok"]
     daemon.wait(timeout=5)
 
 
