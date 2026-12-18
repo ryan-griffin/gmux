@@ -227,7 +227,10 @@ impl Daemon {
                         daemon: self.id,
                         id: tab.id,
                     },
-                    name: tab.name.clone(),
+                    name: match panes.as_slice() {
+                        [pane] if !tab.custom_name => pane.title.clone(),
+                        _ => tab.name.clone(),
+                    },
                     unread: ids.iter().any(|id| self.unread.contains_key(id)),
                     progress: gmux_protocol::progress::representative(
                         ids.iter()

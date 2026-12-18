@@ -137,8 +137,13 @@ with tempfile.TemporaryDirectory(prefix="gmux-execution-") as directory:
             client_socket.listen()
             client_socket.setblocking(False)
             cli("rename", "--tab", first["tab"], "Shared terminal")
+            cli("send", "--pane", pane, f"cd {shlex.quote(str(temp))}", "--enter")
+            wait_for(lambda: cli("list")["tabs"][0]["panes"][0]["title"] == temp.name)
             assert cli("list")["tabs"][0]["name"] == "Shared terminal"
             cli("reset-name", "--tab", first["tab"])
+            assert cli("list")["tabs"][0]["name"] == temp.name
+            cli("send", "--pane", pane, f"cd {shlex.quote(str(root))}", "--enter")
+            wait_for(lambda: cli("list")["tabs"][0]["name"] == root.name)
             disposable = cli("new", "--name", "Disposable")
             cli("close-tab", "--tab", disposable["tab"])
             assert len(cli("list")["tabs"]) == 1
