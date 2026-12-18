@@ -1321,13 +1321,10 @@ impl RemoteSession {
         let pane = self.id();
         self.connection.pastes.revoke(pane);
         let serial = self.connection.pastes.next()?;
-        self.connection.send(StreamRequest::pane(
-            pane,
-            StreamCommand::Scroll {
-                delta: 0,
-                bottom: true,
-            },
-        ))?;
+        self.command(StreamCommand::Scroll {
+            delta: 0,
+            bottom: true,
+        })?;
         let now = Instant::now();
         self.connection.send(StreamRequest::pane(
             pane,

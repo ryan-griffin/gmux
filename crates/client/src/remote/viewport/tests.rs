@@ -1974,6 +1974,24 @@ fn queue_backpressure_suspends_expired_scroll_deadlines_until_progress() {
 }
 
 #[test]
+fn desktop_paste_scrolls_to_bottom_after_the_latest_deferred_scroll() {
+    let (connection, mut receiver, _peer) = command_queue(8);
+    let (_manager, _sender, session) = manager_with(connection);
+    let mut session = session.borrow_mut();
+    session.viewport.scroll_cadence = Duration::from_secs(600);
+    session.scroll_to(10);
+    session.scroll_to(20);
+    assert_eq!(wire(receiver.try_recv().unwrap())["row"], 10);
+    assert!(receiver.try_recv().is_err());
+    session
+        .begin_clipboard_paste(gmux_protocol::clipboard::Destination::Clipboard, 1, vec![])
+        .unwrap();
+    assert_eq!(wire(receiver.try_recv().unwrap())["row"], 20);
+    assert_eq!(wire(receiver.try_recv().unwrap())["bottom"], true);
+    assert_eq!(wire(receiver.try_recv().unwrap())["method"], "user-paste");
+}
+
+#[test]
 fn commands_follow_the_latest_scroll_target_under_backpressure() {
     let (connection, mut receiver, _peer) = command_queue(2);
     let (mut manager, _sender, session) = manager_with(connection);

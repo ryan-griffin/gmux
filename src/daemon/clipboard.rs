@@ -277,6 +277,14 @@ impl Daemon {
             },
         );
     }
+    fn send_desktop_paste(&mut self, pane: u64, text: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        let session = self.sessions.get_mut(&pane).unwrap();
+        session.send(bytes)?;
+        if !text.is_empty() && session.acknowledge_program_status() {
+            self.metadata_changed.insert(pane);
+        }
+        Ok(())
+    }
     pub(super) fn desktop_paste_text(
         &mut self,
         frontend_id: u64,
@@ -313,7 +321,7 @@ impl Daemon {
         )?;
         if let Some(bytes) = bytes {
             self.clipboard.leases.remove(&pane);
-            session.send(&bytes)?;
+            self.send_desktop_paste(pane, &text, &bytes)?;
         } else {
             lease.state = PasteState::Confirm {
                 text,
@@ -437,7 +445,7 @@ impl Daemon {
                     && !session.mode(5522)
                 {
                     let bytes = session.paste(&text)?;
-                    session.send(&bytes)?;
+                    self.send_desktop_paste(pane, &text, &bytes)?;
                 }
             }
             StreamCommand::ClipboardReadResult { result } => {
