@@ -91,7 +91,16 @@ impl Ui {
     pub(super) fn search_changed(self: &Rc<Self>) {
         self.refresh_sidebar();
         if self.active.get().is_none() && self.sidebar_search.text().trim().is_empty() {
-            self.select_search_result();
+            let first = self
+                .tabs
+                .borrow()
+                .iter()
+                .find(|tab| self.tab_is_visible(tab))
+                .map(|tab| tab.id);
+            if let Some(id) = first {
+                self.refresh_tab_title(id);
+                self.show_tab(id, false);
+            }
         }
     }
     pub(super) fn select_search_result(self: &Rc<Self>) {
