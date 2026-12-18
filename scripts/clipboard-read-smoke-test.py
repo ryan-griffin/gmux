@@ -63,6 +63,11 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
                 def decide(serial, approve=True):
                     peer.send("user-paste-decision", serial=serial, approve=approve)
 
+                def status():
+                    return fixture.rpc("_metadata", pane=p.pane)["meta"]["program_status"]
+
+                p.write("\x1b]7501;state=done\x07")
+                wait_for(status)
                 paste(1, "cancel\r")
                 decide(1, False)
                 decide(1)
@@ -73,14 +78,20 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
                 decide(3)
                 peer.barrier(2)
                 assert not p.bytes() and not other.bytes()
+                assert status()
                 peer.pane = p.pane
                 decide(3)
                 decide(3)
+                wait_for(lambda: status() is None)
+                p.write("\x1b]7501;state=done\x07")
+                wait_for(status)
                 paste(4, "changed mode\r")
                 p.write("\x1b[?2004h\x1b]2;BRACKETED\x07")
                 wait_for(lambda: fixture.rpc("_metadata", pane=p.pane)["meta"]["title"] == "BRACKETED")
                 decide(4)
+                assert status()
                 paste(5, "one\ntwo", False)
+                wait_for(lambda: status() is None)
                 paste(6, "\x1b[201~")
                 decide(6, False)
                 peer.send("paste", text="done")
