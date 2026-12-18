@@ -59,19 +59,28 @@ struct Pty {
     eof: bool,
 }
 
+// If the OS refuses a new thread, dropping its closure still reaps the child.
+struct ReapChild(Box<dyn Child + Send + Sync>);
+
+impl Drop for ReapChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 impl Drop for Pty {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
+        if let Some(child) = self.child.take() {
             if let Some(fg) = self.master.process_group_leader().filter(|pid| *pid > 1) {
                 unsafe {
                     libc::kill(-fg, libc::SIGHUP);
                 }
             }
-            let thread = std::thread::spawn(move || {
-                let _ = child.kill();
-                let _ = child.wait();
-            });
-            if let Some(reapers) = &self.reapers {
+            let child = ReapChild(child);
+            if let Ok(thread) = std::thread::Builder::new().spawn(move || drop(child))
+                && let Some(reapers) = &self.reapers
+            {
                 let mut threads = reapers.0.borrow_mut();
                 threads.retain(|thread| !thread.is_finished());
                 threads.push(thread);
