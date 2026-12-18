@@ -272,6 +272,26 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
         client_state = json.loads((fixture.config / "clients/gtk/state.json").read_text())
         assert client_state["catalog"]["workspaces"][0]["name"] == "Renamed workspace"
 
+    with scenario("a directory-only CLI edit preserves a concurrent workspace rename"):
+        with lock_path.open("w") as lock, ThreadPoolExecutor(max_workers=1) as pool:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                rename = pool.submit(fixture.rpc, "workspace-edit", window=first, workspace=kept, name="Changed")
+                wait_for(lambda: any("lock" in w.read_text() for w in Path(f"/proc/{app.pid}/task").glob("*/wchan")))
+                edit = fixture.start(cargo_binary("gmux-gtk"), "workspace", "edit", str(kept),
+                                     "--directory", str(root), stdout=log, stderr=log)
+                assert_stays(lambda: edit.poll() is None and not rename.done(), .2,
+                             message="Both workspace edits should wait for the lock")
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            rename.result(timeout=12)
+            assert edit.wait(timeout=12) == 0
+        for window in (first, second):
+            def merged():
+                saved = state(window)["workspaces"][0]
+                return saved["name"] == "Changed" and saved["directories"].get(pane_reference["daemon"]) == directory_value(root)
+            wait_for(merged)
+
     with scenario("batched daemon changes keep tab order consistent in every window"):
         batch = [fixture.rpc("_command", command=dict(method="new", name=name, directory=str(root)))["result"]
                  for name in ("Batch one", "Batch two")]
