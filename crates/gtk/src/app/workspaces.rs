@@ -88,6 +88,12 @@ impl Ui {
             "No Tabs"
         });
     }
+    pub(super) fn search_changed(self: &Rc<Self>) {
+        self.refresh_sidebar();
+        if self.active.get().is_none() && self.sidebar_search.text().trim().is_empty() {
+            self.select_search_result();
+        }
+    }
     pub(super) fn select_search_result(self: &Rc<Self>) {
         let id = {
             let tabs = self.tabs.borrow();
