@@ -336,6 +336,7 @@ pub(super) struct Frontend {
     pub(super) binary_deadline: Option<Instant>,
     pub(super) state_revision: Option<u64>,
     pub(super) focused: bool,
+    last_focus: u64,
     window_visible: bool,
     frame_interval: Duration,
     next_frame: Instant,
@@ -483,6 +484,7 @@ impl Frontend {
             binary_deadline: None,
             state_revision: None,
             focused: false,
+            last_focus: 0,
             window_visible: false,
             frame_interval: transport::DEFAULT_FRAME_INTERVAL,
             next_frame: Instant::now(),
@@ -750,10 +752,10 @@ fn pane_viewers<'a>(
             continue;
         };
         viewers.visible |= frontend.window_visible;
-        // Without a focused subscriber, keep a stable owner to avoid contention.
+        // Focus in an unrelated window must not change this pane’s size.
         if view.size.is_some()
             && viewers.size_owner.is_none_or(|(other_id, other)| {
-                (!frontend.focused, id) < (!other.focused, other_id)
+                (frontend.last_focus, other_id) > (other.last_focus, id)
             })
         {
             viewers.size_owner = Some((id, frontend));
@@ -1010,6 +1012,8 @@ impl Daemon {
         if let StreamCommand::Focused { active } = command {
             // Keep the last focused client as size owner while another app has focus.
             if active {
+                self.focus_serial += 1;
+                frontend.last_focus = self.focus_serial;
                 frontend.focused = true;
                 for other in self.frontends.values_mut() {
                     other.focused = false;
@@ -3245,7 +3249,7 @@ mod tests {
             requested_size(1, [(2, &second), (1, &first)].into_iter()),
             Some(first_size)
         );
-        second.focused = true;
+        second.last_focus = 1;
         let stored = HashMap::from([(1, first)]);
         assert_eq!(
             requested_size(
@@ -3274,7 +3278,7 @@ mod tests {
     fn size_selection_skips_unsized_hidden_and_unattached_clients() {
         let size = (70, 20, 10, 20, 700, 400);
         let (mut focused, _focused_peer) = client(size);
-        focused.focused = true;
+        focused.last_focus = 1;
         focused.panes.get_mut(&1).unwrap().size = None;
         let (mut fallback, _fallback_peer) = client(size);
         assert_eq!(
