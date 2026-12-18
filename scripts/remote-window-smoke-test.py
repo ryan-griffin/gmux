@@ -13,7 +13,7 @@ import subprocess
 import time
 
 from cargo_test_support import cargo_binary
-from test_support import AppFixture, create_tab_when_connected, directory_value, scenario, wait_for
+from test_support import AppFixture, create_tab_when_connected, directory_value, rpc, scenario, wait_for
 from wayland_test_support import ensure_wayland_session, WaylandInput
 
 ensure_wayland_session()
@@ -231,10 +231,23 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
     assert created["panes"][0]["directory"]==str(remote_home/"project")
     command(receiver,"close-tab","--connection","renamed","--tab",created["id"])
     wait_for(lambda:len(receiver.rpc("list")["tabs"])==2)
-    receiver.rpc("connection-remove", connection="renamed")
-    wait_for(lambda: [t["connection"] for t in receiver.rpc("list")["tabs"]] == ["other"])
+    with scenario("removing an offline connection frees pending directory launch slots"):
+        command(server, "connection", "edit", "local", "--remote-access", "false")
+        wait_for(lambda: any(t["connection"] == "renamed" and not t["connected"]
+                             for t in receiver.rpc("list")["tabs"]))
+        ui_socket = receiver.env["GMUX_SOCKET"] + ".ui"
+        for _ in range(128):
+            rpc(ui_socket, "launch", directory="~/project")
+        assert "queue is full" in command(receiver, "--directory", "~/project", check=False)
+        receiver.rpc("connection-remove", connection="renamed")
+        wait_for(lambda: [t["connection"] for t in receiver.rpc("list")["tabs"]] == ["other"])
+        rpc(ui_socket, "launch", directory="/tmp")
+        wait_for(lambda: len(other.rpc("list")["tabs"]) == 2)
+        launched = next(t for t in other.rpc("list")["tabs"] if t["id"] != second["tab"])
+        other.rpc("close-tab", tab=launched["id"])
     receiver.rpc("connection-remove", connection="other")
     wait_for(lambda: receiver.rpc("list")["tabs"] == [])
+    assert "No connection is selected" in command(receiver, "--directory", "/tmp", check=False)
     receiver.rpc("workspace-add", name="Offline organization")
     assert len(receiver.rpc("list")["workspaces"]) == 2
     assert app.poll() is None

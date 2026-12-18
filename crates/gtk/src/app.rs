@@ -295,7 +295,7 @@ impl Windows {
             None => self.create(None, connection)?,
         };
         if let Some(directory) = directory {
-            ui.queue_directory(directory, directory_base);
+            ui.queue_directory(directory, directory_base)?;
         }
         ui.window.present();
         Ok(ui)

@@ -554,7 +554,7 @@ impl Ui {
         *ui.update_source.borrow_mut() = Some(source);
         ui.sessions.borrow_mut().connect_remotes();
         if let Some(directory) = directory {
-            ui.queue_directory(directory, None);
+            ui.queue_directory(directory, None)?;
         }
         Ok(ui)
     }
@@ -565,6 +565,7 @@ impl Ui {
     ) {
         let ui = self;
         let replies = ui.backend.replies();
+        let received_replies = !replies.is_empty();
         for (id, result) in replies {
             let callback = ui.pending.borrow_mut().remove(&id);
             if let Some(callback) = callback {
@@ -686,7 +687,9 @@ impl Ui {
         {
             ui.message(&error.to_string());
         }
-        ui.open_ready_directories();
+        if status_changed || received_replies {
+            ui.open_ready_directories();
+        }
         if ui.search.is_search_mode() {
             ui.update_search_count();
         }
@@ -793,13 +796,26 @@ impl Ui {
         self: &Rc<Self>,
         directory: PathBuf,
         directory_base: Option<PathBuf>,
-    ) {
-        self.directory_launches.borrow_mut().push(DirectoryLaunch {
-            destination: self.sessions.borrow().default_daemon(),
+    ) -> anyhow::Result<()> {
+        const MAX_PENDING_LAUNCHES: usize = 128;
+        let destination = self.sessions.borrow().default_daemon();
+        anyhow::ensure!(
+            destination.is_some() || self.settings.borrow().local_daemon_enabled,
+            "No connection is selected"
+        );
+        let mut launches = self.directory_launches.borrow_mut();
+        anyhow::ensure!(
+            launches.len() < MAX_PENDING_LAUNCHES,
+            "Directory launch queue is full"
+        );
+        launches.push(DirectoryLaunch {
+            destination,
             directory,
             directory_base,
         });
+        drop(launches);
         self.open_ready_directories();
+        Ok(())
     }
 
     fn open_ready_directories(self: &Rc<Self>) {
@@ -808,6 +824,13 @@ impl Ui {
             return;
         }
         let sessions = self.sessions.borrow();
+        let local_enabled = self.settings.borrow().local_daemon_enabled;
+        let before = launches.len();
+        launches.retain(|launch| match launch.destination {
+            Some(id) => sessions.has_connection(id),
+            None => local_enabled,
+        });
+        let cancelled = launches.len() < before;
         let ready: Vec<_> = launches
             .extract_if(.., |launch| {
                 launch.destination = launch.destination.or(sessions.local_daemon());
@@ -817,6 +840,9 @@ impl Ui {
             .collect();
         drop(sessions);
         drop(launches);
+        if cancelled {
+            self.message("Cancelled pending directory launches for a removed connection");
+        }
         for launch in ready {
             self.command_on(
                 Command::New {
