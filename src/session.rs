@@ -44,9 +44,11 @@ pub(crate) struct Reapers(RefCell<Vec<std::thread::JoinHandle<()>>>);
 
 impl Drop for Reapers {
     fn drop(&mut self) {
-        // Let pending SIGHUP grace periods finish before daemon exit.
-        for thread in self.0.get_mut().drain(..) {
-            let _ = thread.join();
+        // Allow the 200 ms SIGHUP grace period, even if another child is stuck in wait().
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let threads = self.0.get_mut();
+        while threads.iter().any(|thread| !thread.is_finished()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 }
@@ -1538,6 +1540,17 @@ mod tests {
             (91, 37)
         );
         assert_eq!(session.engine.cells.len(), 91 * 37);
+    }
+
+    #[test]
+    fn shutdown_detaches_a_stalled_reaper() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let reapers = Reapers::default();
+        reapers.0.borrow_mut().push(std::thread::spawn(move || {
+            let _ = blocked.recv_timeout(Duration::from_secs(5));
+        }));
+        drop(reapers);
+        release.send(()).unwrap();
     }
 
     #[test]
