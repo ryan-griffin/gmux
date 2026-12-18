@@ -90,31 +90,26 @@ impl Ui {
     }
     pub(super) fn search_changed(self: &Rc<Self>) {
         self.refresh_sidebar();
-        if self.active.get().is_none() && self.sidebar_search.text().trim().is_empty() {
-            let first = self
-                .tabs
-                .borrow()
-                .iter()
-                .find(|tab| self.tab_is_visible(tab))
-                .map(|tab| tab.id);
-            if let Some(id) = first {
-                self.refresh_tab_title(id);
-                self.show_tab(id, false);
-            }
+        if self.active.get().is_none()
+            && self.sidebar_search.text().trim().is_empty()
+            && let Some(id) = self.visible_selection()
+        {
+            self.refresh_tab_title(id);
+            self.show_tab(id, false);
         }
     }
     pub(super) fn select_search_result(self: &Rc<Self>) {
-        let id = {
-            let tabs = self.tabs.borrow();
-            tabs.iter()
-                .filter(|tab| self.tab_is_visible(tab))
-                .find(|tab| Some(tab.id) == self.active.get())
-                .or_else(|| tabs.iter().find(|tab| self.tab_is_visible(tab)))
-                .map(|tab| tab.id)
-        };
-        if let Some(id) = id {
+        if let Some(id) = self.visible_selection() {
             self.switch(id);
         }
+    }
+    fn visible_selection(&self) -> Option<TabRef> {
+        let tabs = self.tabs.borrow();
+        tabs.iter()
+            .filter(|tab| Some(tab.id) == self.active.get())
+            .find(|tab| self.tab_is_visible(tab))
+            .or_else(|| tabs.iter().find(|tab| self.tab_is_visible(tab)))
+            .map(|tab| tab.id)
     }
     pub(super) fn selected_workspace(&self) -> Option<u64> {
         match self.filter.get() {
@@ -227,15 +222,7 @@ impl Ui {
     pub(super) fn set_filter(self: &Rc<Self>, filter: TabFilter) {
         self.navigated();
         self.apply_filter(filter);
-        let selected = {
-            let tabs = self.tabs.borrow();
-            tabs.iter()
-                .filter(|tab| self.tab_is_visible(tab))
-                .find(|tab| Some(tab.id) == self.active.get())
-                .or_else(|| tabs.iter().find(|tab| self.tab_is_visible(tab)))
-                .map(|tab| tab.id)
-        };
-        if let Some(id) = selected {
+        if let Some(id) = self.visible_selection() {
             self.switch(id);
         } else {
             self.show_empty();
