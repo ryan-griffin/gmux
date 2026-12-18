@@ -238,7 +238,8 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
         ui_socket = receiver.env["GMUX_SOCKET"] + ".ui"
         for _ in range(128):
             rpc(ui_socket, "launch", directory="~/project")
-        assert "queue is full" in command(receiver, "--directory", "~/project", check=False)
+        assert "queue is full" in command(receiver, "--connection", "other", "--directory", "~/project", check=False)
+        assert receiver.rpc("list")["daemon"] == original["daemon"]
         receiver.rpc("connection-remove", connection="renamed")
         wait_for(lambda: [t["connection"] for t in receiver.rpc("list")["tabs"]] == ["other"])
         rpc(ui_socket, "launch", directory="/tmp")

@@ -554,7 +554,7 @@ impl Ui {
         *ui.update_source.borrow_mut() = Some(source);
         ui.sessions.borrow_mut().connect_remotes();
         if let Some(directory) = directory {
-            ui.queue_directory(directory, None)?;
+            ui.queue_directory(None, directory, None)?;
         }
         Ok(ui)
     }
@@ -794,19 +794,30 @@ impl Ui {
     }
     pub(super) fn queue_directory(
         self: &Rc<Self>,
+        connection: Option<String>,
         directory: PathBuf,
         directory_base: Option<PathBuf>,
     ) -> anyhow::Result<()> {
         const MAX_PENDING_LAUNCHES: usize = 128;
-        let destination = self.sessions.borrow().default_daemon();
-        anyhow::ensure!(
-            destination.is_some() || self.settings.borrow().local_daemon_enabled,
-            "No connection is selected"
-        );
         let mut launches = self.directory_launches.borrow_mut();
         anyhow::ensure!(
             launches.len() < MAX_PENDING_LAUNCHES,
             "Directory launch queue is full"
+        );
+        let destination = {
+            let mut sessions = self.sessions.borrow_mut();
+            if let Some(name) = connection {
+                anyhow::ensure!(
+                    name != "local" || self.settings.borrow().local_daemon_enabled,
+                    "Local execution is not enabled"
+                );
+                sessions.select_default(name)?;
+            }
+            sessions.default_daemon()
+        };
+        anyhow::ensure!(
+            destination.is_some() || self.settings.borrow().local_daemon_enabled,
+            "No connection is selected"
         );
         launches.push(DirectoryLaunch {
             destination,
