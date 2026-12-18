@@ -39,15 +39,53 @@ struct TerminalGeometry {
     cell_subpixels: Option<[u32; 2]>,
 }
 
+struct ClosingChild {
+    child: Box<dyn Child + Send + Sync>,
+    kill_at: Option<Instant>,
+}
+
 #[derive(Default)]
-pub(crate) struct Reapers(RefCell<Vec<std::thread::JoinHandle<()>>>);
+pub(crate) struct Reapers(RefCell<Vec<ClosingChild>>);
+
+impl Reapers {
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.0
+            .borrow()
+            .iter()
+            .filter_map(|child| child.kill_at)
+            .min()
+    }
+
+    pub(crate) fn reap(&self, now: Instant) {
+        self.0.borrow_mut().retain_mut(|pending| {
+            match pending.child.try_wait() {
+                Ok(Some(_)) => return false,
+                Err(error) => return error.kind() == std::io::ErrorKind::Interrupted,
+                Ok(None) => {}
+            }
+            if pending.kill_at.is_some_and(|deadline| now >= deadline) {
+                if let Some(pid) = pending.child.process_id() {
+                    unsafe {
+                        libc::kill(pid as i32, libc::SIGKILL);
+                    }
+                }
+                pending.kill_at = None;
+            }
+            true
+        });
+    }
+}
 
 impl Drop for Reapers {
     fn drop(&mut self) {
-        // Allow the 200 ms SIGHUP grace period, even if another child is stuck in wait().
+        // The event loop has stopped. Share one shutdown deadline across all panes.
         let deadline = Instant::now() + Duration::from_millis(500);
-        let threads = self.0.get_mut();
-        while threads.iter().any(|thread| !thread.is_finished()) && Instant::now() < deadline {
+        while !self.0.get_mut().is_empty() {
+            let now = Instant::now();
+            self.reap(now);
+            if now >= deadline || self.0.get_mut().is_empty() {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -61,16 +99,6 @@ struct Pty {
     eof: bool,
 }
 
-// If the OS refuses a new thread, dropping its closure still reaps the child.
-struct ReapChild(Box<dyn Child + Send + Sync>);
-
-impl Drop for ReapChild {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 impl Drop for Pty {
     fn drop(&mut self) {
         if let Some(child) = self.child.take() {
@@ -79,14 +107,16 @@ impl Drop for Pty {
                     libc::kill(-fg, libc::SIGHUP);
                 }
             }
-            let child = ReapChild(child);
-            if let Ok(thread) = std::thread::Builder::new().spawn(move || drop(child))
-                && let Some(reapers) = &self.reapers
-            {
-                let mut threads = reapers.0.borrow_mut();
-                threads.retain(|thread| !thread.is_finished());
-                threads.push(thread);
+            if let Some(pid) = child.process_id() {
+                unsafe {
+                    libc::kill(pid as i32, libc::SIGHUP);
+                }
             }
+            let reapers = self.reapers.take().unwrap_or_default();
+            reapers.0.borrow_mut().push(ClosingChild {
+                child,
+                kill_at: Some(Instant::now() + Duration::from_millis(200)),
+            });
         }
     }
 }
@@ -1543,17 +1573,6 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_detaches_a_stalled_reaper() {
-        let (release, blocked) = std::sync::mpsc::channel::<()>();
-        let reapers = Reapers::default();
-        reapers.0.borrow_mut().push(std::thread::spawn(move || {
-            let _ = blocked.recv_timeout(Duration::from_secs(5));
-        }));
-        drop(reapers);
-        release.send(()).unwrap();
-    }
-
-    #[test]
     fn dropping_session_terminates_its_process() {
         let directory = TestDirectory::new();
         let script = "trap '' HUP; printf '\\033]9;ready\\007'; exec sleep 15";
@@ -1563,7 +1582,11 @@ mod tests {
         wait_for(|| notification(&mut session, "ready"));
         let pid = session.pid.unwrap();
         drop(session);
-        assert_eq!(reapers.0.borrow().len(), 1);
+        let deadline = reapers.deadline().unwrap();
+        reapers.reap(deadline - Duration::from_millis(1));
+        assert_eq!(reapers.deadline(), Some(deadline));
+        reapers.reap(deadline);
+        assert!(reapers.deadline().is_none());
         drop(reapers);
         assert!(!Path::new(&format!("/proc/{pid}")).exists());
     }
