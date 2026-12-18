@@ -152,8 +152,10 @@ pub fn run() -> anyhow::Result<()> {
             .values()
             .filter_map(TerminalSession::compression_deadline)
             .min();
+        let reaper_deadline = daemon.reapers.deadline();
         let mut deadline = quit_at;
         for next in [
+            reaper_deadline,
             daemon.clipboard_deadline(),
             daemon
                 .frontends
@@ -269,6 +271,10 @@ pub fn run() -> anyhow::Result<()> {
                     daemon.quitting = true;
                 }
             }
+        }
+        let now = Instant::now();
+        if child_event || reaper_deadline.is_some_and(|at| now >= at) {
+            daemon.reapers.reap(now);
         }
         let input_cost = profile::scope(profile::Stage::Input, frontend_indices.len());
         for &(id, index) in &frontend_indices {
