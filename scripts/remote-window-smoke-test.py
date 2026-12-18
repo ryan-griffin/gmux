@@ -793,6 +793,27 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         wait_for(lambda: tab(identities[1], added["tab"])["connected"])
         assert b.rpc("_state")["execution"] == before
 
+    with scenario("queued directory launches retain their destination across default changes"):
+        remote_access["enabled"] = False
+        b.rpc("connection-edit", connection="local", remote_access=remote_access)
+        wait_for(lambda: not tab(identities[1], added["tab"])["connected"])
+        original = {t["id"] for t in b.rpc("list")["tabs"]}
+        local_before = a.rpc("_state", client=False)["execution"]
+        for path in (b.path, b.path.parent):
+            launcher = a.start(cli, "--connection", "server", "--directory", str(path), stdout=log, stderr=log)
+            assert launcher.wait(timeout=8) == 0
+        launcher = a.start(cli, "--connection", "local", stdout=log, stderr=log)
+        assert launcher.wait(timeout=8) == 0
+        remote_access["enabled"] = True
+        b.rpc("connection-edit", connection="local", remote_access=remote_access)
+        def launched():
+            return [t for t in b.rpc("list")["tabs"] if t["id"] not in original]
+        wait_for(lambda: len(launched()) == 2)
+        assert {t["panes"][0]["directory"] for t in launched()} == {str(b.path), str(b.path.parent)}
+        assert a.rpc("_state", client=False)["execution"] == local_before
+        for t in launched():
+            b.rpc("close-tab", tab=t["id"])
+
     with scenario("offline startup automatically reconnects every window and preserves organization"):
         original_times = {t["id"]: t["created_at"] for t in b.rpc("list")["tabs"]}
         b.rpc("stop")

@@ -80,6 +80,13 @@ impl Drop for Tab {
         self.menu.unparent();
     }
 }
+struct DirectoryLaunch {
+    // The local daemon has no identity until startup completes.
+    destination: Option<model::DaemonId>,
+    directory: PathBuf,
+    directory_base: Option<PathBuf>,
+}
+
 pub struct Ui {
     app: adw::Application,
     window: adw::ApplicationWindow,
@@ -111,7 +118,7 @@ pub struct Ui {
     workspace_menu_items: RefCell<Option<Vec<(u64, String)>>>,
     empty: adw::StatusPage,
     empty_actions: gtk::Stack,
-    initial_directory: RefCell<Option<(PathBuf, Option<PathBuf>)>>,
+    directory_launches: RefCell<Vec<DirectoryLaunch>>,
     search: gtk::SearchBar,
     search_field: FindField,
     search_entry: gtk::Text,
@@ -288,8 +295,7 @@ impl Windows {
             None => self.create(None, connection)?,
         };
         if let Some(directory) = directory {
-            *ui.initial_directory.borrow_mut() = Some((directory, directory_base));
-            ui.open_initial_directory();
+            ui.queue_directory(directory, directory_base);
         }
         ui.window.present();
         Ok(ui)
