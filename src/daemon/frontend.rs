@@ -1268,7 +1268,7 @@ impl Daemon {
                 action,
                 text,
             } => {
-                let bytes = session.key(&name, layout, mods, action, &text);
+                let bytes = session.key(&name, layout, mods, action, &text)?;
                 if !bytes.is_empty() {
                     if action != KeyAction::Release {
                         session.with_view(view, |active| active.scroll(0, true))?;

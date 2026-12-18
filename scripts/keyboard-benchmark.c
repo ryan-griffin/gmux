@@ -70,7 +70,10 @@ int main(int argc, char **argv) {
 #ifdef GMUX_KEYBOARD_BASELINE
             bytes += encode(engine, "A", 65, 1, action, text, strlen(text), out, sizeof(out));
 #else
-            bytes += encode(engine, "A", 30, 97, 1, 1, action, text, strlen(text), out, sizeof(out));
+            size_t written;
+            int result = encode(engine, "A", 30, 97, 1, 1, action, text, strlen(text), out, sizeof(out), &written);
+            if (result || written > sizeof(out)) return 1;
+            bytes += written;
 #endif
         }
         wall = seconds(CLOCK_MONOTONIC) - wall;

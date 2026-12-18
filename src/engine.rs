@@ -1537,38 +1537,51 @@ impl Engine {
     pub fn take_directory_update(&mut self) -> bool {
         std::mem::take(&mut self.events.directory_changed)
     }
-    pub fn key(
+    pub fn encode_key(
         &mut self,
         name: &str,
         layout: KeyLayout,
         mods: u16,
         action: KeyAction,
         text: &str,
-    ) -> Vec<u8> {
-        let Ok(name) = CString::new(name) else {
-            return vec![];
+    ) -> anyhow::Result<Vec<u8>> {
+        let name = CString::new(name)?;
+        let encode = |out: &mut [u8]| -> anyhow::Result<usize> {
+            let mut written = 0;
+            let result = unsafe {
+                gmux_engine_key(
+                    self.raw.as_ptr(),
+                    name.as_ptr(),
+                    layout.physical,
+                    layout.unshifted,
+                    layout.consumed_mods,
+                    mods,
+                    match action {
+                        KeyAction::Press => GMUX_KEY_ACTION_PRESS,
+                        KeyAction::Repeat => GMUX_KEY_ACTION_REPEAT,
+                        KeyAction::Release => GMUX_KEY_ACTION_RELEASE,
+                    } as u8,
+                    text.as_ptr().cast(),
+                    text.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut written,
+                )
+            };
+            anyhow::ensure!(result == 0, "Ghostty key encoding failed ({result})");
+            Ok(written)
         };
-        let mut out = [0; 1024];
-        let len = unsafe {
-            gmux_engine_key(
-                self.raw.as_ptr(),
-                name.as_ptr(),
-                layout.physical,
-                layout.unshifted,
-                layout.consumed_mods,
-                mods,
-                match action {
-                    KeyAction::Press => GMUX_KEY_ACTION_PRESS,
-                    KeyAction::Repeat => GMUX_KEY_ACTION_REPEAT,
-                    KeyAction::Release => GMUX_KEY_ACTION_RELEASE,
-                } as u8,
-                text.as_ptr().cast(),
-                text.len(),
-                out.as_mut_ptr(),
-                out.len(),
-            )
-        };
-        out[..len].to_vec()
+        let mut short = [0; 64];
+        let len = encode(&mut short)?;
+        if len <= short.len() {
+            return Ok(short[..len].to_vec());
+        }
+        let mut bytes = vec![0; len];
+        anyhow::ensure!(
+            encode(&mut bytes)? == len,
+            "Ghostty key encoding length changed"
+        );
+        Ok(bytes)
     }
     pub fn text(&mut self) -> anyhow::Result<String> {
         self.snapshot()?;
@@ -1788,6 +1801,19 @@ mod tests {
         }
     }
     use super::*;
+
+    impl Engine {
+        fn key(
+            &mut self,
+            name: &str,
+            layout: KeyLayout,
+            mods: u16,
+            action: KeyAction,
+            text: &str,
+        ) -> Vec<u8> {
+            self.encode_key(name, layout, mods, action, text).unwrap()
+        }
+    }
 
     fn finish_compression(engine: &mut Engine) -> CompressionResult {
         for _ in 0..4096 {
@@ -3822,6 +3848,16 @@ mod tests {
         assert!(e.take_directory_update());
         assert_eq!(e.metadata(true), "");
     }
+    #[test]
+    fn long_text_commits_reach_the_terminal_intact() {
+        let mut engine = Engine::new().unwrap();
+        let text = "漢".repeat(342);
+        assert_eq!(
+            engine.key("", KeyLayout::default(), 0, KeyAction::Press, &text),
+            text.as_bytes()
+        );
+    }
+
     #[test]
     fn keys_respect_terminal_modes() {
         let mut e = Engine::new().unwrap();
