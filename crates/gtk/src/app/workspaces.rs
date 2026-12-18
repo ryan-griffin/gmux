@@ -412,7 +412,7 @@ impl Ui {
             .unwrap_or_default();
         let name = adw::EntryRow::builder()
             .title("Name")
-            .text(initial_name)
+            .text(&initial_name)
             .activates_default(true)
             .build();
         group.add(&name);
@@ -608,11 +608,19 @@ impl Ui {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            let mut directories = initial_directories.clone();
+            let mut directories = std::collections::BTreeMap::new();
             for (machine, path) in &fields {
                 let path = path.borrow();
+                if id.is_some()
+                    && initial_directories
+                        .get(machine)
+                        .map_or(Path::new("~"), PathBuf::as_path)
+                        == path.as_path()
+                {
+                    continue;
+                }
                 if *path == std::path::Path::new("~") {
-                    directories.remove(machine);
+                    directories.insert(*machine, path.clone());
                 } else {
                     let path = if Some(*machine) == local {
                         match std::path::absolute(gmux_platform::unix::paths::expand_home(&path)) {
@@ -631,9 +639,10 @@ impl Ui {
             let command = if let Some(id) = id {
                 Command::WorkspaceEdit {
                     workspace: id,
-                    name: name.text().to_string(),
+                    name: (name.text().as_str() != initial_name).then(|| name.text().to_string()),
                     directory: None,
-                    directories: Some(directories),
+                    directories: None,
+                    directory_updates: directories,
                 }
             } else {
                 Command::WorkspaceAdd {

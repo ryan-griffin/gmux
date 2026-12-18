@@ -259,8 +259,11 @@ impl Store {
                 name,
                 directory,
                 directories,
+                directory_updates,
             } => {
-                let name = state.catalog.validate_name(&name, Some(workspace))?;
+                let name = name
+                    .map(|name| state.catalog.validate_name(&name, Some(workspace)))
+                    .transpose()?;
                 let definition = state
                     .catalog
                     .workspaces
@@ -268,6 +271,7 @@ impl Store {
                     .find(|w| w.id == workspace)
                     .ok_or_else(|| anyhow::anyhow!("Workspace no longer exists"))?;
                 let mut directories = directories.unwrap_or_else(|| definition.directories.clone());
+                directories.extend(directory_updates);
                 if let Some(directory) = directory {
                     directories.insert(
                         local.ok_or_else(|| {
@@ -279,7 +283,9 @@ impl Store {
                     );
                 }
                 validate_directories(local, &mut directories)?;
-                definition.name = name;
+                if let Some(name) = name {
+                    definition.name = name;
+                }
                 definition.directories = directories;
                 Ok(CommandOutput::Workspace { workspace })
             }
@@ -572,9 +578,10 @@ mod tests {
                 f.local,
                 Command::WorkspaceEdit {
                     workspace,
-                    name: "Project".into(),
+                    name: None,
                     directory: None,
-                    directories: Some(directories.clone()),
+                    directories: None,
+                    directory_updates: directories.clone(),
                 },
             )
             .unwrap();
@@ -608,9 +615,10 @@ mod tests {
                     f.local,
                     Command::WorkspaceEdit {
                         workspace,
-                        name: "Invalid".into(),
+                        name: Some("Invalid".into()),
                         directory: None,
-                        directories: Some(invalid)
+                        directories: Some(invalid),
+                        directory_updates: Default::default()
                     }
                 )
                 .is_err()
@@ -620,24 +628,24 @@ mod tests {
             f.store.snapshot().0.catalog.workspaces[0].directories,
             directories
         );
-        let mut reset = directories;
-        reset.insert(f.remote, PathBuf::from("~"));
+        let reset = BTreeMap::from([(f.remote, PathBuf::from("~"))]);
         f.store
             .command(
                 f.local,
                 Command::WorkspaceEdit {
                     workspace,
-                    name: "Project".into(),
+                    name: None,
                     directory: None,
-                    directories: Some(reset),
+                    directories: None,
+                    directory_updates: reset,
                 },
             )
             .unwrap();
-        assert!(
-            !f.store.snapshot().0.catalog.workspaces[0]
-                .directories
-                .contains_key(&f.remote)
-        );
+        let state = f.store.snapshot().0;
+        let saved = &state.catalog.workspaces[0];
+        assert_eq!(saved.name, "Project");
+        assert_eq!(saved.directories.get(&f.local), directories.get(&f.local));
+        assert!(!saved.directories.contains_key(&f.remote));
     }
 
     #[test]

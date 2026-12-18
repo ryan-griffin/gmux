@@ -39,11 +39,17 @@ pub enum Command<P = PaneRef, T = TabRef> {
     },
     WorkspaceEdit {
         workspace: u64,
-        name: String,
+        name: Option<String>,
         #[serde(default, with = "directory::optional")]
         directory: Option<PathBuf>,
         #[serde(default, with = "workspace_directories::optional")]
         directories: Option<BTreeMap<DaemonId, PathBuf>>,
+        #[serde(
+            default,
+            with = "workspace_directories",
+            skip_serializing_if = "BTreeMap::is_empty"
+        )]
+        directory_updates: BTreeMap<DaemonId, PathBuf>,
     },
     WorkspaceRemove {
         workspace: u64,
@@ -413,11 +419,13 @@ impl<P, T> Command<P, T> {
                 name,
                 directory,
                 directories,
+                directory_updates,
             } => Command::WorkspaceEdit {
                 workspace,
                 name,
                 directory,
                 directories,
+                directory_updates,
             },
             Self::WorkspaceRemove { workspace } => Command::WorkspaceRemove { workspace },
             Self::Move {
