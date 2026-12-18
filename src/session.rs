@@ -502,6 +502,13 @@ impl TerminalSession {
     pub(crate) fn kitty_media_deadline(&self) -> Option<Instant> {
         self.kitty_media.as_ref().map(|media| media.deadline)
     }
+    fn queue_media_reply(&mut self) {
+        // Only one transfer can be outstanding. Its reply belongs to the last
+        // feed, even if that feed already filled the input queue.
+        if let Some(pty) = &mut self.pty {
+            pty.pending.get_mut().extend(self.engine.drain_replies(0));
+        }
+    }
     fn output_paused(&self) -> bool {
         self.kitty_media.is_some()
             || self.read_pending() != 0
@@ -634,6 +641,7 @@ impl TerminalSession {
             .is_some_and(|media| media.ready() || Instant::now() >= media.deadline)
         {
             self.kitty_media.take().unwrap().finish(&mut self.engine);
+            self.queue_media_reply();
             update.changed = true;
         }
         if !self.output_paused() {
@@ -986,7 +994,7 @@ impl TerminalSession {
         self.engine.clear_screen()?;
         if let Some(media) = self.kitty_media.take() {
             media.cancel(&mut self.engine);
-            self.read_yielded |= self.engine.reply_bytes() != 0;
+            self.queue_media_reply();
         }
         Ok(())
     }
@@ -1498,6 +1506,39 @@ mod tests {
         wait_for(|| notification(&mut session, "written"));
         let pending = session.pty.as_mut().unwrap().pending.get_mut();
         assert!(pending.make_contiguous().ends_with(b"\x1b[1;1R"));
+    }
+
+    #[test]
+    fn stalled_reader_keeps_the_pending_kitty_completion() {
+        let directory = TestDirectory::new();
+        let mut session = start(
+            1,
+            &directory.0,
+            r"stty raw -echo; printf '\033]9;ready\007'; exec sleep 5",
+        );
+        wait_for(|| notification(&mut session, "ready"));
+        session
+            .engine
+            .enable_local_graphics_transfers(&directory.0)
+            .unwrap();
+        // A query for a directory (/tmp) returns a deterministic transfer error.
+        session
+            .engine
+            .feed(b"\x1b_Ga=q,i=43,f=32,s=1,v=1,t=f;L3RtcA==\x1b\\");
+        let loader =
+            kitty_media::Loader::new(gmux_platform::unix::ipc::Wake::new().unwrap()).unwrap();
+        queue_kitty_media(&mut session.engine, &mut session.kitty_media, Some(&loader));
+        wait_for(|| session.kitty_media.as_ref().unwrap().ready());
+        let pending = session.pty.as_mut().unwrap().pending.get_mut();
+        pending.resize(INPUT_HIGH_WATER + 64 * 1024, b'x');
+        assert!(session.poll().error.is_none());
+        let pending = session.pty.as_mut().unwrap().pending.get_mut();
+        assert!(pending.len() >= INPUT_HIGH_WATER);
+        let bytes = pending.make_contiguous();
+        let tail = &bytes[bytes.len() - 256..];
+        let response = &tail[tail.iter().position(|&b| b == 27).unwrap()..];
+        assert!(response.starts_with(b"\x1b_Gi=43;E"));
+        assert!(response.ends_with(b"\x1b\\"));
     }
 
     #[test]
