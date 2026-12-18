@@ -940,6 +940,7 @@ impl Daemon {
         frontend: &mut Frontend,
         request: StreamRequest,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.quitting, "Daemon is shutting down");
         let StreamRequest { pane, command } = request;
         match command {
             StreamCommand::Attach {

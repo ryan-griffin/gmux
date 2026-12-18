@@ -320,4 +320,12 @@ with AppFixture(env={"DISPLAY": "", "WAYLAND_DISPLAY": ""}) as fixture, AppFixtu
         _, error = launch(fixture, status=1, background=False)
         assert "remote-access.json" in error, error
 
+with AppFixture() as fixture, scenario("shutdown rejects subsequent terminal input"):
+    daemon = fixture.start(binary, "serve")
+    wait_for(lambda: fixture.rpc("status")["pid"] == daemon.pid)
+    pane = fixture.rpc("new")["pane"]
+    assert fixture.rpc("stop")["ok"]
+    assert fixture.rpc("send", pane=pane, text="echo late", check=False)["error"] == "Daemon is shutting down"
+    daemon.wait(timeout=5)
+
 print("PASS: detached readiness, duplicate rejection, saved settings, live correction, and startup errors")
