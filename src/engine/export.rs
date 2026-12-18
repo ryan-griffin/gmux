@@ -65,6 +65,8 @@ fn styled_text(mut input: &[u8]) -> Result<String> {
     if !input.starts_with(RESET.as_bytes()) {
         out.push_str(RESET);
     }
+    // Ghostty starts each style with a reset followed by contiguous SGR codes.
+    let mut style = out.len()..out.len();
     while !input.is_empty() {
         if let Some(rest) = input.strip_prefix(b"\x1b]8;") {
             let Some(stop) = rest.windows(2).position(|s| s == b"\x1b\\") else {
@@ -77,20 +79,49 @@ fn styled_text(mut input: &[u8]) -> Result<String> {
                 .take_while(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
                 .count();
             let params = std::str::from_utf8(&rest[..n])?;
-            match rest.get(n) {
-                Some(b'm') => out.push_str(std::str::from_utf8(&input[..n + 3])?),
-                Some(b'C') => {
+            let Some((sequence, next)) = input.split_at_checked(n + 3) else {
+                bail!("Unterminated terminal escape")
+            };
+            input = next;
+            match rest[n] {
+                b'm' => {
+                    out.push_str(std::str::from_utf8(sequence)?);
+                    if sequence == RESET.as_bytes() {
+                        style.start = out.len();
+                    }
+                    style.end = out.len();
+                }
+                b'X' | b'C' => {
+                    // ECH + CUF preserves the erased background. Bare CUF
+                    // skips untouched cells, even within a run of one style.
+                    let erased = rest[n] == b'X';
+                    if erased {
+                        input = input
+                            .strip_prefix(&sequence[..sequence.len() - 1])
+                            .and_then(|tail| tail.strip_prefix(b"C"))
+                            .ok_or_else(|| anyhow::anyhow!("Unpaired terminal erase"))?;
+                    }
+                    let reset = !erased && !style.is_empty();
+                    if reset {
+                        out.push_str(RESET);
+                    }
                     let spaces = params.parse::<u16>()?;
                     ensure!(
                         out.len() + usize::from(spaces) <= MAX_PASTE,
                         "Terminal export too large"
                     );
                     out.extend(std::iter::repeat_n(' ', spaces.into()));
+                    if reset {
+                        if let Some(next) = input.strip_prefix(RESET.as_bytes()) {
+                            input = next;
+                            style = out.len()..out.len();
+                        } else {
+                            out.extend_from_within(style.clone());
+                        }
+                    }
                 }
-                Some(b'X') => {} // ECH is followed by CUF for the same cells.
                 _ => bail!("Unexpected terminal escape"),
             }
-            input = &rest[n + 1..];
         } else if let Some(rest) = input.strip_prefix(b"\r\n") {
             out.push('\n');
             input = rest;
@@ -171,9 +202,22 @@ mod tests {
     }
 
     #[test]
+    fn unwritten_gaps_use_the_default_background_even_between_matching_styles() {
+        let mut engine = Engine::new().unwrap();
+        engine.resize(16, 2, 8, 16).unwrap();
+        engine.write(b"\x1b[41mA\x1b[0m\x1b[4CB\x1b[41mC\x1b[2CD");
+        let red = "\x1b[0m\x1b[48;5;1m";
+        assert_eq!(
+            engine.read_rows(true, None, None).unwrap(),
+            format!("{red}A{RESET}    B{red}C{RESET}  \x1b[48;5;1mD{RESET}")
+        );
+    }
+
+    #[test]
     fn unexpected_controls_and_oversized_expansions_fail_closed() {
         for raw in [
             "\x1b[2J",
+            "\x1b[3X\x1b[2C",
             "\x1b[>4;2m",
             "\x1b]8;;bad",
             "\x1b]52;c;YWJj\x07",
