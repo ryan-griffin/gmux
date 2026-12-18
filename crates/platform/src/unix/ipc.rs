@@ -3,7 +3,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     os::unix::{
-        fs::PermissionsExt,
+        fs::{FileTypeExt, MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
@@ -96,7 +96,7 @@ pub struct Request {
 pub struct Server {
     pub receiver: mpsc::Receiver<Request>,
     pub admission: ControlAdmission,
-    path: PathBuf,
+    _socket: SocketCleanup,
     stop: Wake,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -113,29 +113,68 @@ pub fn socket_path() -> PathBuf {
         })
 }
 
+pub struct SocketCleanup {
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+fn socket_identity(path: &Path) -> anyhow::Result<(u64, u64)> {
+    let metadata = path.symlink_metadata()?;
+    anyhow::ensure!(
+        metadata.file_type().is_socket(),
+        "Refusing to replace a non-socket file at {}",
+        path.display()
+    );
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn remove_socket(path: &Path, identity: (u64, u64)) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        socket_identity(path)? == identity,
+        "Socket changed at {}",
+        path.display()
+    );
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+impl Drop for SocketCleanup {
+    fn drop(&mut self) {
+        let _ = remove_socket(&self.path, self.identity);
+    }
+}
+
+pub fn bind_socket(path: PathBuf) -> anyhow::Result<(UnixListener, SocketCleanup)> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        std::fs::create_dir_all(parent)?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+    }
+    if path.try_exists()? {
+        let identity = socket_identity(&path)?;
+        match UnixStream::connect(&path) {
+            Ok(_) => anyhow::bail!("gmux is already listening on {}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                remove_socket(&path, identity)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let listener = UnixListener::bind(&path)?;
+    let cleanup = SocketCleanup {
+        identity: socket_identity(&path)?,
+        path,
+    };
+    std::fs::set_permissions(&cleanup.path, std::fs::Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+    Ok((listener, cleanup))
+}
+
 impl Server {
     pub fn start_at(path: PathBuf, wake: Wake) -> anyhow::Result<Self> {
-        if UnixStream::connect(&path).is_ok() {
-            anyhow::bail!("gmux is already listening on {}", path.display());
-        }
-        if let Some(parent) = path.parent()
-            && !parent.exists()
-        {
-            std::fs::create_dir_all(parent)?;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-        }
-        if path.exists() {
-            use std::os::unix::fs::FileTypeExt;
-            anyhow::ensure!(
-                std::fs::symlink_metadata(&path)?.file_type().is_socket(),
-                "Refusing to replace a non-socket file at {}",
-                path.display()
-            );
-            std::fs::remove_file(&path)?;
-        }
-        let listener = UnixListener::bind(&path)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        listener.set_nonblocking(true)?;
+        let (listener, socket) = bind_socket(path)?;
         let stop = Wake::new()?;
         let stopping = stop.clone();
         let (sender, receiver) = mpsc::sync_channel(32);
@@ -214,7 +253,7 @@ impl Server {
         Ok(Self {
             receiver,
             admission,
-            path,
+            _socket: socket,
             stop,
             thread: Some(thread),
         })
@@ -226,7 +265,6 @@ impl Drop for Server {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 pub fn call(request: impl serde::Serialize) -> anyhow::Result<Value> {

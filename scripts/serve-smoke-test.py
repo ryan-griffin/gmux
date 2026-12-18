@@ -38,6 +38,47 @@ def incoming(fixture, *args):
     return json.loads(result.stdout)
 
 
+with AppFixture() as fixture, scenario("stream startup preserves a live listener and recovers stale sockets"):
+    path = fixture.env["GMUX_SOCKET"]
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(path + ".stream")
+        listener.listen()
+        _, error = launch(fixture, status=1, background=False)
+        assert "already listening" in error and not Path(path).exists(), error
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.connect(path + ".stream")
+    launch(fixture)
+    stop_daemon(path)
+    assert not Path(path + ".stream").exists()
+
+
+with AppFixture() as fixture, scenario("shutdown preserves replaced control and stream paths"):
+    daemon = fixture.start(binary, "serve")
+    wait_for(lambda: fixture.rpc("status")["pid"] == daemon.pid)
+    control = Path(fixture.env["GMUX_SOCKET"])
+    stream = Path(str(control) + ".stream")
+    for path in (control, stream):
+        path.rename(str(path) + ".old")
+    control.write_text("replacement")
+    with socket.socket(socket.AF_UNIX) as replacement:
+        replacement.bind(str(stream))
+        daemon.terminate()
+        assert daemon.wait(timeout=5) == 0
+        assert control.read_text() == "replacement" and stream.is_socket()
+    control.unlink()
+
+
+with AppFixture(shell_script="#!/bin/sh\ngmux status > status.json && exec sleep 20\n") as fixture, scenario("pane CLI resolves relative daemon socket"):
+    daemon = subprocess.Popen([binary, "serve"], cwd=fixture.path, env=dict(fixture.env, GMUX_SOCKET="./socket"))
+    fixture.processes.append(daemon)
+    wait_for(lambda: fixture.rpc("status")["pid"] == daemon.pid)
+    fixture.rpc("new", directory=str(fixture.config))
+    wait_for(lambda: (fixture.config / "status.json").stat().st_size)
+    assert json.loads((fixture.config / "status.json").read_text())["pid"] == daemon.pid
+    assert fixture.rpc("stop")["ok"]
+    daemon.wait(timeout=5)
+
+
 with AppFixture() as fixture, scenario("only the gmux directory needs to be writable"):
     fixture.config.parent.chmod(0o555)
     try:

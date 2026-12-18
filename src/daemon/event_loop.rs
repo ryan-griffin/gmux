@@ -26,26 +26,7 @@ pub fn run() -> anyhow::Result<()> {
     let server = gmux_platform::unix::ipc::Server::start_at(path.clone(), wake.clone())?;
     storage.record_control(&path)?;
     let stream_path = gmux_platform::unix::ipc::companion_path(".stream");
-    if stream_path.exists() {
-        use std::os::unix::fs::FileTypeExt;
-        anyhow::ensure!(
-            std::fs::symlink_metadata(&stream_path)?
-                .file_type()
-                .is_socket(),
-            "Refusing to replace a non-socket stream path"
-        );
-        std::fs::remove_file(&stream_path)?;
-    }
-    let listener = UnixListener::bind(&stream_path)?;
-    std::fs::set_permissions(&stream_path, std::fs::Permissions::from_mode(0o600))?;
-    listener.set_nonblocking(true)?;
-    struct SocketCleanup(PathBuf);
-    impl Drop for SocketCleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let _cleanup = SocketCleanup(stream_path);
+    let (listener, _cleanup) = gmux_platform::unix::ipc::bind_socket(stream_path)?;
     let remote_config = storage::load("remote-access.json")?;
     let mut daemon = Daemon::new(media)?;
     let (dispatch, incoming) = network::Dispatch::new(wake.clone(), server.admission.clone());

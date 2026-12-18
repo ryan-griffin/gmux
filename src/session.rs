@@ -425,7 +425,10 @@ impl TerminalSession {
         command.env("COLORTERM", "truecolor");
         command.env("TERM_PROGRAM", "gmux");
         command.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
-        command.env("GMUX_SOCKET", gmux_platform::unix::ipc::socket_path());
+        command.env(
+            "GMUX_SOCKET",
+            std::path::absolute(gmux_platform::unix::ipc::socket_path())?,
+        );
         if let Ok(exe) = std::env::current_exe()
             && let Some(parent) = exe.parent()
         {
