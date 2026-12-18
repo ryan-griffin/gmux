@@ -47,6 +47,10 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
                 peer.send("clipboard-changed", destination="primary", epoch=1)
             peer.barrier(time.monotonic_ns())
             return peer
+
+        def status():
+            return fixture.rpc("_metadata", pane=p.pane)["meta"]["program_status"]
+
         try:
             with scenario("primary paste decisions are single-use and bound to pane, text and mode"):
                 p, other = Probe(fixture), Probe(fixture)
@@ -62,9 +66,6 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
 
                 def decide(serial, approve=True):
                     peer.send("user-paste-decision", serial=serial, approve=approve)
-
-                def status():
-                    return fixture.rpc("_metadata", pane=p.pane)["meta"]["program_status"]
 
                 p.write("\x1b]7501;state=done\x07")
                 wait_for(status)
@@ -189,7 +190,7 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
 
             with scenario("targets listing preserves a genuine paste grant; scripted paste never creates one"):
                 p = Probe(fixture); peer = client(p)
-                p.write("\x1b[?5522h\x1b]2;PASTE_MODE\x07")
+                p.write("\x1b[?5522h\x1b]7501;state=done\x07\x1b]2;PASTE_MODE\x07")
                 wait_for(lambda: fixture.rpc("_metadata", pane=p.pane)["meta"]["title"] == "PASTE_MODE")
                 peer.send("user-paste", serial=1, destination="clipboard", epoch=1, mimes=["text/plain"])
                 event = wait_for(lambda: p.bytes() if b"status=DONE" in p.bytes() else None)
@@ -199,21 +200,29 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
                 listing = request(peer); assert listing["list"] and not listing["mimes"] and not listing["granted"]
                 reply(peer, listing, available=["text/plain"])
                 wait_for(lambda: p.bytes().count(b"status=DONE") == 2)
+                assert status()
                 p.write(kitty(extra=auth)); granted = request(peer); assert granted["granted"] and granted["epoch"] == 1
                 reply(peer, granted, [("text/plain", b"paste")])
                 wait_for(lambda: b"cGFzdGU=" in p.bytes())
+                wait_for(lambda: status() is None)
                 peer.send("paste", text="SCRIPTED", clipboard=True)
                 wait_for(lambda: b"SCRIPTED" in p.bytes())
                 assert p.bytes().count(b":pw=") == event.count(b":pw=")
-                before = len(p.bytes())
-                peer.send("user-paste", serial=2, destination="clipboard", epoch=1, mimes=["text/plain"])
-                event = wait_for(lambda: p.bytes()[before:] if b"status=DONE" in p.bytes()[before:] else None)
-                password = event.split(b":pw=", 1)[1].split(b"\x1b", 1)[0].decode()
-                p.write(kitty(extra=":name=UGFzdGUgZXZlbnQ=:pw=" + password))
-                failed = request(peer); assert failed["granted"]
-                reply(peer, failed, status="io_error", epoch=0)
-                wait_for(lambda: b"status=EIO" in p.bytes())
-                peer.barrier(99)
+                p.write("\x1b]7501;state=done\x07")
+                wait_for(status)
+                for serial, expected in ((2, b"status=EIO"), (3, b"status=DONE")):
+                    before = len(p.bytes())
+                    peer.send("user-paste", serial=serial, destination="clipboard", epoch=1, mimes=["text/plain"])
+                    event = wait_for(lambda: p.bytes()[before:] if b"status=DONE" in p.bytes()[before:] else None)
+                    password = event.split(b":pw=", 1)[1].split(b"\x1b", 1)[0].decode()
+                    p.write(kitty(extra=":name=UGFzdGUgZXZlbnQ=:pw=" + password))
+                    req = request(peer); assert req["granted"]
+                    if serial == 2:
+                        reply(peer, req, status="io_error", epoch=0)
+                    else:
+                        reply(peer, req, [("text/plain", b"")])
+                    wait_for(lambda: expected in p.bytes()[before + len(event):])
+                    assert status()
 
             with scenario("clipboard changes revoke paste authority and detach cancels a pending read"):
                 p = Probe(fixture); peer = client(p)
@@ -239,7 +248,7 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
             with scenario("only the chosen frontend can answer a read, without detach failover"):
                 p = Probe(fixture); first = client(p); chosen = client(p)
                 chosen.send("focused", active=True); chosen.barrier(2)
-                p.write(kitty())
+                p.write("\x1b]7501;state=done\x07" + kitty())
                 req = request(chosen)
                 reply(first, req, [("text/plain", b"FORGED")])
                 first.barrier(3)
@@ -247,6 +256,7 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
                 reply(chosen, req, [("text/plain", b"CHOSEN")])
                 wait_for(lambda: base64.b64encode(b"CHOSEN") in p.bytes())
                 assert base64.b64encode(b"FORGED") not in p.bytes()
+                assert status()
                 # The existing reply cannot be repeated to satisfy a new request.
                 p.write(kitty(extra=":id=second"))
                 newer = request(chosen)
