@@ -275,29 +275,17 @@ fn main() -> anyhow::Result<()> {
                     name,
                     directory,
                     connection_directory,
-                } => {
-                    let list = call(PublicRequest::List)?;
-                    let definition = list["workspaces"]
-                        .as_array()
-                        .and_then(|workspaces| {
-                            workspaces.iter().find(|workspace| workspace["id"] == id)
+                } => serde_json::to_value(LayoutCommand::WorkspaceEdit {
+                    workspace: id,
+                    name,
+                    directory: directory
+                        .map(|path| {
+                            std::path::absolute(gmux_platform::unix::paths::expand_home(&path))
                         })
-                        .ok_or_else(|| anyhow::anyhow!("Workspace {id} does not exist"))?;
-                    let mut directories =
-                        model::workspace_directories::deserialize(&definition["directories"])?;
-                    directories.extend(workspace_directories(&connection_directory)?);
-                    serde_json::to_value(LayoutCommand::WorkspaceEdit {
-                        workspace: id,
-                        name: name
-                            .unwrap_or_else(|| definition["name"].as_str().unwrap().to_owned()),
-                        directory: directory
-                            .map(|path| {
-                                std::path::absolute(gmux_platform::unix::paths::expand_home(&path))
-                            })
-                            .transpose()?,
-                        directories: Some(directories),
-                    })?
-                }
+                        .transpose()?,
+                    directories: None,
+                    directory_updates: workspace_directories(&connection_directory)?,
+                })?,
                 WorkspaceCommand::Remove { id } => {
                     serde_json::to_value(LayoutCommand::WorkspaceRemove { workspace: id })?
                 }
