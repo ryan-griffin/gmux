@@ -260,7 +260,7 @@ impl Ui {
             workspace_menu_items: RefCell::new(None),
             empty,
             empty_actions,
-            initial_directory: RefCell::new(directory.map(|path| (path, None))),
+            directory_launches: RefCell::default(),
             search,
             search_field,
             search_entry,
@@ -553,6 +553,9 @@ impl Ui {
             });
         *ui.update_source.borrow_mut() = Some(source);
         ui.sessions.borrow_mut().connect_remotes();
+        if let Some(directory) = directory {
+            ui.queue_directory(directory, None);
+        }
         Ok(ui)
     }
     fn poll_updates(
@@ -683,7 +686,7 @@ impl Ui {
         {
             ui.message(&error.to_string());
         }
-        ui.open_initial_directory();
+        ui.open_ready_directories();
         if ui.search.is_search_mode() {
             ui.update_search_count();
         }
@@ -786,30 +789,48 @@ impl Ui {
             *pending = Some((at, source));
         }
     }
-    pub(super) fn open_initial_directory(self: &Rc<Self>) {
-        let ready = {
-            let sessions = self.sessions.borrow();
-            sessions
-                .default_daemon()
-                .is_some_and(|id| sessions.connected(id))
-        };
-        if ready {
-            let directory = self.initial_directory.borrow_mut().take();
-            if let Some((directory, directory_base)) = directory {
-                self.command(
-                    Command::New {
-                        directory: Some(directory),
-                        directory_base,
-                        name: None,
-                        workspace: Some(self.selected_workspace()),
-                    },
-                    |ui, result| {
-                        if let Err(error) = result {
-                            ui.message(&error.to_string());
-                        }
-                    },
-                );
-            }
+    pub(super) fn queue_directory(
+        self: &Rc<Self>,
+        directory: PathBuf,
+        directory_base: Option<PathBuf>,
+    ) {
+        self.directory_launches.borrow_mut().push(DirectoryLaunch {
+            destination: self.sessions.borrow().default_daemon(),
+            directory,
+            directory_base,
+        });
+        self.open_ready_directories();
+    }
+
+    fn open_ready_directories(self: &Rc<Self>) {
+        let mut launches = self.directory_launches.borrow_mut();
+        if launches.is_empty() {
+            return;
+        }
+        let sessions = self.sessions.borrow();
+        let ready: Vec<_> = launches
+            .extract_if(.., |launch| {
+                launch.destination = launch.destination.or(sessions.local_daemon());
+                launch.destination.is_some_and(|id| sessions.connected(id))
+            })
+            .collect();
+        drop(sessions);
+        drop(launches);
+        for launch in ready {
+            self.command_on(
+                Command::New {
+                    directory: Some(launch.directory),
+                    directory_base: launch.directory_base,
+                    name: None,
+                    workspace: Some(self.selected_workspace()),
+                },
+                launch.destination,
+                |ui, result| {
+                    if let Err(error) = result {
+                        ui.message(&error.to_string());
+                    }
+                },
+            );
         }
     }
 
