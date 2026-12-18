@@ -400,7 +400,7 @@ impl Ui {
             if let Some(ui) = weak.upgrade()
                 && !ui.changing.get()
             {
-                ui.refresh_sidebar();
+                ui.search_changed();
             }
         });
         let weak = Rc::downgrade(&ui);

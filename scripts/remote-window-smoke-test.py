@@ -606,7 +606,11 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         a.rpc("filter", value="all")
         a.rpc("search-tabs", query="other")
         assert [t["connection"] for t in view()["tabs"] if t["visible"]] == ["other"]
+        a.rpc("filter", workspace=workspace)
+        assert view()["active_tab"] is None
         a.rpc("search-tabs", query="")
+        assert view()["active_reference"] in [t["reference"] for t in view()["tabs"] if t["visible"]]
+        a.rpc("filter", value="all")
         a.rpc("screenshot", path=str(artifacts / "remote-window.png"))
 
     with scenario("CLI remote creation applies receiver directories and workspace membership in an open window"):

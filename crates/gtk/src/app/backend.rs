@@ -549,7 +549,7 @@ impl Ui {
                 let changing = self.changing.replace(true);
                 self.sidebar_search.set_text(&query);
                 self.changing.set(changing);
-                self.refresh_sidebar();
+                self.search_changed();
                 Ok(json!({"ok": true}))
             }
             PublicRequest::Filter { workspace, value } => {
