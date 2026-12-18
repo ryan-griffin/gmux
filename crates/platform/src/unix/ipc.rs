@@ -3,7 +3,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     os::unix::{
-        fs::{FileTypeExt, MetadataExt, PermissionsExt},
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
@@ -149,32 +149,99 @@ fn connect(path: &Path) -> std::io::Result<UnixStream> {
 
 pub struct SocketCleanup {
     path: PathBuf,
-    identity: (u64, u64),
+    socket: std::fs::File,
 }
 
-fn socket_identity(path: &Path) -> anyhow::Result<(u64, u64)> {
-    let metadata = path.symlink_metadata()?;
+fn pin_socket(path: &Path) -> anyhow::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)?;
     anyhow::ensure!(
-        metadata.file_type().is_socket(),
+        file.metadata()?.file_type().is_socket(),
         "Refusing to replace a non-socket file at {}",
         path.display()
     );
+    Ok(file)
+}
+
+fn socket_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    let metadata = path.symlink_metadata()?;
     Ok((metadata.dev(), metadata.ino()))
 }
 
-fn remove_socket(path: &Path, identity: (u64, u64)) -> anyhow::Result<()> {
+// Keep staging on the same filesystem so publication and recovery are atomic.
+struct SocketStage(PathBuf);
+
+impl SocketStage {
+    fn new(path: &Path) -> anyhow::Result<Self> {
+        let directory = path.with_file_name(format!(".gmux-{}", super::identity::daemon_id()?));
+        std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
+        Ok(Self(directory))
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.0.join("socket")
+    }
+}
+
+impl Drop for SocketStage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+fn publish(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let from = std::ffi::CString::new(source.as_os_str().as_encoded_bytes())?;
+    let to = std::ffi::CString::new(destination.as_os_str().as_encoded_bytes())?;
+    if unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn remove_socket(path: &Path, socket: &std::fs::File) -> anyhow::Result<()> {
+    let metadata = socket.metadata()?;
+    let identity = (metadata.dev(), metadata.ino());
     anyhow::ensure!(
         socket_identity(path)? == identity,
         "Socket changed at {}",
         path.display()
     );
-    std::fs::remove_file(path)?;
+    let stage = SocketStage::new(path)?;
+    let moved = stage.socket();
+    std::fs::rename(path, &moved)?;
+    remove_claimed_socket(&moved, path, identity)
+}
+
+fn remove_claimed_socket(moved: &Path, path: &Path, identity: (u64, u64)) -> anyhow::Result<()> {
+    if !socket_identity(moved).is_ok_and(|actual| actual == identity) {
+        if let Err(error) = publish(moved, path) {
+            eprintln!(
+                "Could not restore {} from {}: {error}",
+                path.display(),
+                moved.display()
+            );
+        }
+        anyhow::bail!("Socket changed at {}", path.display());
+    }
+    std::fs::remove_file(moved)?;
     Ok(())
 }
 
 impl Drop for SocketCleanup {
     fn drop(&mut self) {
-        let _ = remove_socket(&self.path, self.identity);
+        let _ = remove_socket(&self.path, &self.socket);
     }
 }
 
@@ -187,27 +254,36 @@ pub fn bind_socket(path: PathBuf) -> anyhow::Result<(UnixListener, SocketCleanup
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
     if path.try_exists()? {
-        let identity = socket_identity(&path)?;
+        let socket = pin_socket(&path)?;
         let probe = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
         probe.set_nonblocking(true)?;
-        match probe.connect(&socket2::SockAddr::unix(&path)?) {
+        match probe.connect(&socket2::SockAddr::unix(format!(
+            "/proc/self/fd/{}",
+            socket.as_raw_fd()
+        ))?) {
             Ok(()) => anyhow::bail!("gmux is already listening on {}", path.display()),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 anyhow::bail!("gmux is already listening on {}", path.display())
             }
             Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-                remove_socket(&path, identity)?;
+                remove_socket(&path, &socket)?;
             }
             Err(error) => return Err(error.into()),
         }
     }
-    let listener = UnixListener::bind(&path)?;
-    let cleanup = SocketCleanup {
-        identity: socket_identity(&path)?,
-        path,
+    let stage = SocketStage::new(&path)?;
+    let staged = stage.socket();
+    // A short descriptor path also works when the final name exceeds sun_path.
+    let directory = std::fs::File::open(&stage.0)?;
+    let listener = UnixListener::bind(format!("/proc/self/fd/{}/socket", directory.as_raw_fd()))?;
+    let mut cleanup = SocketCleanup {
+        socket: pin_socket(&staged)?,
+        path: staged,
     };
     std::fs::set_permissions(&cleanup.path, std::fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
+    publish(&cleanup.path, &path)?;
+    cleanup.path = path;
     Ok((listener, cleanup))
 }
 
@@ -452,6 +528,35 @@ pub fn companion_at(path: &Path, suffix: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_ui_socket_can_be_published_probed_and_recovered() {
+        let path = std::env::temp_dir().join(format!(
+            "{}-{}.ui",
+            super::super::identity::daemon_id().unwrap(),
+            "s".repeat(99)
+        ));
+        let (listener, cleanup) = bind_socket(path.clone()).unwrap();
+        assert!(bind_socket(path.clone()).is_err());
+        connect(&path).unwrap();
+        drop(listener);
+        let (_replacement, current) = bind_socket(path.clone()).unwrap();
+        drop(cleanup);
+        connect(&path).unwrap();
+        drop(current);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn cleanup_restores_a_replacement_claimed_during_rename() {
+        let directory = SocketStage::new(&std::env::temp_dir().join("socket")).unwrap();
+        let path = directory.socket();
+        let moved = directory.0.join("moved");
+        std::fs::write(&moved, b"replacement").unwrap();
+        assert!(remove_claimed_socket(&moved, &path, (0, 0)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn local_handlers_reserve_the_shared_control_allowance_until_reply() {
