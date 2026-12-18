@@ -154,8 +154,13 @@ pub fn bind_socket(path: PathBuf) -> anyhow::Result<(UnixListener, SocketCleanup
     }
     if path.try_exists()? {
         let identity = socket_identity(&path)?;
-        match UnixStream::connect(&path) {
-            Ok(_) => anyhow::bail!("gmux is already listening on {}", path.display()),
+        let probe = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+        probe.set_nonblocking(true)?;
+        match probe.connect(&socket2::SockAddr::unix(&path)?) {
+            Ok(()) => anyhow::bail!("gmux is already listening on {}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                anyhow::bail!("gmux is already listening on {}", path.display())
+            }
             Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
                 remove_socket(&path, identity)?;
             }

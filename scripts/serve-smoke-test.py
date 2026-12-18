@@ -42,9 +42,13 @@ with AppFixture() as fixture, scenario("stream startup preserves a live listener
     path = fixture.env["GMUX_SOCKET"]
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(path + ".stream")
-        listener.listen()
+        listener.listen(0)
         _, error = launch(fixture, status=1, background=False)
         assert "already listening" in error and not Path(path).exists(), error
+        # The first probe filled the backlog.
+        _, error = launch(fixture, status=1, background=False, timeout=3)
+        assert "already listening" in error and not Path(path).exists(), error
+        listener.accept()[0].close()
         with socket.socket(socket.AF_UNIX) as peer:
             peer.connect(path + ".stream")
     launch(fixture)
