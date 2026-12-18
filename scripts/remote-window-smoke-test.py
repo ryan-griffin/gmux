@@ -598,8 +598,15 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         assert [t["connection"] for t in view()["tabs"] if t["visible"]] == ["other"]
         a.rpc("filter", workspace=workspace)
         assert view()["active_tab"] is None
+        a.rpc("action", name="search-tabs")
         a.rpc("search-tabs", query="")
         assert view()["active_reference"] in [t["reference"] for t in view()["tabs"] if t["visible"]]
+        with WaylandInput() as native:
+            for letter in "zzzz":
+                native.key(ord(letter), True)
+                native.key(ord(letter), False)
+            wait_for(lambda: not any(t["visible"] for t in view()["tabs"]))
+        a.rpc("search-tabs", query="")
         a.rpc("filter", value="all")
         a.rpc("screenshot", path=str(artifacts / "remote-window.png"))
 
