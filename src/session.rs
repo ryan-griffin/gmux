@@ -425,18 +425,10 @@ impl TerminalSession {
         command.env("COLORTERM", "truecolor");
         command.env("TERM_PROGRAM", "gmux");
         command.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
-        let socket = gmux_platform::unix::ipc::socket_path();
-        let mut pane_socket = std::path::absolute(&socket)?;
-        if socket.is_relative()
-            && std::os::unix::net::SocketAddr::from_pathname(
-                gmux_platform::unix::ipc::companion_at(&pane_socket, ".stream"),
-            )
-            .is_err()
-        {
-            // Keep the daemon's working directory addressable within sun_path.
-            pane_socket = PathBuf::from(format!("/proc/{}/cwd", std::process::id())).join(socket);
-        }
-        command.env("GMUX_SOCKET", pane_socket);
+        command.env(
+            "GMUX_SOCKET",
+            std::path::absolute(gmux_platform::unix::ipc::socket_path())?,
+        );
         if let Ok(exe) = std::env::current_exe()
             && let Some(parent) = exe.parent()
         {
