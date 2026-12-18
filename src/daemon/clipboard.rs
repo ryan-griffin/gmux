@@ -688,19 +688,31 @@ impl Daemon {
             .retain(|pane, deadline| *deadline > now && self.sessions.contains_key(pane));
         // Exactly one bounded native encoding step per event-loop turn.
         if let Some(pane) = self.clipboard.pump.pop_front() {
-            let result = self.sessions.get_mut(&pane).map(TerminalSession::step_read);
-            match result {
-                Some(Ok(false)) => self.clipboard.pump.push_back(pane),
-                Some(Err(error)) => {
-                    if let Some(session) = self.sessions.get_mut(&pane) {
-                        session.abort_read();
-                    }
+            let Some(session) = self
+                .sessions
+                .get_mut(&pane)
+                .filter(|s| s.read_pending() != 0)
+            else {
+                self.clipboard.pending.remove(&pane);
+                return;
+            };
+            match session.step_read() {
+                Ok(false) => self.clipboard.pump.push_back(pane),
+                Err(error) => {
+                    session.abort_read();
                     self.errors.insert(pane, error.to_string());
                     self.changed.insert(pane);
                     self.clipboard.pending.remove(&pane);
                 }
-                _ => {
-                    self.clipboard.pending.remove(&pane);
+                Ok(true) => {
+                    if let Some(pending) = self.clipboard.pending.remove(&pane)
+                        && pending.request.granted
+                        && let Some(result) = pending.result
+                        && result.contents.iter().any(|item| item.len != 0)
+                        && session.acknowledge_program_status()
+                    {
+                        self.metadata_changed.insert(pane);
+                    }
                 }
             }
         }
