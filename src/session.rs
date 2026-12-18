@@ -19,8 +19,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_INPUT: usize = 2 * gmux_protocol::transport::MAX_PASTE;
-const USER_INPUT_LIMIT: usize = MAX_INPUT - 64 * 1024;
+const INPUT_HIGH_WATER: usize = 2 * gmux_protocol::transport::MAX_PASTE;
+const USER_INPUT_LIMIT: usize = INPUT_HIGH_WATER - 64 * 1024;
 const IDLE_INPUT: usize = 64 * 1024;
 
 fn grid_pixels(cells: u16, cell_size: u32, cell_subpixels: Option<u32>) -> u16 {
@@ -213,7 +213,7 @@ impl TerminalSession {
     }
     pub(crate) fn set_visible(&mut self, visible: bool) {
         self.engine.set_visible(visible);
-        self.read_yielded |= self.engine.has_replies();
+        self.read_yielded |= self.engine.reply_bytes() != 0;
     }
 
     pub(crate) fn use_view_appearance(
@@ -412,10 +412,10 @@ impl TerminalSession {
     }
 
     pub(crate) fn send_with_enter(&self, bytes: &[u8], enter: bool) -> anyhow::Result<()> {
-        self.queue_input(bytes, enter, USER_INPUT_LIMIT)
+        self.queue_input(bytes, enter, false)
     }
 
-    fn queue_input(&self, bytes: &[u8], enter: bool, limit: usize) -> anyhow::Result<()> {
+    fn queue_input(&self, bytes: &[u8], enter: bool, reply: bool) -> anyhow::Result<()> {
         anyhow::ensure!(!self.exited, "This terminal's process has exited");
         let pty = self
             .pty
@@ -423,15 +423,14 @@ impl TerminalSession {
             .ok_or_else(|| anyhow::anyhow!("Session is closed"))?;
         let mut pending = pty.pending.borrow_mut();
         let mut after = self.after_response.borrow_mut();
-        anyhow::ensure!(
-            pending.len()
-                + after.len()
-                + self.read_reservation.get()
-                + bytes.len()
-                + usize::from(enter)
-                <= limit,
-            "Terminal input queue is full"
-        );
+        let queued = pending.len() + after.len() + self.read_reservation.get();
+        // Keep the last feed's replies intact even when they cross the high-water mark.
+        let fits = if reply {
+            queued < INPUT_HIGH_WATER
+        } else {
+            queued + bytes.len() + usize::from(enter) <= USER_INPUT_LIMIT
+        };
+        anyhow::ensure!(fits, "Terminal input queue is full");
         if self.read_responding {
             after.extend(bytes);
             if enter {
@@ -473,13 +472,17 @@ impl TerminalSession {
             return media.ready();
         }
         (self.read_yielded || !self.output_tail.is_empty() || self.delayed_resize.is_some())
-            && self.read_pending() == 0
+            && !self.output_paused()
     }
     pub(crate) fn kitty_media_deadline(&self) -> Option<Instant> {
         self.kitty_media.as_ref().map(|media| media.deadline)
     }
     fn output_paused(&self) -> bool {
-        self.kitty_media.is_some() || self.read_pending() != 0
+        self.kitty_media.is_some()
+            || self.read_pending() != 0
+            || self.pty.as_ref().is_some_and(|pty| {
+                pty.child.is_some() && pty.pending.borrow().len() >= INPUT_HIGH_WATER
+            })
     }
     pub(crate) fn complete_read(
         &mut self,
@@ -507,10 +510,6 @@ impl TerminalSession {
         if !bytes.is_empty()
             && let Some(pty) = &self.pty
         {
-            anyhow::ensure!(
-                pty.pending.borrow().len() + bytes.len() <= MAX_INPUT,
-                "Terminal reply queue is full"
-            );
             pty.pending.borrow_mut().extend(bytes);
         }
         if result.status == ReadStatus::Success {
@@ -683,6 +682,8 @@ impl TerminalSession {
                     break;
                 }
                 if pty.eof
+                    || (pty.child.is_some()
+                        && pending.len() + self.engine.reply_bytes() >= INPUT_HIGH_WATER)
                     || self.engine.read_pending() != 0
                     || self.kitty_media.is_some()
                     || !self.output_tail.is_empty()
@@ -726,7 +727,7 @@ impl TerminalSession {
         let (replies, notifications) = self.engine.take_events();
         update.notifications = notifications;
         if !replies.is_empty()
-            && let Err(error) = self.queue_input(&replies, false, MAX_INPUT)
+            && let Err(error) = self.queue_input(&replies, false, true)
         {
             update.error = Some(error.to_string());
         }
@@ -909,7 +910,7 @@ impl TerminalSession {
             geometry.cell_subpixels,
         )?;
         // In-band size reports can be queued while the PTY is idle.
-        self.read_yielded |= self.engine.has_replies();
+        self.read_yielded |= self.engine.reply_bytes() != 0;
         if let Some(pty) = &self.pty {
             pty.master.resize(geometry.pty)?;
         }
@@ -954,7 +955,7 @@ impl TerminalSession {
         self.engine.clear_screen()?;
         if let Some(media) = self.kitty_media.take() {
             media.cancel(&mut self.engine);
-            self.read_yielded |= self.engine.has_replies();
+            self.read_yielded |= self.engine.reply_bytes() != 0;
         }
         Ok(())
     }
@@ -1461,6 +1462,46 @@ mod tests {
         wait_for(|| notification(&mut session, "written"));
         let pending = session.pty.as_mut().unwrap().pending.get_mut();
         assert!(pending.make_contiguous().ends_with(b"\x1b[1;1R"));
+    }
+
+    #[test]
+    fn stalled_reader_receives_all_replies_after_input_drains() {
+        let directory = TestDirectory::new();
+        let queries = 20_000;
+        std::fs::write(directory.0.join("queries"), b"\x1b[6n".repeat(queries)).unwrap();
+        let replies = b"\x1b[1;1R".repeat(queries);
+        let mut session = start(
+            1,
+            &directory.0,
+            &format!(
+                r"
+            stty raw -echo
+            printf '\033]9;ready\007'
+            while [ ! -e start ]; do sleep .01; done
+            cat queries &
+            while [ ! -e release ]; do sleep .01; done
+            head -c {} > input
+            printf '\033]9;done\007'
+            ",
+                USER_INPUT_LIMIT + replies.len()
+            ),
+        );
+        wait_for(|| notification(&mut session, "ready"));
+        session.send(&vec![b'x'; USER_INPUT_LIMIT]).unwrap();
+        std::fs::write(directory.0.join("start"), []).unwrap();
+        wait_for(|| {
+            assert!(session.poll().error.is_none());
+            session.poll_fd().unwrap().1 == libc::POLLOUT
+        });
+        assert!(!session.needs_output_poll());
+        std::fs::write(directory.0.join("release"), []).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !notification(&mut session, "done") {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        let input = std::fs::read(directory.0.join("input")).unwrap();
+        assert_eq!(&input[USER_INPUT_LIMIT..], replies);
     }
 
     #[test]
