@@ -355,6 +355,9 @@ impl Ui {
             self.changing.set(changing);
             self.refresh_sidebar();
         }
+        self.show_tab(id, true);
+    }
+    pub(super) fn show_tab(self: &Rc<Self>, id: TabRef, focus_terminal: bool) {
         let (row, pane, name) = {
             let tabs = self.tabs.borrow();
             let Some(w) = tabs.iter().find(|w| w.id == id) else {
@@ -375,7 +378,7 @@ impl Ui {
         self.stack.set_visible_child_name(&id.to_string());
         self.heading.set_title(&name);
         self.window.set_title(Some(&format!("{name} — Gmux")));
-        if self.split.is_collapsed() {
+        if focus_terminal && self.split.is_collapsed() {
             self.split.set_show_sidebar(false);
         }
         if let Some(p) = pane {
@@ -387,8 +390,10 @@ impl Ui {
             self.heading
                 .set_subtitle(&self.display_directory(p.id, &p.directory()));
             p.search(&self.search_entry.text());
-            p.area.grab_focus();
-            if self.window.is_active() {
+            if focus_terminal {
+                p.area.grab_focus();
+            }
+            if focus_terminal && self.window.is_active() {
                 self.mark_read(p.id);
             }
         }
