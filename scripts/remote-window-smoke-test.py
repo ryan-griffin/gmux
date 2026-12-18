@@ -127,6 +127,8 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
         receiver.rpc("detach", window=inherited)
         wait_for(lambda: len(receiver.rpc("windows")["windows"]) == 1)
         assert "does not exist" in command(receiver, "--new-window", "--connection", "missing", check=False)
+        assert "No connection is selected" in command(receiver, "--new-window", "--connection", "local",
+                                                       "--directory", "/tmp", check=False)
         assert [w["id"] for w in receiver.rpc("windows")["windows"]] == [first]
         for via_gio in (False, True):
             control = Path(receiver.env["GMUX_SOCKET"] + ".ui")
@@ -254,6 +256,15 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
     assert app.poll() is None
     receiver.rpc("action", name="quit")
     assert app.wait(timeout=10) == 0
+    with scenario("a rejected initial directory leaves no window after dismissing the error"), WaylandInput() as native:
+        rejected = receiver.start(standalone, "--directory", "/tmp", stdout=log, stderr=subprocess.PIPE, text=True)
+        def dismiss_error():
+            if rejected.poll() is not None:
+                return True
+            native.key(0xff1b, True)
+            native.key(0xff1b, False)
+        wait_for(dismiss_error)
+        assert rejected.returncode != 0 and "No connection is selected" in rejected.stderr.read()
     assert server.rpc("list")["tabs"][0]["id"] == original["tab"]
     assert other.rpc("list")["tabs"][0]["id"] == second["tab"]
     assert not Path(receiver.env["GMUX_SOCKET"]).exists()

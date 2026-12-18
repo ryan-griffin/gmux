@@ -220,7 +220,7 @@ impl Windows {
     }
     fn create(
         self: &Rc<Self>,
-        directory: Option<PathBuf>,
+        directory: Option<(PathBuf, Option<PathBuf>)>,
         preferred: Option<String>,
     ) -> anyhow::Result<Rc<Ui>> {
         if self.organization.borrow().is_none() {
@@ -285,9 +285,8 @@ impl Windows {
         directory_base: Option<PathBuf>,
         new_window: bool,
     ) -> anyhow::Result<Rc<Ui>> {
-        let (ui, connection) = match self.active().filter(|_| !new_window) {
-            Some(ui) => (ui, connection),
-            None => (self.create(None, connection)?, None),
+        let Some(ui) = self.active().filter(|_| !new_window) else {
+            return self.create(directory.map(|path| (path, directory_base)), connection);
         };
         if let Some(directory) = directory {
             ui.queue_directory(connection, directory, directory_base)?;
@@ -500,7 +499,7 @@ pub fn run(
                     ui.manage_connections();
                 }
                 ui.window.present();
-            } else if let Err(error) = open_owner.create(Some(directory), None) {
+            } else if let Err(error) = open_owner.create(Some((directory, None)), None) {
                 *open_error.borrow_mut() = Some(format!("Could not start Gmux: {error:#}"));
                 show_startup_error(app, &error);
                 return;
