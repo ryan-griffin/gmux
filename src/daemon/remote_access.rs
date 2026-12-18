@@ -54,9 +54,13 @@ impl RemoteAccess {
             worker: None,
         }
     }
-    pub fn start(daemon: DaemonId, dispatch: server::Dispatch) -> anyhow::Result<Self> {
+    pub fn start(
+        daemon: DaemonId,
+        dispatch: server::Dispatch,
+        config: gmux_protocol::network::RemoteAccess,
+    ) -> Self {
         let mut state = State {
-            config: storage::load("remote-access.json")?,
+            config,
             dispatch: Some(dispatch.clone()),
             ..Default::default()
         };
@@ -70,7 +74,7 @@ impl RemoteAccess {
                 Err(error) => state.error = Some(error.to_string()),
             }
         }
-        Ok(Self::from_state(state))
+        Self::from_state(state)
     }
     pub fn bound_address(&self) -> Option<std::net::SocketAddr> {
         self.status.lock().unwrap().bound_address

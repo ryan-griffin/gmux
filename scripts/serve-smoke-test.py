@@ -312,4 +312,12 @@ with AppFixture(env={"DISPLAY": "", "WAYLAND_DISPLAY": ""}) as fixture, AppFixtu
         (fixture.config / "execution.json").write_bytes(saved)
         launch(fixture)
 
+    with scenario("invalid remote settings fail before saved shells start"):
+        assert fixture.rpc("list")["tabs"]
+        stop_daemon(fixture.env["GMUX_SOCKET"])
+        (fixture.config / "remote-access.json").write_text("{invalid")
+        fixture.env["SHELL"] = str(fixture.path / "missing-shell")
+        _, error = launch(fixture, status=1, background=False)
+        assert "remote-access.json" in error, error
+
 print("PASS: detached readiness, duplicate rejection, saved settings, live correction, and startup errors")

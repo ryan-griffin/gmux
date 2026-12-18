@@ -46,9 +46,10 @@ pub fn run() -> anyhow::Result<()> {
         }
     }
     let _cleanup = SocketCleanup(stream_path);
+    let remote_config = storage::load("remote-access.json")?;
     let mut daemon = Daemon::new(media)?;
     let (dispatch, incoming) = network::Dispatch::new(wake.clone(), server.admission.clone());
-    daemon.remote_access = remote_access::RemoteAccess::start(daemon.id, dispatch)?;
+    daemon.remote_access = remote_access::RemoteAccess::start(daemon.id, dispatch, remote_config);
     let mut persistence = Worker::new(wake.clone());
     // Optional cache cleanup must not rewrite execution.json during startup.
     persistence.submit(Save::Prune, SaveMode::Explicit)?;
