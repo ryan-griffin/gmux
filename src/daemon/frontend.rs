@@ -1227,6 +1227,9 @@ impl Daemon {
         };
         if interaction && frontend.is_visible(id) && session.acknowledge_program_status() {
             self.metadata_changed.insert(id);
+            if session.exited() && !session.retain_exited() {
+                self.acknowledged_exits.push(id);
+            }
         }
         if interaction && session.exited() {
             return Ok(());

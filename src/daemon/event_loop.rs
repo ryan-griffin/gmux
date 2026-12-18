@@ -323,6 +323,11 @@ pub fn run() -> anyhow::Result<()> {
                 daemon.sync_views(None);
             }
         }
+        // A stop in the same poll turn must checkpoint the updated layout.
+        if !daemon.acknowledged_exits.is_empty() {
+            let acknowledged = std::mem::take(&mut daemon.acknowledged_exits);
+            save_exits(&mut daemon, &persistence, acknowledged.into_iter());
+        }
         drop(input_cost);
         let control_cost = profile::scope(profile::Stage::Control, 1);
         // Revoked or timed-out remote requests release their payloads even
@@ -512,14 +517,7 @@ pub fn run() -> anyhow::Result<()> {
             let mut budget = gmux_platform::work::Budget::new(Duration::from_millis(1), 16);
             daemon.flush_frontends_budgeted(&mut budget);
         }
-        let mutation = daemon.process_exits(exited.drain(..));
-        if let Progress::Complete(Completion::SaveFailed(error)) =
-            mutation
-                .effects
-                .start(&mut daemon, &persistence, SaveMode::Automatic)
-        {
-            eprintln!("Could not save layout after process exit: {error}");
-        }
+        save_exits(&mut daemon, &persistence, exited.drain(..));
         daemon.sync_git(&wake);
         if daemon.frontends.is_empty() {
             daemon.changed.clear();
@@ -591,4 +589,15 @@ pub fn run() -> anyhow::Result<()> {
     }
     profile::finish();
     Ok(())
+}
+
+fn save_exits(daemon: &mut Daemon, persistence: &Worker, exited: impl Iterator<Item = u64>) {
+    let mutation = daemon.process_exits(exited);
+    if let Progress::Complete(Completion::SaveFailed(error)) =
+        mutation
+            .effects
+            .start(daemon, persistence, SaveMode::Automatic)
+    {
+        eprintln!("Could not save layout after process exit: {error}");
+    }
 }
