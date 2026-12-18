@@ -940,7 +940,6 @@ impl Daemon {
         frontend: &mut Frontend,
         request: StreamRequest,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.quitting, "Daemon is shutting down");
         let StreamRequest { pane, command } = request;
         match command {
             StreamCommand::Attach {
@@ -949,6 +948,7 @@ impl Daemon {
                 remote,
                 graphics,
             } => {
+                anyhow::ensure!(!self.quitting, "Daemon is shutting down");
                 anyhow::ensure!(!frontend.attached, "Frontend already attached");
                 anyhow::ensure!(
                     version == transport::VERSION,
@@ -978,6 +978,7 @@ impl Daemon {
         if let StreamCommand::ImagesReady { id } = command {
             return frontend.output.accept_images(id);
         }
+        anyhow::ensure!(!self.quitting, "Daemon is shutting down");
         if let StreamCommand::FrameInterval { micros } = command {
             anyhow::ensure!(
                 (1_000..=1_000_000).contains(&micros),
