@@ -104,9 +104,12 @@ impl Backend {
     pub fn set_local(&self, local: Option<DaemonId>) {
         *self.local.lock().unwrap() = local;
     }
+    pub fn available_requests(&self) -> usize {
+        128 - self.outstanding.get()
+    }
     pub fn request(&self, request: RoutedRequest) -> anyhow::Result<u64> {
         anyhow::ensure!(!self.closed.get(), "Request worker is closed");
-        anyhow::ensure!(self.outstanding.get() < 128, "Request queue is full");
+        anyhow::ensure!(self.available_requests() > 0, "Request queue is full");
         let id = self.next.get();
         self.next.set(
             id.checked_add(1)

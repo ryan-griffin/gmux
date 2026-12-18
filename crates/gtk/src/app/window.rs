@@ -813,6 +813,7 @@ impl Ui {
                 launch.destination = launch.destination.or(sessions.local_daemon());
                 launch.destination.is_some_and(|id| sessions.connected(id))
             })
+            .take(self.backend.available_requests())
             .collect();
         drop(sessions);
         drop(launches);
