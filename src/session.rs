@@ -19,6 +19,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const MAX_INPUT: usize = 2 * gmux_protocol::transport::MAX_PASTE;
+const USER_INPUT_LIMIT: usize = MAX_INPUT - 64 * 1024;
 const IDLE_INPUT: usize = 64 * 1024;
 
 fn grid_pixels(cells: u16, cell_size: u32, cell_subpixels: Option<u32>) -> u16 {
@@ -475,6 +477,10 @@ impl TerminalSession {
     }
 
     pub(crate) fn send_with_enter(&self, bytes: &[u8], enter: bool) -> anyhow::Result<()> {
+        self.queue_input(bytes, enter, USER_INPUT_LIMIT)
+    }
+
+    fn queue_input(&self, bytes: &[u8], enter: bool, limit: usize) -> anyhow::Result<()> {
         anyhow::ensure!(!self.exited, "This terminal's process has exited");
         let pty = self
             .pty
@@ -488,7 +494,7 @@ impl TerminalSession {
                 + self.read_reservation.get()
                 + bytes.len()
                 + usize::from(enter)
-                <= 2 * gmux_protocol::transport::MAX_PASTE - 64 * 1024,
+                <= limit,
             "Terminal input queue is full"
         );
         if self.read_responding {
@@ -558,7 +564,7 @@ impl TerminalSession {
                 .ok_or_else(|| anyhow::anyhow!("Session is closed"))?;
             anyhow::ensure!(
                 pty.pending.borrow().len() + self.after_response.borrow().len() + reservation
-                    <= 2 * gmux_protocol::transport::MAX_PASTE - 64 * 1024,
+                    <= USER_INPUT_LIMIT,
                 "Terminal input is busy"
             );
         }
@@ -567,7 +573,7 @@ impl TerminalSession {
             && let Some(pty) = &self.pty
         {
             anyhow::ensure!(
-                pty.pending.borrow().len() + bytes.len() <= 2 * gmux_protocol::transport::MAX_PASTE,
+                pty.pending.borrow().len() + bytes.len() <= MAX_INPUT,
                 "Terminal reply queue is full"
             );
             pty.pending.borrow_mut().extend(bytes);
@@ -745,7 +751,6 @@ impl TerminalSession {
                     || self.engine.read_pending() != 0
                     || self.kitty_media.is_some()
                     || !self.output_tail.is_empty()
-                    || pending.len() > 2 * gmux_protocol::transport::MAX_PASTE - 512 * 1024
                 {
                     read_budget_exhausted =
                         self.kitty_media.is_some() || !self.output_tail.is_empty();
@@ -786,7 +791,7 @@ impl TerminalSession {
         let (replies, notifications) = self.engine.take_events();
         update.notifications = notifications;
         if !replies.is_empty()
-            && let Err(error) = self.send(&replies)
+            && let Err(error) = self.queue_input(&replies, false, MAX_INPUT)
         {
             update.error = Some(error.to_string());
         }
@@ -1495,6 +1500,31 @@ mod tests {
             std::fs::read(directory.0.join("reply")).unwrap(),
             b"\x1b[1;1R"
         );
+    }
+
+    #[test]
+    fn full_input_queue_still_drains_output_and_reserves_terminal_replies() {
+        let directory = TestDirectory::new();
+        let mut session = start(
+            1,
+            &directory.0,
+            r"
+            stty raw -echo
+            printf '\033]9;ready\007'
+            while [ ! -e release ]; do sleep .01; done
+            head -c 65536 /dev/zero
+            printf '\033[6n\033]9;written\007'
+            sleep 5
+        ",
+        );
+        wait_for(|| notification(&mut session, "ready"));
+        let capacity = USER_INPUT_LIMIT;
+        session.send(&vec![b'x'; capacity]).unwrap();
+        assert!(session.send(b"x").is_err());
+        std::fs::write(directory.0.join("release"), []).unwrap();
+        wait_for(|| notification(&mut session, "written"));
+        let pending = session.pty.as_mut().unwrap().pending.get_mut();
+        assert!(pending.make_contiguous().ends_with(b"\x1b[1;1R"));
     }
 
     #[test]
