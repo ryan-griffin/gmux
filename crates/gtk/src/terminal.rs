@@ -593,10 +593,6 @@ impl Terminal {
     pub fn send(&self, bytes: &[u8]) -> anyhow::Result<()> {
         self.session.borrow().send(bytes)
     }
-    pub fn send_with_enter(&self, bytes: &[u8], enter: bool) -> anyhow::Result<()> {
-        self.cursor.restart();
-        self.session.borrow().send_with_enter(bytes, enter)
-    }
     fn key_input(&self, name: &str, layout: KeyLayout, mods: u16, action: KeyAction, text: &str) {
         if action != KeyAction::Release {
             self.cursor.restart();
@@ -638,10 +634,6 @@ impl Terminal {
         if let Err(error) = result {
             self.report_error("Could not send mouse input", &error.to_string());
         }
-    }
-    pub fn send_text(&self, text: &str, enter: bool) -> anyhow::Result<()> {
-        self.cursor.restart();
-        self.session.borrow_mut().send_text(text, enter)
     }
     pub fn text(&self) -> String {
         self.session.borrow().text()

@@ -154,6 +154,8 @@ with (artifacts / "program-status-ui.log").open("w") as log, AccessibilityFixtur
         wait_for(lambda: any(p["id"] == second for t in state(last)["tabs"] for p in t["panes"]))
         fixture.rpc("focus", window=last, pane=second)
         wait_for(lambda: summary(first) == summary(last) and summary(first)["status"]["record"]["state"] == "done")
+        fixture.rpc("send", window=first, pane=second, text="scripted", paste=True)
+        assert fixture.rpc("metadata", pane=second)["meta"]["program_status"]
         client = Client(fixture, second)
         client.until(lambda h: h.get("meta", {}).get("id") == second and h.get("frame"))
         client.send("key", name="a", unshifted=97, mods=0, action="press", text="a")
@@ -168,6 +170,9 @@ with (artifacts / "program-status-ui.log").open("w") as log, AccessibilityFixtur
         wait_for(lambda: any(p["id"] == dead and p["exited"] and p["program_status"]
                             for t in state(first)["tabs"] for p in t["panes"]))
         wait_accessible(lambda: showing("Finished"))
+        rejected = fixture.rpc("send", window=first, pane=dead, text="ignored", check=False)
+        assert "process has exited" in rejected["error"], rejected
+        assert fixture.rpc("metadata", pane=dead)["meta"]["program_status"]
         peer = Client(fixture, dead)
         peer.until(lambda h: h.get("meta", {}).get("id") == dead and h.get("meta", {}).get("exited"))
         peer.send("key", name="Return", unshifted=13, mods=0, action="press", text="\r")

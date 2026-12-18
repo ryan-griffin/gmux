@@ -945,58 +945,41 @@ impl Ui {
             });
             return;
         }
-        if let Request::Public(PublicRequest::Pane(gmux_protocol::control::PaneRequest::Notify {
-            title,
-            pane,
-            message,
-        })) = request
-        {
-            let target = pane
-                .map(|id| ui.sessions.borrow().external_pane(None, id))
-                .transpose()
-                .and_then(|id| ui.pane(id));
-            let pane = match target {
-                Ok(pane) => pane,
+        if let Request::Public(PublicRequest::Pane(body)) = request {
+            let resolved = body
+                .map_ids(&mut |id| ui.sessions.borrow().external_pane(None, id))
+                .and_then(|mut body| {
+                    let target = match &mut body {
+                        PaneRequest::Metadata { pane }
+                        | PaneRequest::CommandOutput { pane, .. }
+                        | PaneRequest::Read { pane, .. }
+                        | PaneRequest::Links { pane }
+                        | PaneRequest::Send { pane, .. }
+                        | PaneRequest::Notify { pane, .. } => pane,
+                    };
+                    let pane = ui.pane(*target)?;
+                    *target = Some(pane.id);
+                    Ok((body, pane))
+                });
+            let (mut body, pane) = match resolved {
+                Ok(value) => value,
                 Err(error) => {
                     let _ = reply.try_send(json!({"error":error.to_string()}));
                     return;
                 }
             };
-            ui.request_reply(
-                PaneRequest::Notify {
-                    title,
-                    pane: Some(pane.id),
-                    message,
-                },
-                move |_, result| {
-                    let result = result.and_then(BackendReply::into_value);
-                    let _ = reply.try_send(
-                        result.unwrap_or_else(|error| json!({"error":error.to_string()})),
-                    );
-                },
-            );
-            return;
-        }
-        if let Request::Public(PublicRequest::Pane(gmux_protocol::control::PaneRequest::Read {
-            pane,
-            ansi,
-            mut start,
-            mut end,
-        })) = request
-        {
-            let pane = match pane
-                .map(|id| ui.sessions.borrow().external_pane(None, id))
-                .transpose()
-                .and_then(|id| ui.pane(id))
+            if let PaneRequest::Links { .. } = body {
+                let _ = reply.try_send(pane.links());
+                return;
+            }
+            if let PaneRequest::Read {
+                ansi, start, end, ..
+            } = &mut body
+                && start.is_none()
+                && end.is_none()
+                && ui.sessions.borrow().is_visible(pane.id)
             {
-                Ok(pane) => pane,
-                Err(error) => {
-                    let _ = reply.try_send(json!({"error":error.to_string()}));
-                    return;
-                }
-            };
-            if start.is_none() && end.is_none() && ui.sessions.borrow().is_visible(pane.id) {
-                if !ansi {
+                if !*ansi {
                     let _ = reply.try_send(json!({"text":pane.text()}));
                     return;
                 }
@@ -1005,15 +988,9 @@ impl Ui {
                     let _ = reply.try_send(json!({"text":""}));
                     return;
                 }
-                start = Some(frame.scrollback.offset as u32);
-                end = Some((frame.scrollback.offset + u64::from(frame.rows) - 1) as u32);
+                *start = Some(frame.scrollback.offset as u32);
+                *end = Some((frame.scrollback.offset + u64::from(frame.rows) - 1) as u32);
             }
-            let body = PaneRequest::Read {
-                pane: Some(pane.id),
-                ansi,
-                start,
-                end,
-            };
             ui.request_reply(body, move |_, result| {
                 let result = result.and_then(BackendReply::into_value);
                 let _ = reply.try_send(result.unwrap_or_else(|e| json!({"error":e.to_string()})));
