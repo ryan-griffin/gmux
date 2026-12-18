@@ -191,6 +191,11 @@ while control.read_text() != "quit": time.sleep(0.005)
             held = first.until(lambda h: h.get("meta", {}).get("id") == pane and h.get("frame"))
             assert "partial" not in first.text() and "five" in first.text(), first.text()
             assert held["selection"] is not None
+            first.send("copy", formats="text-html")
+            rejected = first.until(lambda h: h.get("error") or h.get("event_type") == "clipboard")
+            assert rejected.get("error") == "Terminal update in progress", rejected
+            rejected = fixture.rpc("copy", pane=pane, check=False)
+            assert rejected.get("error") == "Terminal update in progress", rejected
             control.write_text("release")
             second.output("complete")
             first.until(lambda h: h.get("meta", {}).get("id") == pane and h.get("frame")

@@ -1369,6 +1369,7 @@ impl Engine {
             })
     }
     fn copy(&self) -> anyhow::Result<String> {
+        anyhow::ensure!(!self.mode(2026), "Terminal update in progress");
         self.format_copy(false, gmux_protocol::transport::MAX_PASTE)
             .map(|(text, _)| text)
     }
@@ -2407,7 +2408,7 @@ mod tests {
                 // until release; never read the already modified live terminal.
                 assert_eq!(engine.text().unwrap(), complete);
                 assert!(!complete.contains("partial"));
-                assert_eq!(engine.copy().unwrap(), "one");
+                assert!(engine.copy().is_err());
             })
             .unwrap();
         engine.write(b"\x1b[?2026l");
