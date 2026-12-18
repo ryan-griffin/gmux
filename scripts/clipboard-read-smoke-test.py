@@ -89,6 +89,7 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
                 p.write("\x1b[?2004h\x1b]2;BRACKETED\x07")
                 wait_for(lambda: fixture.rpc("_metadata", pane=p.pane)["meta"]["title"] == "BRACKETED")
                 decide(4)
+                peer.barrier(4)
                 assert status()
                 paste(5, "one\ntwo", False)
                 wait_for(lambda: status() is None)
