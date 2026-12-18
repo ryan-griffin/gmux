@@ -1529,6 +1529,9 @@ impl Engine {
     pub(crate) fn reply_bytes(&self) -> usize {
         self.events.replies.len()
     }
+    pub(crate) fn drain_replies(&mut self, start: usize) -> impl Iterator<Item = u8> + '_ {
+        self.events.replies.drain(start..)
+    }
     pub(crate) fn take_resize_request(&mut self) -> Option<(u16, u16)> {
         self.events.resize_request.take()
     }

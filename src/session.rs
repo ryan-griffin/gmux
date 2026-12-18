@@ -34,6 +34,12 @@ fn grid_pixels(cells: u16, cell_size: u32, cell_subpixels: Option<u32>) -> u16 {
     pixels.min(u64::from(u16::MAX)) as u16
 }
 
+#[derive(Default)]
+struct ViewReports {
+    size: Vec<u8>,
+    visibility: Vec<u8>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TerminalGeometry {
     pty: PtySize,
@@ -98,6 +104,7 @@ struct Pty {
     master: Box<dyn MasterPty + Send>,
     child: Option<Box<dyn Child + Send + Sync>>,
     pending: RefCell<VecDeque<u8>>,
+    deferred_reports: Option<Box<ViewReports>>,
     eof: bool,
 }
 
@@ -270,8 +277,25 @@ impl TerminalSession {
             .set_pty_password_input(self.pty_password_input())
     }
     pub(crate) fn set_visible(&mut self, visible: bool) {
+        let start = self.engine.reply_bytes();
         self.engine.set_visible(visible);
-        self.read_yielded |= self.engine.reply_bytes() != 0;
+        self.view_report(start, |reports| &mut reports.visibility);
+    }
+
+    fn view_report(&mut self, start: usize, select: impl FnOnce(&mut ViewReports) -> &mut Vec<u8>) {
+        if self.engine.reply_bytes() == start {
+            return;
+        }
+        // View changes continue while PTY reads are paused. Keep only the latest of each report.
+        if let Some(pty) = &mut self.pty
+            && pty.pending.get_mut().len() >= INPUT_HIGH_WATER
+        {
+            let report = select(pty.deferred_reports.get_or_insert_default());
+            report.clear();
+            report.extend(self.engine.drain_replies(start));
+        } else {
+            self.read_yielded = true;
+        }
     }
 
     pub(crate) fn use_view_appearance(
@@ -423,6 +447,7 @@ impl TerminalSession {
                 master: pair.master,
                 child: Some(child),
                 pending: RefCell::default(),
+                deferred_reports: None,
                 eof: false,
             }),
             pid,
@@ -733,6 +758,12 @@ impl TerminalSession {
                     break;
                 }
             }
+            if pending.len() < INPUT_HIGH_WATER
+                && let Some(reports) = pty.deferred_reports.take()
+            {
+                pending.extend(reports.size);
+                pending.extend(reports.visibility);
+            }
             if pending.is_empty() && !self.read_responding {
                 if pending.capacity() > IDLE_INPUT {
                     *pending = VecDeque::new();
@@ -965,6 +996,7 @@ impl TerminalSession {
             return Ok(false);
         }
         let (cw, ch) = geometry.cell_size;
+        let start = self.engine.reply_bytes();
         self.engine.resize_with_cell_subpixels(
             geometry.pty.cols,
             geometry.pty.rows,
@@ -972,8 +1004,7 @@ impl TerminalSession {
             ch,
             geometry.cell_subpixels,
         )?;
-        // In-band size reports can be queued while the PTY is idle.
-        self.read_yielded |= self.engine.reply_bytes() != 0;
+        self.view_report(start, |reports| &mut reports.size);
         if let Some(pty) = &self.pty {
             pty.master.resize(geometry.pty)?;
         }
@@ -1534,6 +1565,7 @@ mod tests {
         let queries = 20_000;
         std::fs::write(directory.0.join("queries"), b"\x1b[6n".repeat(queries)).unwrap();
         let replies = b"\x1b[1;1R".repeat(queries);
+        let reports = b"\x1b[48;50;120;1000;1200t\x1b[?999;1n";
         let mut session = start(
             1,
             &directory.0,
@@ -1547,10 +1579,13 @@ mod tests {
             head -c {} > input
             printf '\033]9;done\007'
             ",
-                USER_INPUT_LIMIT + replies.len()
+                USER_INPUT_LIMIT + replies.len() + reports.len()
             ),
         );
         wait_for(|| notification(&mut session, "ready"));
+        session.set_visible(false);
+        session.engine.write(b"\x1b[?2048h\x1b[?2033h");
+        session.engine.take_events();
         session.send(&vec![b'x'; USER_INPUT_LIMIT]).unwrap();
         std::fs::write(directory.0.join("start"), []).unwrap();
         wait_for(|| {
@@ -1558,6 +1593,13 @@ mod tests {
             session.poll_fd().unwrap().1 == libc::POLLOUT
         });
         assert!(!session.needs_output_poll());
+        for cols in [100, 110, 120] {
+            session
+                .resize((cols, 50), (10, 20), (cols * 10, 1000), None)
+                .unwrap();
+            session.set_visible(cols != 110);
+            assert!(session.poll().error.is_none());
+        }
         std::fs::write(directory.0.join("release"), []).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !notification(&mut session, "done") {
@@ -1565,7 +1607,13 @@ mod tests {
             std::thread::sleep(Duration::from_micros(100));
         }
         let input = std::fs::read(directory.0.join("input")).unwrap();
-        assert_eq!(&input[USER_INPUT_LIMIT..], replies);
+        let mut received = input[USER_INPUT_LIMIT..].to_vec();
+        let index = received
+            .windows(reports.len())
+            .position(|bytes| bytes == reports)
+            .unwrap();
+        received.drain(index..index + reports.len());
+        assert_eq!(received, replies);
     }
 
     #[test]
