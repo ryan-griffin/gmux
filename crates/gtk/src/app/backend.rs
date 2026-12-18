@@ -574,29 +574,6 @@ impl Ui {
                 self.set_filter(filter);
                 Ok(json!({"ok": true}))
             }
-            PublicRequest::Pane(gmux_protocol::control::PaneRequest::Links { pane }) => {
-                let id = pane
-                    .map(|id| self.sessions.borrow().external_pane(None, id))
-                    .transpose()?;
-                Ok(self.pane(id)?.links())
-            }
-            PublicRequest::Pane(gmux_protocol::control::PaneRequest::Send {
-                pane,
-                text,
-                paste,
-                enter,
-            }) => {
-                let id = pane
-                    .map(|id| self.sessions.borrow().external_pane(None, id))
-                    .transpose()?;
-                let pane = self.pane(id)?;
-                if paste {
-                    pane.send_text(&text, enter)?;
-                } else {
-                    pane.send_with_enter(text.as_bytes(), enter)?;
-                }
-                Ok(json!({"ok":true}))
-            }
             PublicRequest::Focus {
                 connection,
                 pane,

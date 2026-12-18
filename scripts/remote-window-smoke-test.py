@@ -356,6 +356,16 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         expected = sorted(existing, key=lambda t: (-t["created_at"], t["reference"]["daemon"], -t["id"]))
         assert references() == [t["reference"] for t in expected], "Imported tabs must use their original creation times"
 
+    with scenario("window pane queries return daemon metadata and command output"):
+        local_pane = own[0]["pane"]
+        request = json.dumps(dict(method="metadata", pane=local_pane))
+        assert command(a, "rpc", request)["meta"]["id"] == local_pane
+        output = r"printf '\033]133;A\007$ \033]133;B\007cmd\n\033]133;C\007GTK_RPC_OUTPUT\n\033]133;D;0\007\033]133;A\007$ \033]133;B\007'"
+        a.rpc("send", pane=local_pane, text=output, enter=True)
+        wait_for(lambda: a.rpc("command-output", pane=local_pane, check=False).get("text") == "GTK_RPC_OUTPUT")
+        request = json.dumps(dict(method="command-output", pane=local_pane))
+        assert command(a, "rpc", request)["text"] == "GTK_RPC_OUTPUT"
+
     with scenario("local commands and inherited shell targets stay local with a remote default"):
         launcher = a.start(cli, "--connection", "server", stdout=log, stderr=log)
         assert launcher.wait(timeout=8) == 0
