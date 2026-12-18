@@ -39,7 +39,20 @@ struct TerminalGeometry {
     cell_subpixels: Option<[u32; 2]>,
 }
 
+#[derive(Default)]
+pub(crate) struct Reapers(RefCell<Vec<std::thread::JoinHandle<()>>>);
+
+impl Drop for Reapers {
+    fn drop(&mut self) {
+        // Let pending SIGHUP grace periods finish before daemon exit.
+        for thread in self.0.get_mut().drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
 struct Pty {
+    reapers: Option<std::rc::Rc<Reapers>>,
     master: Box<dyn MasterPty + Send>,
     child: Option<Box<dyn Child + Send + Sync>>,
     pending: RefCell<VecDeque<u8>>,
@@ -54,11 +67,15 @@ impl Drop for Pty {
                     libc::kill(-fg, libc::SIGHUP);
                 }
             }
-            let _ = child.kill();
-            // Reap asynchronously so closing a session does not block its owner.
-            std::thread::spawn(move || {
+            let thread = std::thread::spawn(move || {
+                let _ = child.kill();
                 let _ = child.wait();
             });
+            if let Some(reapers) = &self.reapers {
+                let mut threads = reapers.0.borrow_mut();
+                threads.retain(|thread| !thread.is_finished());
+                threads.push(thread);
+            }
         }
     }
 }
@@ -359,6 +376,7 @@ impl TerminalSession {
             compression,
             graphics_deadline: None,
             pty: Some(Pty {
+                reapers: None,
                 master: pair.master,
                 child: Some(child),
                 pending: RefCell::default(),
@@ -395,6 +413,12 @@ impl TerminalSession {
 
     pub(crate) fn size(&self) -> (u16, u16) {
         (self.geometry.pty.cols, self.geometry.pty.rows)
+    }
+
+    pub(crate) fn attach_reapers(&mut self, reapers: std::rc::Rc<Reapers>) {
+        if let Some(pty) = &mut self.pty {
+            pty.reapers = Some(reapers);
+        }
     }
 
     pub(crate) fn exited(&self) -> bool {
@@ -1511,11 +1535,15 @@ mod tests {
     #[test]
     fn dropping_session_terminates_its_process() {
         let directory = TestDirectory::new();
-        let script = "printf 'alive\\n\\033]9;ready\\007'; IFS= read -r request";
+        let script = "trap '' HUP; printf '\\033]9;ready\\007'; exec sleep 15";
         let mut session = start(1, &directory.0, script);
+        let reapers = std::rc::Rc::new(Reapers::default());
+        session.attach_reapers(reapers.clone());
         wait_for(|| notification(&mut session, "ready"));
         let pid = session.pid.unwrap();
         drop(session);
-        wait_for(|| !Path::new(&format!("/proc/{pid}")).exists());
+        assert_eq!(reapers.0.borrow().len(), 1);
+        drop(reapers);
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
     }
 }

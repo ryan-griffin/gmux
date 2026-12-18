@@ -124,6 +124,7 @@ fn creation_timestamp(previous: u64, now: SystemTime) -> u64 {
 
 struct Daemon {
     sessions: HashMap<u64, TerminalSession>,
+    reapers: std::rc::Rc<crate::session::Reapers>,
     kitty_media: Option<crate::engine::kitty_media::Loader>,
     graphics_budget: std::rc::Rc<crate::engine::GraphicsBudget>,
     id: DaemonId,
@@ -185,6 +186,7 @@ impl Daemon {
         let id = crate::persistence::daemon_id()?;
         let mut daemon = Self {
             sessions: HashMap::new(),
+            reapers: Default::default(),
             kitty_media,
             graphics_budget: Default::default(),
             limits,
@@ -313,6 +315,7 @@ impl Daemon {
         reserve_id_range(&mut self.state.last_id, count)
     }
     fn insert_session(&mut self, mut session: TerminalSession) {
+        session.attach_reapers(self.reapers.clone());
         session.attach_graphics_budget(self.graphics_budget.clone());
         self.sessions.insert(session.id(), session);
     }
@@ -426,6 +429,7 @@ impl Daemon {
         Self {
             clipboard: Default::default(),
             sessions: HashMap::new(),
+            reapers: Default::default(),
             kitty_media: None,
             graphics_budget: Default::default(),
             limits: Default::default(),
