@@ -1354,7 +1354,12 @@ mod tests {
     fn a_resize_deferred_by_clipboard_resumes_without_pty_output() {
         use gmux_protocol::clipboard::{ReadResult, ReadStatus};
         let directory = TestDirectory::new();
-        let mut session = start(1, &directory.0, "sleep 5");
+        let mut session = start(
+            1,
+            &directory.0,
+            r"stty -echo; printf '\033]9;ready\007'; exec sleep 5",
+        );
+        wait_for(|| notification(&mut session, "ready"));
         session.set_read_enabled(true);
         session.engine.feed(b"\x1b[8;31;92t\x1b]52;c;?\x07");
         let request = session.take_read_request().unwrap();
