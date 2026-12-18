@@ -1526,8 +1526,8 @@ impl Engine {
             std::mem::take(&mut self.events.notifications),
         )
     }
-    pub(crate) fn has_replies(&self) -> bool {
-        !self.events.replies.is_empty()
+    pub(crate) fn reply_bytes(&self) -> usize {
+        self.events.replies.len()
     }
     pub(crate) fn take_resize_request(&mut self) -> Option<(u16, u16)> {
         self.events.resize_request.take()
