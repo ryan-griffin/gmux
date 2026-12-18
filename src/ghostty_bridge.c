@@ -1950,16 +1950,16 @@ static GhosttyMods key_mods(uint16_t mods) {
         ((mods & (1 << 4)) ? GHOSTTY_MODS_CAPS_LOCK : 0) |
         ((mods & (1 << 5)) ? GHOSTTY_MODS_NUM_LOCK : 0);
 }
-size_t gmux_engine_key(GmuxEngine *e, const char *name, uint16_t physical,
+int gmux_engine_key(GmuxEngine *e, const char *name, uint16_t physical,
     uint32_t unshifted, uint16_t consumed_mods, uint16_t mods,
-    uint8_t action, const char *text, size_t len, uint8_t *out, size_t cap) {
+    uint8_t action, const char *text, size_t len, uint8_t *out, size_t cap, size_t *written) {
     ghostty_key_encoder_set_from_terminal(e->encoder, e->terminal);
     GhosttyKeyAction ghostty_action;
     switch (action) {
         case GMUX_KEY_ACTION_PRESS: ghostty_action = GHOSTTY_KEY_ACTION_PRESS; break;
         case GMUX_KEY_ACTION_REPEAT: ghostty_action = GHOSTTY_KEY_ACTION_REPEAT; break;
         case GMUX_KEY_ACTION_RELEASE: ghostty_action = GHOSTTY_KEY_ACTION_RELEASE; break;
-        default: return 0;
+        default: return GHOSTTY_INVALID_VALUE;
     }
     ghostty_key_event_set_action(e->key, ghostty_action);
     ghostty_key_event_set_key(e->key, key_for(physical, name));
@@ -1968,9 +1968,9 @@ size_t gmux_engine_key(GmuxEngine *e, const char *name, uint16_t physical,
     ghostty_key_event_set_utf8(e->key, (GhosttyString){.ptr = (const uint8_t *)text, .len = len});
     ghostty_key_event_set_unshifted_codepoint(e->key,
         unshifted <= 0x10ffff && !(unshifted >= 0xd800 && unshifted <= 0xdfff) ? unshifted : 0);
-    size_t written = 0;
-    if (ghostty_key_encoder_encode(e->encoder, e->key, out, cap, &written)) return 0;
-    return written;
+    GhosttyResult result = ghostty_key_encoder_encode(e->encoder, e->key, out, cap, written);
+    // A length larger than cap tells the caller to retry with that capacity.
+    return result == GHOSTTY_OUT_OF_SPACE && *written > cap ? GHOSTTY_SUCCESS : result;
 }
 extern bool ghostty_mouse_encoder_gmux_uses_pixels(GhosttyMouseEncoder);
 

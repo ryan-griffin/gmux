@@ -974,8 +974,8 @@ impl TerminalSession {
         mods: u16,
         action: KeyAction,
         text: &str,
-    ) -> Vec<u8> {
-        self.engine.key(name, layout, mods, action, text)
+    ) -> anyhow::Result<Vec<u8>> {
+        self.engine.encode_key(name, layout, mods, action, text)
     }
 
     pub(crate) fn mouse(
