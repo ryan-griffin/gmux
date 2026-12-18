@@ -6,11 +6,31 @@ const SIDEBAR_BREAKPOINT_SP: f64 = 700.0;
 pub(super) const WINDOW_WIDTH: std::ops::RangeInclusive<i32> = 360..=7680;
 pub(super) const WINDOW_HEIGHT: std::ops::RangeInclusive<i32> = 280..=4320;
 
+impl DirectoryLaunch {
+    fn new(
+        sessions: &connections::Connections,
+        settings: &Settings,
+        directory: PathBuf,
+        directory_base: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
+        let destination = sessions.default_daemon();
+        anyhow::ensure!(
+            destination.is_some() || settings.local_daemon_enabled,
+            "No connection is selected"
+        );
+        Ok(Self {
+            destination,
+            directory,
+            directory_base,
+        })
+    }
+}
+
 impl Ui {
     pub(super) fn new(
         app: &adw::Application,
         settings: Rc<RefCell<Settings>>,
-        directory: Option<PathBuf>,
+        directory: Option<(PathBuf, Option<PathBuf>)>,
         owner: std::rc::Weak<Windows>,
         id: u64,
         preferred: Option<String>,
@@ -30,6 +50,15 @@ impl Ui {
             settings.borrow().local_daemon_enabled,
             preferred,
         )?;
+        let mut directory_launches = Vec::new();
+        if let Some((directory, directory_base)) = directory {
+            directory_launches.push(DirectoryLaunch::new(
+                &sessions,
+                &settings.borrow(),
+                directory,
+                directory_base,
+            )?);
+        }
         let catalog = initial.catalog;
         let session = initial.session;
         let window = adw::ApplicationWindow::builder()
@@ -260,7 +289,7 @@ impl Ui {
             workspace_menu_items: RefCell::new(None),
             empty,
             empty_actions,
-            directory_launches: RefCell::default(),
+            directory_launches: RefCell::new(directory_launches),
             search,
             search_field,
             search_entry,
@@ -553,9 +582,7 @@ impl Ui {
             });
         *ui.update_source.borrow_mut() = Some(source);
         ui.sessions.borrow_mut().connect_remotes();
-        if let Some(directory) = directory {
-            ui.queue_directory(None, directory, None)?;
-        }
+        ui.open_ready_directories();
         Ok(ui)
     }
     fn poll_updates(
@@ -804,26 +831,19 @@ impl Ui {
             launches.len() < MAX_PENDING_LAUNCHES,
             "Directory launch queue is full"
         );
-        let destination = {
-            let mut sessions = self.sessions.borrow_mut();
-            if let Some(name) = connection {
-                anyhow::ensure!(
-                    name != "local" || self.settings.borrow().local_daemon_enabled,
-                    "Local execution is not enabled"
-                );
-                sessions.select_default(name)?;
-            }
-            sessions.default_daemon()
-        };
-        anyhow::ensure!(
-            destination.is_some() || self.settings.borrow().local_daemon_enabled,
-            "No connection is selected"
-        );
-        launches.push(DirectoryLaunch {
-            destination,
+        if let Some(name) = connection {
+            anyhow::ensure!(
+                name != "local" || self.settings.borrow().local_daemon_enabled,
+                "Local execution is not enabled"
+            );
+            self.sessions.borrow_mut().select_default(name)?;
+        }
+        launches.push(DirectoryLaunch::new(
+            &self.sessions.borrow(),
+            &self.settings.borrow(),
             directory,
             directory_base,
-        });
+        )?);
         drop(launches);
         self.open_ready_directories();
         Ok(())
