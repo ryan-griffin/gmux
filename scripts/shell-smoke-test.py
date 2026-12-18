@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise real Bash/Zsh startup and semantic shell state over daemon streams."""
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -58,6 +59,21 @@ def directory_reporting_security():
 
 with scenario("Bash/Zsh directory reports preserve backslashes and remove controls"):
     directory_reporting_security()
+
+
+with scenario("Pane PATH preserves non-UTF-8 executable and inherited directories"):
+    script = '#!/bin/sh\nprintf %s "$PATH" > path-bytes\nexec /bin/sleep 10\n'
+    with AppFixture(shell_script=script) as f:
+        bindir = f.path / os.fsdecode(b"bin-\xff")
+        bindir.mkdir()
+        executable = shutil.copy(binary, bindir)
+        inherited = b"/tools-\xfe:/usr/bin::/bin"
+        f.env["PATH"] = os.fsdecode(inherited)
+        f.start(binary, "serve", executable=executable)
+        wait_for(lambda: f.rpc("status"))
+        f.rpc("new", directory=str(f.path))
+        actual = wait_for(lambda: (f.path / "path-bytes").read_bytes())
+        assert actual == os.fsencode(bindir.resolve()) + b":" + inherited, actual
 
 
 def shell_fixture(shell, array=False, no_history=False, relative_resources=False):

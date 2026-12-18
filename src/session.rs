@@ -345,14 +345,10 @@ impl TerminalSession {
         if let Ok(exe) = std::env::current_exe()
             && let Some(parent) = exe.parent()
         {
-            command.env(
-                "PATH",
-                format!(
-                    "{}:{}",
-                    parent.display(),
-                    std::env::var("PATH").unwrap_or_default()
-                ),
-            );
+            let mut path = parent.as_os_str().to_owned();
+            path.push(":");
+            path.push(command.get_env("PATH").unwrap_or_default());
+            command.env("PATH", path);
         }
         let child = pair.slave.spawn_command(command)?;
         let pid = child.process_id();
