@@ -285,17 +285,14 @@ impl Windows {
         directory_base: Option<PathBuf>,
         new_window: bool,
     ) -> anyhow::Result<Rc<Ui>> {
-        let ui = match self.active().filter(|_| !new_window) {
-            Some(ui) => {
-                if let Some(name) = connection {
-                    ui.sessions.borrow_mut().select_default(name)?;
-                }
-                ui
-            }
-            None => self.create(None, connection)?,
+        let (ui, connection) = match self.active().filter(|_| !new_window) {
+            Some(ui) => (ui, connection),
+            None => (self.create(None, connection)?, None),
         };
         if let Some(directory) = directory {
-            ui.queue_directory(directory, directory_base)?;
+            ui.queue_directory(connection, directory, directory_base)?;
+        } else if let Some(name) = connection {
+            ui.sessions.borrow_mut().select_default(name)?;
         }
         ui.window.present();
         Ok(ui)
