@@ -458,9 +458,11 @@ impl Daemon {
                 }))))
             }
             ExecutionRequest::Busy { panes: ids } => {
-                let busy = ids
-                    .into_iter()
-                    .any(|id| self.sessions.get(&id).is_some_and(TerminalSession::busy));
+                let busy = ids.into_iter().any(|id| {
+                    self.sessions
+                        .get_mut(&id)
+                        .is_some_and(TerminalSession::busy_for_close)
+                });
                 Ok(ControlValue::Execution(ExecutionReply::Busy(BusyReply {
                     busy,
                 })))

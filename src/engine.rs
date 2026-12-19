@@ -95,6 +95,8 @@ struct Events {
     read_tokens: f64,
     read_refill: Option<std::time::Instant>,
     command: gmux_protocol::shell::CommandState,
+    command_starts: u8,
+    prompt_seen: bool,
     resize_request: Option<(u16, u16)>,
     glyphs: GlyphState,
     graphics: GraphicsState,
@@ -285,6 +287,7 @@ unsafe extern "C" fn event(ud: *mut c_void, kind: i32, data: *const u8, len: usi
             let state = &mut events.command;
             match report.kind {
                 1 | 2 => {
+                    events.prompt_seen = true;
                     if state.phase == CommandPhase::Running {
                         state.last_exit_code = None;
                     }
@@ -301,6 +304,7 @@ unsafe extern "C" fn event(ud: *mut c_void, kind: i32, data: *const u8, len: usi
                         state.command = None;
                         state.command_truncated = false;
                     }
+                    events.command_starts = events.command_starts.saturating_add(1);
                     state.phase = CommandPhase::Running;
                     if report.command_len > 0 && !report.command.is_null() {
                         let len = report.command_len.min(4096);
@@ -571,6 +575,17 @@ impl Engine {
         let mut state = self.events.command.clone();
         state.at_prompt = unsafe { gmux_engine_cursor_at_prompt(self.raw.as_ptr()) };
         state
+    }
+    pub(crate) fn take_prompt(&mut self) -> bool {
+        std::mem::take(&mut self.events.prompt_seen)
+    }
+    pub(crate) fn take_command_starts(&mut self) -> u8 {
+        std::mem::take(&mut self.events.command_starts)
+    }
+    pub(crate) fn clear_running_command(&mut self) {
+        if self.semantic_busy() {
+            self.events.command = Default::default();
+        }
     }
     pub(crate) fn semantic_busy(&self) -> bool {
         self.events.command.phase == gmux_protocol::shell::CommandPhase::Running
