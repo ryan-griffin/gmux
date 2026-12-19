@@ -343,7 +343,14 @@ fn configure(
             )?;
             // An optional existing identity detects self without consulting a running
             // local server. Remote-only clients never allocate a local identity.
-            if let Ok(Some(local)) = storage::load::<Option<DaemonId>>("daemon-id.json") {
+            #[derive(Default, serde::Deserialize)]
+            struct LocalIdentity {
+                daemon: Option<DaemonId>,
+            }
+            if let Ok(LocalIdentity {
+                daemon: Some(local),
+            }) = storage::load::<LocalIdentity>("daemon-id.json")
+            {
                 anyhow::ensure!(
                     local != client.daemon,
                     "This address belongs to the local connection"

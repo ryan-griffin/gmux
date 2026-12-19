@@ -77,6 +77,53 @@ struct ControlReply {
     result: anyhow::Result<ControlValue>,
     output_only: bool,
 }
+enum ControlStep {
+    Done(Mutation<ControlValue>),
+    NeedIds {
+        request: ExecutionRequest,
+        count: u64,
+    },
+}
+pub(super) enum StartOutcome {
+    Complete,
+    Saving(PendingControl),
+    WaitingForIds(WaitingControl),
+}
+pub(super) struct WaitingControl {
+    request: ExecutionRequest,
+    reply: Reply,
+    output_only: bool,
+    cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    count: u64,
+}
+impl WaitingControl {
+    pub(super) fn count(&self) -> u64 {
+        self.count
+    }
+    pub(super) fn cancelled(&self) -> bool {
+        self.cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
+    pub(super) fn fail(self, daemon: &Daemon, message: String) {
+        ControlReply {
+            sender: self.reply,
+            result: Err(anyhow::anyhow!(message)),
+            output_only: self.output_only,
+        }
+        .send(daemon);
+    }
+    pub(super) fn retry(self, daemon: &mut Daemon, worker: &Worker) -> StartOutcome {
+        PendingControl::start_execution(
+            self.request,
+            self.reply,
+            self.output_only,
+            self.cancelled,
+            daemon,
+            worker,
+        )
+    }
+}
 pub(super) struct PendingControl {
     reply: ControlReply,
     effects: PendingEffects,
@@ -86,38 +133,86 @@ impl PendingControl {
         request: ControlRequest,
         daemon: &mut Daemon,
         worker: &Worker,
-    ) -> Option<Self> {
+    ) -> StartOutcome {
         if request.cancelled() {
-            return None;
+            return StartOutcome::Complete;
         }
         if daemon.quitting && request.body.mutates_state() {
             request
                 .reply
                 .send(json!({"error":"Daemon is shutting down"}));
-            return None;
+            return StartOutcome::Complete;
         }
-        let mut output_only = false;
-        let outcome = (|| {
+        let prepared = (|| {
             if matches!(request.body, Request::Internal(InternalRequest::Hello)) {
-                return Ok(Mutation::unchanged(ControlValue::Hello(daemon.hello())));
+                return Ok(None);
             }
-            let (request, only) = request
+            request
                 .body
-                .into_execution(|pane| daemon.resolve_pane(pane))?;
-            output_only = only;
-            daemon.control(request)
+                .into_execution(|pane| daemon.resolve_pane(pane))
+                .map(Some)
         })();
-        let (result, effects) = match outcome {
-            Ok(Mutation { value, effects }) => (Ok(value), effects),
+        match prepared {
+            Ok(None) => {
+                ControlReply {
+                    sender: request.reply,
+                    result: Ok(ControlValue::Hello(daemon.hello())),
+                    output_only: false,
+                }
+                .send(daemon);
+                StartOutcome::Complete
+            }
+            Ok(Some((exec, output_only))) => Self::start_execution(
+                exec,
+                request.reply,
+                output_only,
+                request.cancelled,
+                daemon,
+                worker,
+            ),
+            Err(error) => {
+                ControlReply {
+                    sender: request.reply,
+                    result: Err(error),
+                    output_only: false,
+                }
+                .send(daemon);
+                StartOutcome::Complete
+            }
+        }
+    }
+
+    fn start_execution(
+        request: ExecutionRequest,
+        sender: Reply,
+        output_only: bool,
+        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        daemon: &mut Daemon,
+        worker: &Worker,
+    ) -> StartOutcome {
+        let (result, effects) = match daemon.control(request) {
+            Ok(ControlStep::NeedIds { request, count }) => {
+                return StartOutcome::WaitingForIds(WaitingControl {
+                    request,
+                    reply: sender,
+                    output_only,
+                    cancelled,
+                    count,
+                });
+            }
+            Ok(ControlStep::Done(Mutation { value, effects })) => (Ok(value), effects),
             Err(error) => (Err(error), Effects::None),
         };
         let reply = ControlReply {
-            sender: request.reply,
+            sender,
             result,
             output_only,
         };
         let progress = effects.start(daemon, worker, SaveMode::Explicit);
-        Self::progress(daemon, reply, progress)
+        match Self::progress(daemon, reply, progress) {
+            Some(pending) => StartOutcome::Saving(pending),
+            None => StartOutcome::Complete,
+        }
     }
 
     fn progress(daemon: &Daemon, reply: ControlReply, progress: Progress) -> Option<Self> {
@@ -251,7 +346,7 @@ impl Daemon {
             tabs,
         })
     }
-    fn control(&mut self, request: ExecutionRequest) -> anyhow::Result<Mutation<ControlValue>> {
+    fn control(&mut self, request: ExecutionRequest) -> anyhow::Result<ControlStep> {
         let value: anyhow::Result<ControlValue> = match request {
             ExecutionRequest::New { directory, name } => {
                 let directory = directory.unwrap_or_else(gmux_platform::unix::paths::home);
@@ -261,7 +356,19 @@ impl Daemon {
                     "{} is not a directory",
                     directory.display()
                 );
-                let tab = self.reserve_ids(2)?;
+                let tab = match self.reserve_ids(2) {
+                    AllocResult::Allocated(first) => first,
+                    AllocResult::NeedRefill => {
+                        return Ok(ControlStep::NeedIds {
+                            request: ExecutionRequest::New {
+                                directory: Some(directory),
+                                name,
+                            },
+                            count: 2,
+                        });
+                    }
+                    AllocResult::Exhausted => anyhow::bail!("No IDs remain"),
+                };
                 let pane = tab + 1;
                 let session = TerminalSession::spawn(
                     pane,
@@ -296,8 +403,8 @@ impl Daemon {
                         directories: HashMap::from([(pane, directory)]),
                     },
                 );
-                return Ok(self.execution_mutation(ControlValue::Command(
-                    CommandOutput::New { tab, pane }.into(),
+                return Ok(ControlStep::Done(self.execution_mutation(
+                    ControlValue::Command(CommandOutput::New { tab, pane }.into()),
                 )));
             }
             ExecutionRequest::Split { pane: target, down } => {
@@ -312,9 +419,18 @@ impl Daemon {
                     "A tab can have at most 24 panes"
                 );
                 let tab_id = tab.id;
+                let pane = match self.reserve_ids(1) {
+                    AllocResult::Allocated(id) => id,
+                    AllocResult::NeedRefill => {
+                        return Ok(ControlStep::NeedIds {
+                            request: ExecutionRequest::Split { pane: target, down },
+                            count: 1,
+                        });
+                    }
+                    AllocResult::Exhausted => anyhow::bail!("No IDs remain"),
+                };
                 self.sessions.get_mut(&target).unwrap().refresh_directory();
                 let directory = self.sessions[&target].directory().to_path_buf();
-                let pane = self.reserve_ids(1)?;
                 let session = TerminalSession::spawn(
                     pane,
                     tab_id,
@@ -328,14 +444,14 @@ impl Daemon {
                 let tab = self.state.tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
                 tab.layout.split(target, pane, down);
                 tab.directories.insert(pane, directory);
-                return Ok(self.execution_mutation(ControlValue::Command(
-                    CommandOutput::Split { pane }.into(),
+                return Ok(ControlStep::Done(self.execution_mutation(
+                    ControlValue::Command(CommandOutput::Split { pane }.into()),
                 )));
             }
             ExecutionRequest::Close { pane } => {
                 self.close(pane);
-                return Ok(self.execution_mutation(ControlValue::Command(
-                    CommandOutput::Done { ok: true }.into(),
+                return Ok(ControlStep::Done(self.execution_mutation(
+                    ControlValue::Command(CommandOutput::Done { ok: true }.into()),
                 )));
             }
             ExecutionRequest::CloseTab { tab } => {
@@ -350,8 +466,8 @@ impl Daemon {
                 for pane in panes {
                     self.close(pane);
                 }
-                return Ok(self.execution_mutation(ControlValue::Command(
-                    CommandOutput::Done { ok: true }.into(),
+                return Ok(ControlStep::Done(self.execution_mutation(
+                    ControlValue::Command(CommandOutput::Done { ok: true }.into()),
                 )));
             }
             ExecutionRequest::Rename { tab, name } => {
@@ -365,8 +481,8 @@ impl Daemon {
                     .ok_or_else(|| anyhow::anyhow!("Tab {tab} does not exist"))?;
                 tab.name = name.to_owned();
                 tab.custom_name = true;
-                return Ok(self.execution_mutation(ControlValue::Command(
-                    CommandOutput::Done { ok: true }.into(),
+                return Ok(ControlStep::Done(self.execution_mutation(
+                    ControlValue::Command(CommandOutput::Done { ok: true }.into()),
                 )));
             }
             ExecutionRequest::ResetName { tab } => {
@@ -383,8 +499,8 @@ impl Daemon {
                 session.refresh_directory();
                 tab.name = session.title();
                 tab.custom_name = false;
-                return Ok(self.execution_mutation(ControlValue::Command(
-                    CommandOutput::Done { ok: true }.into(),
+                return Ok(ControlStep::Done(self.execution_mutation(
+                    ControlValue::Command(CommandOutput::Done { ok: true }.into()),
                 )));
             }
             ExecutionRequest::Scrollback {
@@ -393,7 +509,7 @@ impl Daemon {
             } => {
                 if max_bytes.is_some() || max_lines.is_some() {
                     let limits = self.limits.update(max_bytes, max_lines)?;
-                    return Ok(Mutation {
+                    return Ok(ControlStep::Done(Mutation {
                         value: ControlValue::Execution(ExecutionReply::Scrollback(
                             ScrollbackReply {
                                 limits,
@@ -404,7 +520,7 @@ impl Daemon {
                             },
                         )),
                         effects: Effects::ScrollbackSettings(limits),
-                    });
+                    }));
                 }
                 Ok(ControlValue::Execution(ExecutionReply::Scrollback(
                     ScrollbackReply {
@@ -539,10 +655,10 @@ impl Daemon {
             ))),
             ExecutionRequest::Stop => {
                 let Mutation { value, effects } = self.shutdown();
-                return Ok(Mutation {
+                return Ok(ControlStep::Done(Mutation {
                     value: ControlValue::Execution(ExecutionReply::Stopped(value)),
                     effects,
-                });
+                }));
             }
             ExecutionRequest::List => {
                 Ok(ControlValue::Execution(ExecutionReply::List(self.list()?)))
@@ -575,7 +691,7 @@ impl Daemon {
                 )))
             }
         };
-        Ok(Mutation::unchanged(value?))
+        Ok(ControlStep::Done(Mutation::unchanged(value?)))
     }
     fn hello(&self) -> Value {
         json!({
@@ -617,6 +733,18 @@ mod tests {
         daemon
     }
 
+    fn start_control(
+        request: ControlRequest,
+        daemon: &mut Daemon,
+        worker: &Worker,
+    ) -> Option<PendingControl> {
+        match PendingControl::start(request, daemon, worker) {
+            StartOutcome::Saving(pending) => Some(pending),
+            StartOutcome::Complete => None,
+            StartOutcome::WaitingForIds(_) => panic!("Unexpected ID refill wait in test"),
+        }
+    }
+
     #[test]
     fn live_revision_precedes_save_completion_and_reply_delivery() {
         let mut daemon = daemon();
@@ -626,13 +754,13 @@ mod tests {
         let (rename, reply) = request(
             json!({"method":"_command", "command":{"method":"rename", "tab":1, "name":"After"}}),
         );
-        let pending = PendingControl::start(rename, &mut daemon, &worker).unwrap();
+        let pending = start_control(rename, &mut daemon, &worker).unwrap();
         assert_eq!(daemon.revision, 1);
         assert!(reply.try_recv().is_err());
         // A read observes the published live revision, even before the owner
         // consumes the disk result. Reply delivery itself has no effects.
         let (state, read) = request(json!({"method":"_state"}));
-        assert!(PendingControl::start(state, &mut daemon, &worker).is_none());
+        assert!(start_control(state, &mut daemon, &worker).is_none());
         let state = read.recv().unwrap();
         assert_eq!(state["revision"], 1);
         assert_eq!(state["execution"]["tabs"][0]["name"], "After");
@@ -651,7 +779,7 @@ mod tests {
         assert_eq!(daemon.state.tabs[0].name, "After");
 
         let (invalid, reply) = request(json!({"method":"rename", "tab":1, "name":" "}));
-        assert!(PendingControl::start(invalid, &mut daemon, &worker).is_none());
+        assert!(start_control(invalid, &mut daemon, &worker).is_none());
         assert!(reply.recv().unwrap()["error"].is_string());
         assert_eq!(daemon.revision, 1);
     }
@@ -664,7 +792,7 @@ mod tests {
             Worker::with_save(gmux_platform::unix::ipc::Wake::new().unwrap(), |_| Ok(None));
         worker.finish();
         let (rename, reply) = request(json!({"method":"rename", "tab":1, "name":"Live"}));
-        assert!(PendingControl::start(rename, &mut daemon, &worker).is_none());
+        assert!(start_control(rename, &mut daemon, &worker).is_none());
         assert!(
             reply.recv().unwrap()["warning"]
                 .as_str()
@@ -675,7 +803,7 @@ mod tests {
         assert_eq!(daemon.state.tabs[0].name, "Live");
 
         let (settings, reply) = request(json!({"method":"scrollback", "max_lines":0}));
-        assert!(PendingControl::start(settings, &mut daemon, &worker).is_none());
+        assert!(start_control(settings, &mut daemon, &worker).is_none());
         let reply = reply.recv().unwrap();
         assert_eq!(reply["saved"], false);
         assert_eq!(reply["applied"], false);
@@ -690,7 +818,7 @@ mod tests {
             anyhow::bail!("checkpoint failure")
         });
         let (stop, reply) = request(json!({"method":"stop"}));
-        let pending = PendingControl::start(stop, &mut daemon, &worker).unwrap();
+        let pending = start_control(stop, &mut daemon, &worker).unwrap();
         assert!(daemon.quitting);
         assert!(!daemon.checkpointed);
         worker.finish();

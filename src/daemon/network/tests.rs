@@ -150,7 +150,10 @@ fn control_pipeline_waits_for_completion_and_drains_after_half_close() {
             incoming.try_recv().is_err(),
             "A later command passed its pending predecessor"
         );
-        assert!(super::super::PendingControl::start(request, &mut owner, &worker).is_none());
+        assert!(matches!(
+            super::super::PendingControl::start(request, &mut owner, &worker),
+            super::super::StartOutcome::Complete
+        ));
     }
     let mut output = String::new();
     peer.read_to_string(&mut output).unwrap();
@@ -177,7 +180,10 @@ fn revocation_cancels_queued_handoffs_and_controls_without_retaining_slots() {
     server.set_token(Some("new-credential".into()));
     let mut owner = super::super::Daemon::empty_for_test();
     let worker = crate::persistence::Worker::new(gmux_platform::unix::ipc::Wake::new().unwrap());
-    assert!(super::super::PendingControl::start(request, &mut owner, &worker).is_none());
+    assert!(matches!(
+        super::super::PendingControl::start(request, &mut owner, &worker),
+        super::super::StartOutcome::Complete
+    ));
     assert!(owner.sessions.is_empty());
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     assert_eq!(peer.read(&mut [0]).unwrap(), 0);

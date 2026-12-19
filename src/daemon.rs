@@ -1,6 +1,6 @@
 //! Headless owner of PTYs, terminal engines, and the reconnectable live layout.
 use crate::{
-    persistence::{Save, SavedExecution, Worker},
+    persistence::{AllocResult, IdAllocator, IdWorker, Save, SavedExecution, Worker},
     session::TerminalSession,
 };
 use anyhow::Context;
@@ -38,7 +38,7 @@ mod profile;
 mod remote_access;
 mod resources;
 
-use commands::{ControlRequest, PendingControl};
+use commands::{ControlRequest, PendingControl, StartOutcome, WaitingControl};
 pub use event_loop::run;
 use frontend::Frontend;
 use mutation::{Completion, Effects, Mutation, PendingEffects, Progress};
@@ -80,9 +80,10 @@ fn poll_timeout(deadline: Option<Instant>, now: Instant) -> Option<libc::timespe
     })
 }
 
-fn load_execution() -> anyhow::Result<SavedExecution> {
-    let mut saved = storage::load::<SavedExecution>("execution.json")?;
+fn load_execution() -> anyhow::Result<(SavedExecution, u64)> {
+    let saved = storage::load::<SavedExecution>("execution.json")?;
     let mut used = HashSet::new();
+    let mut max_id = 0u64;
     for (index, tab) in saved.tabs.iter().enumerate() {
         tab.validate().with_context(|| {
             format!(
@@ -97,20 +98,10 @@ fn load_execution() -> anyhow::Result<SavedExecution> {
                 "Duplicate saved ID {id} in tab {} in execution.json",
                 tab.id
             );
-            saved.last_id = saved.last_id.max(id);
+            max_id = max_id.max(id);
         }
     }
-    Ok(saved)
-}
-
-fn reserve_id_range(last_id: &mut u64, count: u64) -> anyhow::Result<u64> {
-    let last = last_id
-        .checked_add(count)
-        .filter(|id| *id < u64::MAX)
-        .ok_or_else(|| anyhow::anyhow!("No IDs remain"))?;
-    let first = *last_id + 1;
-    *last_id = last;
-    Ok(first)
+    Ok((saved, max_id))
 }
 
 fn creation_timestamp(previous: u64, now: SystemTime) -> u64 {
@@ -127,6 +118,7 @@ struct Daemon {
     kitty_media: Option<crate::engine::kitty_media::Loader>,
     graphics_budget: std::rc::Rc<crate::engine::GraphicsBudget>,
     id: DaemonId,
+    ids: IdAllocator,
     remote_access: remote_access::RemoteAccess,
     state: SavedExecution,
     limits: gmux_protocol::retention::ScrollbackLimits,
@@ -183,8 +175,9 @@ impl Daemon {
         let limits =
             storage::load::<gmux_protocol::retention::ScrollbackLimits>("daemon-settings.json")?
                 .resolve()?;
-        let saved = load_execution()?;
-        let id = crate::persistence::daemon_id()?;
+        let (saved, max_restored_id) = load_execution()?;
+        let ids = IdAllocator::open(max_restored_id)?;
+        let id = ids.daemon_id();
         let mut daemon = Self {
             sessions: HashMap::new(),
             reapers: Default::default(),
@@ -192,11 +185,9 @@ impl Daemon {
             graphics_budget: Default::default(),
             limits,
             id,
+            ids,
             remote_access: Default::default(),
-            state: SavedExecution {
-                last_id: saved.last_id,
-                ..Default::default()
-            },
+            state: SavedExecution::default(),
             frontends: HashMap::new(),
             output_budget: Default::default(),
             view_resources: Default::default(),
@@ -312,10 +303,10 @@ impl Daemon {
         anyhow::ensure!(self.sessions.contains_key(&id), "Pane {id} does not exist");
         Ok(id)
     }
-    fn reserve_ids(&mut self, count: u64) -> anyhow::Result<u64> {
-        // Closed panes can still appear in queued packets and command replies.
-        // Persist the high-water mark across restarts, too.
-        reserve_id_range(&mut self.state.last_id, count)
+    fn reserve_ids(&mut self, count: u64) -> AllocResult {
+        // IDs are allocated from a durably reserved block in daemon-id.json so
+        // crashes before execution.json commits can never reuse them.
+        self.ids.allocate(count)
     }
     fn insert_session(&mut self, mut session: TerminalSession) {
         session.attach_reapers(self.reapers.clone());
@@ -429,6 +420,7 @@ impl Daemon {
 #[cfg(test)]
 impl Daemon {
     fn empty_for_test() -> Self {
+        let id = gmux_platform::unix::identity::daemon_id().unwrap();
         Self {
             clipboard: Default::default(),
             sessions: HashMap::new(),
@@ -436,7 +428,8 @@ impl Daemon {
             kitty_media: None,
             graphics_budget: Default::default(),
             limits: Default::default(),
-            id: gmux_platform::unix::identity::daemon_id().unwrap(),
+            id,
+            ids: IdAllocator::for_test(id, 0, 64),
             remote_access: Default::default(),
             state: Default::default(),
             frontends: HashMap::new(),
@@ -469,25 +462,6 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn id_ranges_reserve_both_new_ids_and_preserve_the_last_valid_id_after_failure() {
-        let mut last = u64::MAX - 3;
-        assert_eq!(reserve_id_range(&mut last, 2).unwrap(), u64::MAX - 2);
-        assert_eq!(last, u64::MAX - 1);
-        assert!(reserve_id_range(&mut last, 1).is_err());
-        assert_eq!(last, u64::MAX - 1);
-
-        let mut last = u64::MAX - 2;
-        assert!(reserve_id_range(&mut last, 2).is_err());
-        assert_eq!(
-            last,
-            u64::MAX - 2,
-            "A failed New must not reserve half its IDs"
-        );
-        assert_eq!(reserve_id_range(&mut last, 1).unwrap(), u64::MAX - 1);
-        assert!(reserve_id_range(&mut last, 1).is_err());
-    }
 
     #[test]
     fn creation_timestamps_increase_when_the_clock_repeats_or_moves_backwards() {

@@ -145,10 +145,10 @@ State lives under `$XDG_CONFIG_HOME/gmux/`, normally `~/.config/gmux/`:
 - `clients/gtk/settings.json`: GTK preferences, including `local_daemon_enabled`, which
   defaults to false. It controls the Local Daemon toggle, starts or attaches on
   launch, and enables automatic recovery if the daemon stops while GTK is open.
-- `daemon-id.json`: persistent daemon identity.
+- `daemon-id.json`: daemon identity and the highest reserved tab or pane ID.
 - `daemon-settings.json`: daemon-owned per-terminal scrollback retention policy.
 - `execution.json`: local tabs and their creation times, pane topology,
-  directories, checkpoint references, and the tab/pane ID allocation counter.
+  directories, and checkpoint references.
 - `clients/gtk/state.json`: frontend-owned workspace definitions, starting
   directories keyed by daemon identity, workspace ID allocation, qualified tab
   presentation and assignments, selection, split proportions, and window defaults.
@@ -183,10 +183,15 @@ execution command reply and preserves any execution save warning. A client
 presentation save cannot make unsaved execution durable. Missing presentation
 uses default split proportions and leaves a tab unassigned.
 
-Daemon identity survives restarts and address changes. Tab and pane IDs are scoped
-to that identity and never reused after deletion or restart. Workspace IDs belong
-to the desktop catalog. Desktop saves preserve records belonging to other daemons;
-those records cannot start local processes.
+Daemon identity survives restarts and address changes. A daemon never reuses
+a tab or pane ID, even after deletion or a crash. It reserves blocks of IDs
+before use and skips unused IDs on restart. If a command needs another block
+and the daemon cannot save it, the command fails without starting a shell or
+changing the layout. Removing `daemon-id.json` gives the daemon a new identity
+on the next start.
+
+Workspace IDs belong to the desktop catalog. Desktop saves preserve records
+belonging to other daemons. Those records cannot start local processes.
 
 Build and install the frontend and daemon from the same revision.
 

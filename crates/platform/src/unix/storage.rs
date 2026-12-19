@@ -228,12 +228,7 @@ fn save_at<T: Serialize + serde::de::DeserializeOwned + Default>(
     with_lock_at(path, || save_locked_at(path, value))
 }
 
-/// Hold the state writer lock through publication and any dependent cleanup.
-pub fn with_lock_at<T>(
-    path: &Path,
-    operation: impl FnOnce() -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    use std::os::fd::AsRawFd;
+fn open_state_lock(path: &Path) -> anyhow::Result<File> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
         .file_name()
@@ -241,7 +236,16 @@ pub fn with_lock_at<T>(
     let mut lock_name = std::ffi::OsString::from(".");
     lock_name.push(name);
     lock_name.push(".lock");
-    let lock = open_lock(&parent.join(lock_name))?;
+    Ok(open_lock(&parent.join(lock_name))?)
+}
+
+/// Hold the state writer lock through publication and any dependent cleanup.
+pub fn with_lock_at<T>(
+    path: &Path,
+    operation: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    use std::os::fd::AsRawFd;
+    let lock = open_state_lock(path)?;
     loop {
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
             break;
@@ -252,6 +256,18 @@ pub fn with_lock_at<T>(
         }
     }
     operation()
+}
+
+/// Like `with_lock_at`, but returns `Ok(None)` immediately if another process
+/// holds the cooperative lock.
+pub fn try_with_lock_at<T>(
+    path: &Path,
+    operation: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<Option<T>> {
+    let Some(_lock) = try_lock(open_state_lock(path)?)? else {
+        return Ok(None);
+    };
+    operation().map(Some)
 }
 
 /// The caller must hold this path's state writer lock.
@@ -285,6 +301,11 @@ pub fn save_prepared_locked_at<T: Serialize + serde::de::DeserializeOwned + Defa
     )
 }
 
+/// Sync the parent directory of `path` to make directory entry updates durable.
+pub fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    File::open(path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()
+}
+
 /// Publish bytes durably. Callers serialize ownership and validate as needed.
 pub fn atomic_write_at(
     path: &Path,
@@ -292,7 +313,7 @@ pub fn atomic_write_at(
     validate: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     atomic_write_file_at(path, write, validate)?;
-    std::fs::File::open(path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()?;
+    sync_parent_dir(path)?;
     Ok(())
 }
 
