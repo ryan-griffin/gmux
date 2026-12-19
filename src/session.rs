@@ -1,5 +1,7 @@
 //! Terminal processes and state, independent of GTK widgets and rendering.
 
+mod shell;
+
 use crate::{
     engine::{Engine, kitty_media},
     scrollback::PaneCheckpoint,
@@ -12,6 +14,7 @@ use gmux_protocol::{
     transport::{KeyAction, KeyLayout},
 };
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use shell::ShellTracker;
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -147,6 +150,7 @@ pub(crate) struct TerminalSession {
     graphics_deadline: Option<Instant>,
     pty: Option<Pty>,
     pid: Option<u32>,
+    shell: ShellTracker,
     directory: PathBuf,
     geometry: TerminalGeometry,
     exited: bool,
@@ -256,21 +260,21 @@ impl TerminalSession {
     pub(crate) fn progress_deadline(&self) -> Option<Instant> {
         self.engine.progress_deadline()
     }
+    fn pty_local_flags(&self) -> Option<libc::tcflag_t> {
+        let fd = self.pty.as_ref()?.master.as_raw_fd()?;
+        let mut termios = std::mem::MaybeUninit::<libc::termios>::zeroed();
+        // tcgetattr initializes termios on success.
+        unsafe {
+            (libc::tcgetattr(fd, termios.as_mut_ptr()) == 0).then(|| termios.assume_init().c_lflag)
+        }
+    }
+
     fn pty_password_input(&self) -> bool {
+        // Canonical input with echo disabled is commonly used for passwords.
         !self.exited
             && self
-                .pty
-                .as_ref()
-                .and_then(|pty| pty.master.as_raw_fd())
-                .is_some_and(|fd| {
-                    let mut termios = std::mem::MaybeUninit::<libc::termios>::zeroed();
-                    // Canonical input with echo disabled is commonly used for passwords.
-                    unsafe {
-                        libc::tcgetattr(fd, termios.as_mut_ptr()) == 0
-                            && termios.assume_init().c_lflag & (libc::ICANON | libc::ECHO)
-                                == libc::ICANON
-                    }
-                })
+                .pty_local_flags()
+                .is_some_and(|flags| flags & (libc::ICANON | libc::ECHO) == libc::ICANON)
     }
     pub(crate) fn refresh_password_input(&mut self) -> bool {
         self.engine
@@ -439,6 +443,7 @@ impl TerminalSession {
         }
         let child = pair.slave.spawn_command(command)?;
         let pid = child.process_id();
+        let shell = ShellTracker::new(pid);
         drop(pair.slave);
         Ok(Self {
             id,
@@ -454,6 +459,7 @@ impl TerminalSession {
                 eof: false,
             }),
             pid,
+            shell,
             directory,
             geometry: TerminalGeometry {
                 pty: size,
@@ -534,6 +540,9 @@ impl TerminalSession {
             if enter {
                 pending.push_back(b'\r');
             }
+        }
+        if !reply {
+            self.shell.record_input(self.pid, bytes, enter);
         }
         Ok(())
     }
@@ -838,6 +847,7 @@ impl TerminalSession {
         {
             update.error = Some(error.to_string());
         }
+        self.shell.handle_events(self.pid, &mut self.engine);
         if self.engine.take_directory_update() {
             let previous = self.directory.clone();
             self.refresh_directory();
@@ -901,6 +911,7 @@ impl TerminalSession {
         if self.exited {
             return;
         }
+        self.shell.refresh(self.pid, &mut self.engine);
         let actual_directory = self
             .foreground_pid()
             .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).ok());
@@ -918,9 +929,17 @@ impl TerminalSession {
         self.refresh_title(None);
     }
 
+    pub(crate) fn busy_for_close(&mut self) -> bool {
+        if !self.exited {
+            self.shell.refresh(self.pid, &mut self.engine);
+        }
+        self.busy()
+    }
+
     pub(crate) fn busy(&self) -> bool {
         !self.exited
-            && (self.engine.semantic_busy()
+            && (self.shell.replaced()
+                || self.engine.semantic_busy()
                 || self
                     .foreground_pid()
                     .zip(self.pid)
@@ -1202,6 +1221,8 @@ mod uri_tests {
 
 #[cfg(test)]
 mod tests {
+    mod shell;
+
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
