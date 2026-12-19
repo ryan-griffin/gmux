@@ -909,6 +909,9 @@ impl Ui {
                     .is_some_and(|id| sessions.connected(id))
             };
             if local_connected {
+                if state.is_expired() {
+                    return;
+                }
                 ui.save_session();
                 ui.request_stop(Some(state), move |ui, result| {
                     let result = result.and_then(|value| Ok(serde_json::to_value(value)?));
@@ -987,6 +990,9 @@ impl Ui {
                     return;
                 }
             };
+            if state.is_expired() {
+                return;
+            }
             ui.save_session();
             ui.request_reply(body, Some(state), move |ui, result| {
                 let result = result.and_then(|raw| {
@@ -1071,15 +1077,21 @@ impl Ui {
                 && end.is_none()
                 && ui.sessions.borrow().is_visible(pane.id)
             {
-                if !state.begin() {
+                if state.is_expired() {
                     return;
                 }
                 if !*ansi {
+                    if !state.begin() {
+                        return;
+                    }
                     let _ = reply.try_send(json!({"text":pane.text()}));
                     return;
                 }
                 let frame = pane.session.borrow().snapshot().frame;
                 if frame.rows == 0 {
+                    if !state.begin() {
+                        return;
+                    }
                     let _ = reply.try_send(json!({"text":""}));
                     return;
                 }

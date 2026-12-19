@@ -418,6 +418,19 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         assert launcher.wait(timeout=8) == 0
         assert view()["daemon"] == identities[0]
 
+    with scenario("a started local tab keeps its workspace after the GTK caller times out"):
+        workspace = a.rpc("workspace-add", name="Delayed save")["workspace"]
+        with (a.config / ".execution.json.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            reply = a.rpc("new", connection="local", workspace=workspace, name="Delayed",
+                          _gmux_deadline_ns=time.monotonic_ns() + 1_000_000_000, check=False, timeout=4)
+            assert reply.get("error") == "Application did not respond", reply
+            delayed = next(t for t in a.rpc("list", client=False)["tabs"] if t["name"] == "Delayed")
+        wait_for(lambda: any(t["reference"] == delayed["reference"] and t.get("workspace") == workspace
+                             for t in view()["tabs"]), message="GTK lost the workspace of a started tab")
+        a.rpc("close-tab", connection="local", tab=delayed["id"])
+        a.rpc("workspace-remove", workspace=workspace)
+
     with scenario("explicit local selectors reject implicit targets on an active remote tab"):
         assert view()["daemon"] == identities[0]
         a.rpc("focus", connection="server", pane=own[1]["pane"])

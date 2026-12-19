@@ -230,17 +230,17 @@ impl Endpoint {
         if state.is_some_and(RequestState::is_expired) {
             anyhow::bail!("Application did not respond");
         }
-        let (response_deadline, write_deadline) = unix_deadlines(state);
-        runtime::deadline(response_deadline, async {
-            let mut stream = connect_unix(control).await.map_err(|e| {
+        let deadlines = unix_deadlines(state);
+        let mut stream = runtime::deadline(deadlines.start, async {
+            connect_unix(control).await.map_err(|e| {
                 anyhow::anyhow!(
                     "Cannot connect to gmux at {}: {e}. Run gmux serve first.",
                     control.display()
                 )
-            })?;
-            exchange_unix_bytes(&mut stream, body, state, write_deadline).await
+            })
         })
-        .await
+        .await?;
+        exchange_unix_bytes(&mut stream, body, state, deadlines).await
     }
     /// Decode a control request at an RPC boundary and carry its typed execution
     /// reply back to the caller. Unix requests retain daemon-side implicit targets.
@@ -294,12 +294,11 @@ impl Endpoint {
         context: &RequestContext,
     ) -> anyhow::Result<Option<Value>> {
         context.check()?;
-        let (response_deadline, write_deadline) = unix_deadlines(context.state.as_ref());
-        runtime::cancellable(
-            context.cancellation.as_ref(),
-            runtime::deadline(response_deadline, async {
-                let mut stream = match connect_unix(control).await {
-                    Ok(stream) => stream,
+        let deadlines = unix_deadlines(context.state.as_ref());
+        runtime::cancellable(context.cancellation.as_ref(), async {
+            let stream = runtime::deadline(deadlines.start, async {
+                match connect_unix(control).await {
+                    Ok(stream) => Ok(Some(stream)),
                     Err(error)
                         if matches!(
                             error.kind(),
@@ -307,18 +306,21 @@ impl Endpoint {
                         ) =>
                     {
                         context.check()?;
-                        return Ok(None);
+                        Ok(None)
                     }
-                    Err(error) => return Err(error.into()),
-                };
-                let bytes =
-                    exchange_unix_bytes(&mut stream, &body, context.state.as_ref(), write_deadline)
-                        .await?;
-                let value = gmux_protocol::json::parse(&bytes)?;
-                gmux_protocol::network::check_error(&value)?;
-                Ok(Some(value))
-            }),
-        )
+                    Err(error) => Err(error.into()),
+                }
+            })
+            .await?;
+            let Some(mut stream) = stream else {
+                return Ok(None);
+            };
+            let bytes =
+                exchange_unix_bytes(&mut stream, &body, context.state.as_ref(), deadlines).await?;
+            let value = gmux_protocol::json::parse(&bytes)?;
+            gmux_protocol::network::check_error(&value)?;
+            Ok(Some(value))
+        })
         .await
     }
     pub async fn state_async(
@@ -476,36 +478,40 @@ impl Endpoint {
         }
     }
 }
-fn unix_deadlines(state: Option<&RequestState>) -> (std::time::Instant, std::time::Instant) {
+struct UnixDeadlines {
+    start: std::time::Instant,
+    write: std::time::Instant,
+    read: std::time::Instant,
+}
+
+fn unix_deadlines(state: Option<&RequestState>) -> UnixDeadlines {
     let now = std::time::Instant::now();
-    let response = state.map_or_else(
-        || now + gmux_platform::unix::ipc::RESPONSE_TIMEOUT,
-        |state| {
-            state
-                .deadline()
-                .min(now + gmux_platform::unix::ipc::RESPONSE_TIMEOUT)
-        },
-    );
-    let write = (now + gmux_platform::unix::ipc::REQUEST_TIMEOUT).min(response);
-    (response, write)
+    // The daemon enforces the start deadline. Keep the reply channel open for claimed work.
+    let read = now + gmux_platform::unix::ipc::RESPONSE_TIMEOUT;
+    let start = state.map_or(read, |state| state.deadline().min(read));
+    let write = (now + gmux_platform::unix::ipc::REQUEST_TIMEOUT).min(start);
+    UnixDeadlines { start, write, read }
 }
 
 async fn exchange_unix_bytes(
     stream: &mut tokio::net::UnixStream,
     body: &impl serde::Serialize,
     state: Option<&RequestState>,
-    write_deadline: std::time::Instant,
+    deadlines: UnixDeadlines,
 ) -> anyhow::Result<Vec<u8>> {
     use tokio::io::AsyncWriteExt;
     let bytes = gmux_platform::unix::ipc::encode_request(body, state)?;
-    runtime::deadline(write_deadline, async {
+    runtime::deadline(deadlines.write, async {
         stream.write_all(&bytes).await?;
         Ok(())
     })
     .await?;
-    io::read_json_bytes(
-        &mut tokio::io::BufReader::new(stream),
-        gmux_protocol::transport::MAX_PACKET,
+    runtime::deadline(
+        deadlines.read,
+        io::read_json_bytes(
+            &mut tokio::io::BufReader::new(stream),
+            gmux_protocol::transport::MAX_PACKET,
+        ),
     )
     .await
 }
@@ -868,6 +874,39 @@ mod tests {
         assert_eq!(seen[4]["tab"], 3);
         assert_eq!(seen[5]["session"]["width"], 3);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn forwarded_unix_request_waits_for_completion_past_start_deadline() {
+        let path = std::env::temp_dir().join(format!(
+            "gmux-forwarded-completion-{}.sock",
+            gmux_platform::unix::identity::daemon_id().unwrap()
+        ));
+        let server =
+            gmux_platform::unix::ipc::Server::start_at(path.clone(), Wake::new().unwrap()).unwrap();
+        let endpoint = Endpoint::unix(path.clone(), companion_at(&path, ".stream"));
+        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        let client = std::thread::spawn(move || {
+            runtime::block_on(endpoint.call_async(
+                serde_json::json!({"method":"new"}),
+                &RequestContext {
+                    cancellation: None,
+                    state: Some(RequestState::with_deadline(deadline)),
+                },
+            ))
+        });
+        let request = server
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(request.state.deadline() <= deadline);
+        assert!(request.state.begin());
+        std::thread::sleep(
+            deadline.saturating_duration_since(std::time::Instant::now())
+                + Duration::from_millis(30),
+        );
+        request.reply.send(serde_json::json!({"ok":true})).unwrap();
+        assert_eq!(client.join().unwrap().unwrap()["ok"], true);
     }
 }
 

@@ -149,8 +149,8 @@ impl RequestContext {
 
 /// Coordinates timeout expiry between the IPC server thread and a handler
 /// before work begins. Once [`Self::begin`] succeeds, timeout expiry no longer
-/// cancels the in-progress work, though the server still stops waiting at its
-/// deadline.
+/// cancels the in-progress work. Forwarded requests can deliver a reply
+/// until the server's own response deadline.
 #[derive(Clone)]
 pub struct RequestState(Arc<RequestStateInner>);
 
@@ -199,6 +199,10 @@ impl RequestState {
             Ok(_) => true,
             Err(current) => current == REQUEST_STARTED,
         }
+    }
+
+    fn is_started(&self) -> bool {
+        self.0.phase.load(Ordering::Acquire) == REQUEST_STARTED
     }
 
     fn remaining(&self) -> Duration {
@@ -290,37 +294,62 @@ fn canonical_deadline_prefix_len(line: &str) -> Option<usize> {
 fn parse_request_line(
     line: &str,
     max_timeout: Duration,
-) -> Result<Option<(Value, Instant)>, &'static str> {
+) -> Result<Option<(Value, Instant, Instant)>, &'static str> {
     let metadata_bytes = canonical_deadline_prefix_len(line).unwrap_or(0);
     if line.len() - metadata_bytes > MAX_REQUEST_BYTES {
         return Err("Request is too large");
     }
     let mut body =
         gmux_protocol::json::parse(line.as_bytes()).map_err(|_| "Invalid JSON request")?;
-    let deadline = extract_deadline(&mut body, max_timeout)?;
-    Ok(deadline.map(|deadline| (body, deadline)))
+    let deadlines = extract_deadline(&mut body, max_timeout)?;
+    Ok(deadlines.map(|(start, completion)| (body, start, completion)))
 }
 
 fn extract_deadline(
     body: &mut Value,
     max_timeout: Duration,
-) -> Result<Option<Instant>, &'static str> {
+) -> Result<Option<(Instant, Instant)>, &'static str> {
+    let now = Instant::now();
+    let completion_deadline = now + max_timeout;
     let Some(value) = body
         .as_object_mut()
         .and_then(|object| object.remove(DEADLINE_FIELD))
     else {
-        return Ok(Some(Instant::now() + max_timeout));
+        return Ok(Some((completion_deadline, completion_deadline)));
     };
     let Some(target_ns) = value.as_u64() else {
         return Err("Invalid request deadline");
     };
-    let now = Instant::now();
     let now_ns = monotonic_now_ns().ok_or("Monotonic clock unavailable")?;
     let remaining = Duration::from_nanos(target_ns.saturating_sub(now_ns));
     if remaining.is_zero() {
         return Ok(None);
     }
-    Ok(Some(now + remaining.min(max_timeout)))
+    Ok(Some((
+        now + remaining.min(max_timeout),
+        completion_deadline,
+    )))
+}
+
+fn wait_for_reply(
+    response: &mpsc::Receiver<Value>,
+    state: &RequestState,
+    completion_deadline: Instant,
+    wake: &Wake,
+) -> Value {
+    let result = match response.recv_timeout(state.remaining()) {
+        Err(mpsc::RecvTimeoutError::Timeout) if state.cancel_if_pending() => {
+            wake.notify();
+            Err(mpsc::RecvTimeoutError::Timeout)
+        }
+        Err(mpsc::RecvTimeoutError::Timeout)
+            if state.is_started() && completion_deadline > state.deadline() =>
+        {
+            response.recv_timeout(completion_deadline.saturating_duration_since(Instant::now()))
+        }
+        result => result,
+    };
+    result.unwrap_or_else(|_| serde_json::json!({"error": "Application did not respond"}))
 }
 
 pub struct Request {
@@ -588,9 +617,9 @@ impl Server {
                         match parse_request_line(&line, timeout) {
                             Err(error) => serde_json::json!({"error": error}),
                             Ok(None) => serde_json::json!({"error": "Application did not respond"}),
-                            Ok(Some((body, deadline))) => {
+                            Ok(Some((body, start_deadline, completion_deadline))) => {
                                 let (reply, response) = mpsc::sync_channel(1);
-                                let state = RequestState::with_deadline(deadline);
+                                let state = RequestState::with_deadline(start_deadline);
                                 if sender
                                     .try_send(Request {
                                         body,
@@ -602,16 +631,7 @@ impl Server {
                                     serde_json::json!({"error": "Request queue is full"})
                                 } else {
                                     wake.notify();
-                                    response
-                                        .recv_timeout(state.remaining())
-                                        .unwrap_or_else(|error| {
-                                            if matches!(error, mpsc::RecvTimeoutError::Timeout)
-                                                && state.cancel_if_pending()
-                                            {
-                                                wake.notify();
-                                            }
-                                            serde_json::json!({"error": "Application did not respond"})
-                                        })
+                                    wait_for_reply(&response, &state, completion_deadline, &wake)
                                 }
                             }
                         }
@@ -764,20 +784,17 @@ fn call_on(
         .as_ref()
         .map(|cancellation| cancellation.register(&stream))
         .transpose()?;
-    let (read_timeout, write_timeout) = if let Some(state) = &context.state {
+    let write_timeout = if let Some(state) = &context.state {
         let remaining = state.remaining();
         anyhow::ensure!(
             !remaining.is_zero() && !state.is_expired(),
             "Application did not respond"
         );
-        (
-            remaining.min(RESPONSE_TIMEOUT),
-            remaining.min(REQUEST_TIMEOUT),
-        )
+        remaining.min(REQUEST_TIMEOUT)
     } else {
-        (RESPONSE_TIMEOUT, REQUEST_TIMEOUT)
+        REQUEST_TIMEOUT
     };
-    stream.set_read_timeout(Some(read_timeout))?;
+    stream.set_read_timeout(Some(RESPONSE_TIMEOUT))?;
     stream.set_write_timeout(Some(write_timeout))?;
     let result = (|| {
         let bytes = encode_request(&request, context.state.as_ref())?;
@@ -979,18 +996,29 @@ mod tests {
         ));
         let wake = Wake::new().unwrap();
         let server =
-            Server::start_at_with_timeout(path.clone(), wake.clone(), Duration::from_millis(150))
+            Server::start_at_with_timeout(path.clone(), wake.clone(), Duration::from_secs(4))
                 .unwrap();
 
         wake.drain();
-        let client_path = path.clone();
-        let client =
-            std::thread::spawn(move || call_at(&client_path, serde_json::json!({"method": "new"})));
+        let client = std::thread::spawn(move || {
+            call_if_running_with_context(
+                &path,
+                serde_json::json!({"method": "new"}),
+                &RequestContext {
+                    cancellation: None,
+                    state: Some(RequestState::with_deadline(
+                        Instant::now() + Duration::from_millis(250),
+                    )),
+                },
+            )
+        });
         let request = server
             .receiver
             .recv_timeout(Duration::from_secs(2))
             .unwrap();
+        let before = Instant::now();
         let error = client.join().unwrap().unwrap_err().to_string();
+        assert!(before.elapsed() < Duration::from_secs(2));
         assert_eq!(error, "Application did not respond");
         assert!(request.state.is_expired());
         assert!(!request.state.begin());
@@ -1018,12 +1046,13 @@ mod tests {
         let body = serde_json::json!({"method": "hello"});
         let bytes = encode_request(&body, Some(&original)).unwrap();
         let mut forwarded = gmux_protocol::json::parse(&bytes).unwrap();
-        let deadline = extract_deadline(&mut forwarded, SERVER_RESPONSE_TIMEOUT)
+        let (deadline, completion) = extract_deadline(&mut forwarded, SERVER_RESPONSE_TIMEOUT)
             .unwrap()
             .unwrap();
         assert_eq!(forwarded, body);
         assert!(deadline <= original.deadline());
         assert!(deadline > Instant::now());
+        assert!(completion > deadline);
 
         let mut expired = serde_json::json!({DEADLINE_FIELD: 0});
         assert_eq!(
@@ -1035,11 +1064,24 @@ mod tests {
 
         let mut oversized = serde_json::json!({DEADLINE_FIELD: u64::MAX});
         let before = Instant::now();
-        let clamped = extract_deadline(&mut oversized, SERVER_RESPONSE_TIMEOUT)
+        let (clamped, completion) = extract_deadline(&mut oversized, SERVER_RESPONSE_TIMEOUT)
             .unwrap()
             .unwrap();
         assert!(clamped >= before + SERVER_RESPONSE_TIMEOUT);
         assert!(clamped <= Instant::now() + SERVER_RESPONSE_TIMEOUT);
+        assert_eq!(clamped, completion);
+    }
+
+    #[test]
+    fn claimed_request_still_times_out_at_the_completion_deadline() {
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let wake = Wake::new().unwrap();
+        let state = RequestState::with_deadline(Instant::now() + Duration::from_millis(50));
+        assert!(state.begin());
+        let completion = state.deadline() + Duration::from_millis(50);
+        let reply = wait_for_reply(&rx, &state, completion, &wake);
+        assert_eq!(reply["error"], "Application did not respond");
+        assert!(Instant::now() >= completion);
     }
 
     #[test]
@@ -1061,7 +1103,7 @@ mod tests {
         let max_body = send_with_len(MAX_REQUEST_BYTES);
         let plain = String::from_utf8(encode_request(&max_body, None).unwrap()).unwrap();
         assert_eq!(plain.len(), MAX_REQUEST_BYTES);
-        let (parsed, _) = parse_request_line(&plain, SERVER_RESPONSE_TIMEOUT)
+        let (parsed, _, _) = parse_request_line(&plain, SERVER_RESPONSE_TIMEOUT)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -1072,7 +1114,7 @@ mod tests {
         let forwarded =
             String::from_utf8(encode_request(&max_body, Some(&state)).unwrap()).unwrap();
         assert!(forwarded.len() > MAX_REQUEST_BYTES);
-        let (parsed, deadline) = parse_request_line(&forwarded, SERVER_RESPONSE_TIMEOUT)
+        let (parsed, deadline, _) = parse_request_line(&forwarded, SERVER_RESPONSE_TIMEOUT)
             .unwrap()
             .unwrap();
         assert!(parsed.get(DEADLINE_FIELD).is_none());

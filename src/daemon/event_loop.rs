@@ -648,7 +648,7 @@ fn complete_id_refill(
             {
                 waiting.fail(daemon, format!("Could not durably reserve IDs: {error}"));
             } else {
-                eprintln!("Could not prefetch ID reservation: {error}");
+                eprintln!("Could not reserve IDs: {error}");
             }
         }
     }

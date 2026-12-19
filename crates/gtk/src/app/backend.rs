@@ -135,6 +135,13 @@ impl Ui {
         state: Option<gmux_platform::unix::ipc::RequestState>,
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<CommandResult>) + 'static,
     ) {
+        if state
+            .as_ref()
+            .is_some_and(gmux_platform::unix::ipc::RequestState::is_expired)
+        {
+            callback(self, Err(anyhow::anyhow!("Application did not respond")));
+            return;
+        }
         let route = (|| {
             Controller::resolve(
                 &mut command,
@@ -167,7 +174,15 @@ impl Ui {
             }
             self.sessions.borrow().route_command(command, destination)
         })();
-        let submission = route.and_then(|route| self.controller.borrow_mut().begin(route));
+        let submission = route.and_then(|route| {
+            if state
+                .as_ref()
+                .is_some_and(gmux_platform::unix::ipc::RequestState::is_expired)
+            {
+                anyhow::bail!("Application did not respond");
+            }
+            self.controller.borrow_mut().begin(route)
+        });
         match submission {
             Ok((id, request)) => {
                 self.save_session();
