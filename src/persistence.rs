@@ -1,35 +1,17 @@
 //! Ordered disk writes outside the daemon's PTY owner thread.
 use crate::scrollback::{Checkpoint, Refresh};
 use gmux_platform::unix::storage;
-use gmux_protocol::model::DaemonId;
 use std::{
     cell::Cell,
     collections::VecDeque,
-    path::Path,
     sync::{Arc, Condvar, Mutex, mpsc},
     thread::JoinHandle,
 };
 
 mod execution;
+mod ids;
 pub(crate) use execution::SavedExecution;
-
-pub(crate) fn daemon_id() -> anyhow::Result<DaemonId> {
-    storage::with_state_lock("daemon-id.json", identity_at)
-}
-fn identity_at(path: &Path) -> anyhow::Result<DaemonId> {
-    let saved: Option<DaemonId> = storage::load_at(path)?;
-    if let Some(id) = saved {
-        return Ok(id);
-    }
-    anyhow::ensure!(
-        !path.exists(),
-        "Invalid daemon identity in {}",
-        storage::diagnostic_path(path).display()
-    );
-    let id = gmux_platform::unix::identity::daemon_id()?;
-    storage::save_locked_at(path, &Some(id))?;
-    Ok(id)
-}
+pub(crate) use ids::{AllocResult, IdAllocator, IdWorker};
 pub(crate) enum Save {
     Execution(SavedExecution),
     Settings(gmux_protocol::retention::ScrollbackLimits, Option<Refresh>),
@@ -167,9 +149,8 @@ mod tests {
         use gmux_protocol::model::ExecutionSnapshot;
         use serde_json::json;
 
-        // A disk record with deleted IDs above every live ID and a committed checkpoint.
+        // A disk record with a committed checkpoint; ID reservations live separately.
         let disk = json!({
-            "last_id": 900,
             "scrollback": {"2": "2-0123456789abcdef0123456789abcdef.snapshot"},
             "tabs": [{
                 "id": 1, "created_at": 10, "name": "Build", "custom_name": true,
@@ -185,39 +166,8 @@ mod tests {
         assert!(serde_json::from_value::<SavedExecution>(snapshot.clone()).is_err());
         let decoded: ExecutionSnapshot = serde_json::from_value(snapshot.clone()).unwrap();
         assert_eq!(serde_json::to_value(decoded).unwrap(), snapshot);
-        // Projection cannot mutate checkpoint ownership or the durable ID reservation.
+        // Projection cannot mutate checkpoint ownership.
         assert_eq!(serde_json::to_value(saved).unwrap(), disk);
-    }
-
-    #[test]
-    fn daemon_identity_is_durable_and_concurrent_initialization_keeps_one_id() {
-        let directory = std::env::temp_dir().join(format!(
-            "gmux-identity-{}-{}",
-            std::process::id(),
-            gmux_platform::unix::identity::daemon_id().unwrap()
-        ));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("daemon-id.json");
-        std::thread::scope(|scope| {
-            let writers: Vec<_> = (0..8)
-                .map(|_| {
-                    let path = &path;
-                    scope.spawn(move || storage::with_lock_at(path, || identity_at(path)).unwrap())
-                })
-                .collect();
-            let ids: Vec<_> = writers
-                .into_iter()
-                .map(|writer| writer.join().unwrap())
-                .collect();
-            assert!(ids.iter().all(|id| *id == ids[0]));
-            assert_eq!(identity_at(&path).unwrap(), ids[0]);
-        });
-        for invalid in ["null", "\"bad-id\"", "{broken"] {
-            std::fs::write(&path, invalid).unwrap();
-            assert!(storage::with_lock_at(&path, || identity_at(&path)).is_err());
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
-        }
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -230,11 +180,12 @@ mod tests {
             move |save| {
                 match save {
                     Save::Execution(value) => {
-                        if value.last_id == 1 {
+                        let id = value.tabs[0].id;
+                        if id == 1 {
                             started.send(()).unwrap();
                             gate.recv_timeout(Duration::from_secs(3)).unwrap();
                         }
-                        seen.send(value.last_id).unwrap();
+                        seen.send(id).unwrap();
                     }
                     Save::Prune => seen.send(6).unwrap(),
                     _ => panic!("Expected execution"),
@@ -242,9 +193,16 @@ mod tests {
                 Ok(None)
             },
         );
-        let session = |last_id| {
+        let session = |id| {
             Save::Execution(SavedExecution {
-                last_id,
+                tabs: vec![gmux_protocol::model::ExecutionTab {
+                    id,
+                    created_at: id,
+                    name: String::new(),
+                    custom_name: false,
+                    layout: gmux_protocol::model::PaneTree::Pane(id + 1),
+                    directories: Default::default(),
+                }],
                 ..Default::default()
             })
         };

@@ -1,0 +1,641 @@
+//! Persistent daemon identity coupled with durable monotonic tab/pane ID reservation.
+use gmux_platform::unix::storage;
+use gmux_protocol::model::DaemonId;
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, mpsc},
+    thread::JoinHandle,
+};
+
+pub(crate) const FILE_NAME: &str = "daemon-id.json";
+/// Reserve enough IDs per sync to keep routine creations off the disk path
+/// while keeping restart gaps small and readable.
+pub(crate) const DEFAULT_BLOCK_SIZE: u64 = 64;
+const MAX_ID: u64 = u64::MAX - 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DaemonIdentity {
+    daemon: DaemonId,
+    /// Highest tab or pane ID durably reserved for this daemon identity.
+    reserved_through: u64,
+}
+
+fn load_identity_at(path: &Path) -> anyhow::Result<Option<DaemonIdentity>> {
+    let saved: Option<DaemonIdentity> = storage::load_at(path)?;
+    if let Some(identity) = saved {
+        anyhow::ensure!(
+            identity.reserved_through <= MAX_ID,
+            "Invalid ID reservation in {}: exceeds maximum ID",
+            storage::diagnostic_path(path).display()
+        );
+        return Ok(Some(identity));
+    }
+    // Reject explicit JSON `null` or broken symlinks rather than replacing them.
+    anyhow::ensure!(
+        path.symlink_metadata().is_err(),
+        "Invalid daemon identity in {}",
+        storage::diagnostic_path(path).display()
+    );
+    Ok(None)
+}
+
+fn block_target(from: u64, block_size: u64) -> Option<u64> {
+    if from >= MAX_ID {
+        return None;
+    }
+    Some(from.saturating_add(block_size.max(1)).min(MAX_ID))
+}
+
+fn write_identity_locked(path: &Path, value: DaemonIdentity, creating: bool) -> anyhow::Result<()> {
+    storage::atomic_write_at(
+        path,
+        |writer| {
+            serde_json::to_writer_pretty(writer, &value)?;
+            Ok(())
+        },
+        || {
+            let latest = load_identity_at(path)?;
+            if creating {
+                anyhow::ensure!(latest.is_none(), "Daemon identity changed during save");
+            } else {
+                anyhow::ensure!(
+                    latest.is_some_and(|current| current.daemon == value.daemon
+                        && current.reserved_through <= value.reserved_through),
+                    "Daemon identity or ID reservation changed during save"
+                );
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Durably advance `daemon-id.json` for `daemon` to at least `minimum`.
+/// Uses a non-blocking cooperative lock so external contention never hangs
+/// shutdown, and always confirms parent directory durability even when the file
+/// already contains `>= minimum` (e.g., after a rename whose directory sync failed).
+fn reserve_ids_at(path: &Path, daemon: DaemonId, minimum: u64) -> anyhow::Result<u64> {
+    anyhow::ensure!(minimum <= MAX_ID, "No IDs remain");
+    storage::try_with_lock_at(path, || {
+        let current = load_identity_at(path)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Daemon identity is missing in {}",
+                storage::diagnostic_path(path).display()
+            )
+        })?;
+        anyhow::ensure!(
+            current.daemon == daemon,
+            "Daemon identity changed in {}",
+            storage::diagnostic_path(path).display()
+        );
+        let reserved = current.reserved_through.max(minimum);
+        if reserved > current.reserved_through {
+            write_identity_locked(
+                path,
+                DaemonIdentity {
+                    daemon,
+                    reserved_through: reserved,
+                },
+                false,
+            )?;
+        } else {
+            storage::sync_parent_dir(path)?;
+        }
+        Ok(reserved)
+    })?
+    .ok_or_else(|| anyhow::anyhow!("{} is locked by another process", FILE_NAME))
+}
+
+pub(crate) enum AllocResult {
+    Allocated(u64),
+    NeedRefill,
+    Exhausted,
+}
+
+pub(crate) struct IdAllocator {
+    path: PathBuf,
+    daemon: DaemonId,
+    /// Next ID to issue (always >= 1; u64::MAX means exhausted).
+    next_id: u64,
+    /// Highest ID confirmed durable in `daemon-id.json` (<= MAX_ID).
+    reserved_through: u64,
+    block_size: u64,
+    /// Target of an in-flight background durable reservation.
+    in_flight: Option<u64>,
+    /// Suppress repeated automatic prefetches after a background failure until
+    /// a refill succeeds or a foreground caller waits for a new block.
+    prefetch_blocked: bool,
+}
+
+impl IdAllocator {
+    /// Load or atomically initialize `daemon-id.json` (blocking lock so startup
+    /// serializes cleanly), skip any previously reserved IDs unused at restart,
+    /// incorporate restored topology IDs, and confirm durability before any
+    /// shell is restored or created.
+    pub(crate) fn open(min_used_id: u64) -> anyhow::Result<Self> {
+        let path = storage::config_dir().join(FILE_NAME);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        Self::open_at(path, min_used_id, DEFAULT_BLOCK_SIZE)
+    }
+
+    pub(crate) fn open_at(
+        path: PathBuf,
+        min_used_id: u64,
+        block_size: u64,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(min_used_id <= MAX_ID, "Invalid restored ID");
+        let block_size = block_size.max(1);
+        let (daemon, next_id, reserved_through) = storage::with_lock_at(&path, || {
+            let current = load_identity_at(&path)?;
+            let (daemon, creating, previous) = match current {
+                Some(identity) => (identity.daemon, false, identity.reserved_through),
+                None => (gmux_platform::unix::identity::daemon_id()?, true, 0),
+            };
+            let floor = previous.max(min_used_id);
+            let next_id = floor.saturating_add(1);
+            let target = block_target(floor, block_size).unwrap_or(MAX_ID);
+            let reserved_through = previous.max(target);
+            if creating || reserved_through > previous {
+                write_identity_locked(
+                    &path,
+                    DaemonIdentity {
+                        daemon,
+                        reserved_through,
+                    },
+                    creating,
+                )?;
+            } else {
+                storage::sync_parent_dir(&path)?;
+            }
+            Ok((daemon, next_id, reserved_through))
+        })?;
+        Ok(Self {
+            path,
+            daemon,
+            next_id,
+            reserved_through,
+            block_size,
+            in_flight: None,
+            prefetch_blocked: false,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(daemon: DaemonId, last_id: u64, reserved_through: u64) -> Self {
+        Self {
+            path: PathBuf::new(),
+            daemon,
+            next_id: last_id.saturating_add(1),
+            reserved_through: reserved_through.min(MAX_ID),
+            block_size: DEFAULT_BLOCK_SIZE,
+            in_flight: None,
+            prefetch_blocked: false,
+        }
+    }
+
+    pub(crate) fn daemon_id(&self) -> DaemonId {
+        self.daemon
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn allocate(&mut self, count: u64) -> AllocResult {
+        assert!(count >= 1, "ID allocation count must be positive");
+        let Some(last) = self.next_id.checked_add(count - 1) else {
+            return AllocResult::Exhausted;
+        };
+        if last <= self.reserved_through {
+            let first = self.next_id;
+            // Safe: last <= reserved_through <= MAX_ID < u64::MAX.
+            self.next_id = last + 1;
+            AllocResult::Allocated(first)
+        } else if last <= MAX_ID {
+            AllocResult::NeedRefill
+        } else {
+            AllocResult::Exhausted
+        }
+    }
+
+    fn remaining(&self) -> u64 {
+        if self.next_id <= self.reserved_through {
+            self.reserved_through - self.next_id + 1
+        } else {
+            0
+        }
+    }
+
+    /// Submit an asynchronous durable refill when the current block drops to half capacity.
+    pub(crate) fn maybe_prefetch(&mut self, worker: &IdWorker) {
+        if self.prefetch_blocked || self.in_flight.is_some() {
+            return;
+        }
+        if self.remaining() <= self.block_size / 2
+            && let Some(target) = block_target(self.reserved_through, self.block_size)
+            && let Err(error) = self.submit_refill(target, worker)
+        {
+            eprintln!("Could not queue ID reservation: {error}");
+        }
+    }
+
+    /// Ensure an asynchronous durable reservation covers at least `count` IDs
+    /// starting at `next_id`.
+    pub(crate) fn request_refill(&mut self, count: u64, worker: &IdWorker) -> anyhow::Result<()> {
+        let needed = self
+            .next_id
+            .checked_add(count.saturating_sub(1))
+            .filter(|&last| last <= MAX_ID)
+            .ok_or_else(|| anyhow::anyhow!("No IDs remain"))?;
+        if self.in_flight.is_some_and(|target| target >= needed) {
+            return Ok(());
+        }
+        let target = block_target(self.reserved_through, self.block_size)
+            .unwrap_or(needed)
+            .max(needed)
+            .min(MAX_ID);
+        anyhow::ensure!(target > self.reserved_through, "No IDs remain");
+        self.submit_refill(target, worker)
+    }
+
+    fn submit_refill(&mut self, target: u64, worker: &IdWorker) -> anyhow::Result<()> {
+        if let Err(error) = worker.submit(target) {
+            self.in_flight = None;
+            self.prefetch_blocked = true;
+            return Err(error);
+        }
+        self.in_flight = Some(self.in_flight.map_or(target, |cur| cur.max(target)));
+        Ok(())
+    }
+
+    pub(crate) fn has_in_flight(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    pub(crate) fn complete_refill(
+        &mut self,
+        requested: u64,
+        result: Result<u64, String>,
+    ) -> Result<(), String> {
+        match result {
+            Ok(reserved) => {
+                self.reserved_through = self.reserved_through.max(reserved);
+                if self
+                    .in_flight
+                    .is_some_and(|target| reserved >= target || requested >= target)
+                {
+                    self.in_flight = None;
+                }
+                self.prefetch_blocked = false;
+                Ok(())
+            }
+            Err(error) => {
+                if self.in_flight.is_some_and(|target| requested >= target) {
+                    self.in_flight = None;
+                }
+                self.prefetch_blocked = true;
+                Err(error)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Pending {
+    target: Option<u64>,
+    closed: bool,
+}
+
+/// Dedicated background writer for `daemon-id.json` so durable ID refills
+/// never run on the PTY owner thread or stall behind `execution.json` locks.
+pub(crate) struct IdWorker {
+    pending: Arc<(Mutex<Pending>, Condvar)>,
+    completed: mpsc::Receiver<(u64, Result<u64, String>)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl IdWorker {
+    pub(crate) fn new(
+        path: PathBuf,
+        daemon: DaemonId,
+        wake: gmux_platform::unix::ipc::Wake,
+    ) -> Self {
+        Self::with_reserve(wake, move |target| reserve_ids_at(&path, daemon, target))
+    }
+
+    fn with_reserve(
+        wake: gmux_platform::unix::ipc::Wake,
+        reserve: impl Fn(u64) -> anyhow::Result<u64> + Send + 'static,
+    ) -> Self {
+        let pending = Arc::new((Mutex::new(Pending::default()), Condvar::new()));
+        let worker = pending.clone();
+        let (sender, completed) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            loop {
+                let target = {
+                    let (lock, ready) = &*worker;
+                    let mut state = lock.lock().unwrap();
+                    while state.target.is_none() && !state.closed {
+                        state = ready.wait(state).unwrap();
+                    }
+                    if state.closed {
+                        break;
+                    }
+                    let Some(target) = state.target.take() else {
+                        break;
+                    };
+                    target
+                };
+                let result = reserve(target).map_err(|error| error.to_string());
+                if sender.send((target, result)).is_err() {
+                    break;
+                }
+                wake.notify();
+            }
+        });
+        Self {
+            pending,
+            completed,
+            thread: Some(thread),
+        }
+    }
+
+    fn submit(&self, target: u64) -> anyhow::Result<()> {
+        let (lock, ready) = &*self.pending;
+        let mut state = lock.lock().unwrap();
+        anyhow::ensure!(!state.closed, "ID reservation worker is closed");
+        state.target = Some(state.target.map_or(target, |cur| cur.max(target)));
+        ready.notify_one();
+        Ok(())
+    }
+
+    pub(crate) fn results(&self) -> impl Iterator<Item = (u64, Result<u64, String>)> + '_ {
+        self.completed.try_iter()
+    }
+
+    fn close(&self) {
+        let (lock, ready) = &*self.pending;
+        let mut state = lock.lock().unwrap();
+        state.closed = true;
+        state.target = None;
+        ready.notify_one();
+    }
+
+    pub(crate) fn finish(&mut self) {
+        self.close();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for IdWorker {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn test_directory() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "gmux-ids-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn identity_and_reservation_initialize_atomically_and_keep_one_id_under_contention() {
+        let dir = test_directory();
+        let path = dir.join(FILE_NAME);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let path = path.clone();
+                    scope.spawn(move || IdAllocator::open_at(path, 0, 8).unwrap().daemon_id())
+                })
+                .collect();
+            let ids: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(ids.iter().all(|id| *id == ids[0]));
+            let saved = load_identity_at(&path).unwrap().unwrap();
+            assert_eq!(saved.daemon, ids[0]);
+            assert!(saved.reserved_through >= 8);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn open_skips_unused_reserved_ids_and_respects_restored_high_water() {
+        let dir = test_directory();
+        let path = dir.join(FILE_NAME);
+
+        let mut first = IdAllocator::open_at(path.clone(), 0, 8).unwrap();
+        let daemon = first.daemon_id();
+        assert_eq!(
+            load_identity_at(&path).unwrap().unwrap().reserved_through,
+            8
+        );
+        assert!(matches!(first.allocate(2), AllocResult::Allocated(1)));
+        assert!(matches!(first.allocate(2), AllocResult::Allocated(3)));
+        drop(first);
+
+        // Simulate crash before execution.json recorded (3, 4); restart skips 3..=8.
+        let mut restarted = IdAllocator::open_at(path.clone(), 2, 8).unwrap();
+        assert_eq!(restarted.daemon_id(), daemon);
+        assert_eq!(
+            load_identity_at(&path).unwrap().unwrap().reserved_through,
+            16
+        );
+        assert!(matches!(restarted.allocate(2), AllocResult::Allocated(9)));
+        drop(restarted);
+
+        // Restored topology with IDs above daemon-id.json advances both memory and disk.
+        let mut migrated = IdAllocator::open_at(path.clone(), 1000, 8).unwrap();
+        assert_eq!(migrated.daemon_id(), daemon);
+        assert_eq!(
+            load_identity_at(&path).unwrap().unwrap().reserved_through,
+            1008
+        );
+        assert!(matches!(migrated.allocate(2), AllocResult::Allocated(1001)));
+        drop(migrated);
+
+        // Deleting daemon-id.json yields a new daemon identity rather than reusing the old one.
+        std::fs::remove_file(&path).unwrap();
+        let replacement = IdAllocator::open_at(path.clone(), 0, 8).unwrap();
+        assert_ne!(replacement.daemon_id(), daemon);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_writes_never_regress_and_busy_lock_fails_immediately() {
+        let dir = test_directory();
+        let path = dir.join(FILE_NAME);
+        let daemon = IdAllocator::open_at(path.clone(), 0, 8)
+            .unwrap()
+            .daemon_id();
+
+        assert_eq!(reserve_ids_at(&path, daemon, 200).unwrap(), 200);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(reserve_ids_at(&path, daemon, 100).unwrap(), 200);
+        assert_eq!(reserve_ids_at(&path, daemon, 200).unwrap(), 200);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            load_identity_at(&path).unwrap().unwrap().reserved_through,
+            200
+        );
+
+        let wrong_daemon = gmux_platform::unix::identity::daemon_id().unwrap();
+        assert!(reserve_ids_at(&path, wrong_daemon, 300).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // Holding the cooperative lock fails runtime reservation without blocking.
+        let mut worker = IdWorker::new(
+            path.clone(),
+            daemon,
+            gmux_platform::unix::ipc::Wake::new().unwrap(),
+        );
+        storage::with_lock_at(&path, || {
+            let err = reserve_ids_at(&path, daemon, 300).unwrap_err();
+            assert!(err.to_string().contains("locked"), "{err}");
+            worker.submit(300).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let result = loop {
+                if let Some(item) = worker.results().next() {
+                    break item;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Worker blocked on lock"
+                );
+                std::thread::yield_now();
+            };
+            assert!(result.1.is_err());
+            Ok(())
+        })
+        .unwrap();
+        worker.finish();
+        assert_eq!(
+            load_identity_at(&path).unwrap().unwrap().reserved_through,
+            200
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_and_out_of_range_identity_files_fail_without_modification() {
+        let dir = test_directory();
+        let path = dir.join(FILE_NAME);
+        let daemon = gmux_platform::unix::identity::daemon_id().unwrap();
+
+        for invalid in [
+            "{broken".to_owned(),
+            "null".to_owned(),
+            format!("\"{daemon}\""),
+            format!("{{\"daemon\": \"{daemon}\"}}"),
+            format!(
+                "{{\"daemon\": \"{daemon}\", \"reserved_through\": {}}}",
+                u64::MAX
+            ),
+            format!("{{\"daemon\": \"{daemon}\", \"reserved_through\": 1, \"extra\": true}}"),
+        ] {
+            std::fs::write(&path, &invalid).unwrap();
+            assert!(
+                IdAllocator::open_at(path.clone(), 0, 8).is_err(),
+                "{invalid}"
+            );
+            assert!(reserve_ids_at(&path, daemon, 10).is_err(), "{invalid}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        }
+
+        // Missing file during runtime reservation must fail rather than mint a new identity.
+        std::fs::remove_file(&path).unwrap();
+        assert!(reserve_ids_at(&path, daemon, 10).is_err());
+        assert!(!path.exists());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exhaustion_preserves_last_valid_id_and_allows_startup_at_limit() {
+        let dir = test_directory();
+        let path = dir.join(FILE_NAME);
+
+        let mut allocator = IdAllocator::open_at(path.clone(), u64::MAX - 4, 8).unwrap();
+        assert_eq!(
+            load_identity_at(&path).unwrap().unwrap().reserved_through,
+            u64::MAX - 1
+        );
+        assert!(matches!(allocator.allocate(2), AllocResult::Allocated(id) if id == u64::MAX - 3));
+        assert!(matches!(allocator.allocate(2), AllocResult::Exhausted));
+        assert!(matches!(allocator.allocate(1), AllocResult::Allocated(id) if id == u64::MAX - 1));
+        assert!(matches!(allocator.allocate(1), AllocResult::Exhausted));
+        drop(allocator);
+
+        // Starting with u64::MAX - 1 already in use still succeeds so existing panes restore.
+        let mut full = IdAllocator::open_at(path.clone(), u64::MAX - 1, 8).unwrap();
+        assert!(matches!(full.allocate(1), AllocResult::Exhausted));
+        assert!(matches!(full.allocate(2), AllocResult::Exhausted));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn worker_coalesces_refills_off_the_caller_thread_and_drops_unstarted_on_finish() {
+        let (started, began) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let (seen, writes) = mpsc::channel();
+        let mut worker = IdWorker::with_reserve(
+            gmux_platform::unix::ipc::Wake::new().unwrap(),
+            move |target| {
+                if target == 16 || target == 48 {
+                    started.send(target).unwrap();
+                    gate.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+                seen.send(target).unwrap();
+                Ok(target)
+            },
+        );
+        worker.submit(16).unwrap();
+        assert_eq!(began.recv_timeout(Duration::from_secs(3)).unwrap(), 16);
+        worker.submit(24).unwrap();
+        worker.submit(40).unwrap();
+        worker.submit(32).unwrap();
+        release.send(()).unwrap();
+        assert_eq!(
+            worker
+                .completed
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .0,
+            16
+        );
+        assert_eq!(
+            worker
+                .completed
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .0,
+            40
+        );
+        // Closing drops queued unstarted reservations instead of advancing IDs on shutdown.
+        worker.submit(48).unwrap();
+        assert_eq!(began.recv_timeout(Duration::from_secs(3)).unwrap(), 48);
+        worker.submit(64).unwrap();
+        worker.close();
+        release.send(()).unwrap();
+        worker.finish();
+        assert_eq!(writes.try_iter().collect::<Vec<_>>(), vec![16, 40, 48]);
+    }
+}
