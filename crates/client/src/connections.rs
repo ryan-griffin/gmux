@@ -188,6 +188,8 @@ pub async fn request_at_async(
     mut body: Value,
     cancellation: Option<gmux_platform::unix::ipc::Cancellation>,
 ) -> anyhow::Result<Reply> {
+    let context =
+        gmux_platform::unix::ipc::RequestContext::from_cancellation(cancellation.as_ref());
     loop {
         let method = body["method"].as_str().unwrap_or("");
         if method == "_connection-call" {
@@ -199,11 +201,11 @@ pub async fn request_at_async(
             endpoint = ipc::Endpoint::remote(connection, daemon);
             body = request;
         } else if handles(method) {
-            return request_async(serde_json::from_value(body)?, cancellation).await;
+            return request_async(serde_json::from_value(body)?, context).await;
         } else {
             if method == "_hello" {
                 return endpoint
-                    .call_async(body, cancellation.as_ref())
+                    .call_async(body, &context)
                     .await
                     .map(Reply::Configuration);
             }
@@ -217,27 +219,29 @@ pub async fn request_at_async(
 /// Dispatch an already decoded configuration request. Execution callers use Endpoint directly.
 pub async fn request_async(
     request: ConfigurationRequest,
-    cancellation: Option<gmux_platform::unix::ipc::Cancellation>,
+    context: gmux_platform::unix::ipc::RequestContext,
 ) -> anyhow::Result<Reply> {
     match request {
         ConfigurationRequest::LocalDaemonStart => {
-            crate::local::ensure_daemon(cancellation.as_ref()).await?;
+            context.begin()?;
+            crate::local::ensure_daemon(context.cancellation.as_ref()).await?;
             let mut state = ipc::Endpoint::local()
-                .call_async(json!({"method":"remote-access-get"}), cancellation.as_ref())
+                .call_async(
+                    json!({"method":"remote-access-get"}),
+                    &context.without_state(),
+                )
                 .await?;
             let catalog = crate::runtime::blocking(Catalog::load).await?;
             state["local"]["name"] = json!(catalog.local_name());
-            if let Some(cancellation) = &cancellation {
+            if let Some(cancellation) = &context.cancellation {
                 cancellation.check()?;
             }
             Ok(Reply::Configuration(state))
         }
         ConfigurationRequest::LocalDaemonStop => {
-            let stopped = crate::local::stop_if_running(
-                &gmux_platform::unix::ipc::socket_path(),
-                cancellation.as_ref(),
-            )
-            .await?;
+            let stopped =
+                crate::local::stop_if_running(&gmux_platform::unix::ipc::socket_path(), &context)
+                    .await?;
             Ok(Reply::Execution(match stopped {
                 Some(reply) => gmux_protocol::control::ExecutionReply::Stopped(reply),
                 None => gmux_protocol::control::ExecutionReply::Done(
@@ -245,7 +249,7 @@ pub async fn request_async(
                 ),
             }))
         }
-        request => crate::runtime::blocking(move || configure(request, cancellation.as_ref()))
+        request => crate::runtime::blocking(move || configure(request, &context))
             .await
             .map(Reply::Configuration),
     }
@@ -299,27 +303,29 @@ fn call_configuration(
     if let Some(c) = cancellation {
         c.check()?;
     }
-    configure(serde_json::from_value(body)?, cancellation)
+    configure(
+        serde_json::from_value(body)?,
+        &gmux_platform::unix::ipc::RequestContext::from_cancellation(cancellation),
+    )
 }
 fn configure(
     request: ConfigurationRequest,
-    cancellation: Option<&gmux_platform::unix::ipc::Cancellation>,
+    context: &gmux_platform::unix::ipc::RequestContext,
 ) -> anyhow::Result<Value> {
-    if let Some(c) = cancellation {
-        c.check()?;
-    }
+    context.check()?;
+    let cancellation = context.cancellation.as_ref();
     let result = match request {
         ConfigurationRequest::ConnectionList => {
             let catalog = Catalog::load()?;
-            let mut result = remote_access_status(cancellation)?;
+            let mut result = remote_access_status(context)?;
             result["local"]["name"] = json!(catalog.local_name());
             result["hostname"] = json!(gmux_platform::unix::machine::hostname());
             result["remotes"] = json!(catalog.remotes);
             result
         }
-        ConfigurationRequest::RemoteAccessGet => remote_access_status(cancellation)?,
+        ConfigurationRequest::RemoteAccessGet => remote_access_status(context)?,
         ConfigurationRequest::RemoteAccessSet { remote_access } => {
-            set_remote_access(&remote_access, cancellation)?;
+            set_remote_access(&remote_access, context)?;
             json!({"remote_access":remote_access})
         }
         ConfigurationRequest::LocalDaemonStart | ConfigurationRequest::LocalDaemonStop => {
@@ -330,6 +336,7 @@ fn configure(
             address,
             authentication,
         } => {
+            context.begin()?;
             let address = gmux_protocol::network::with_default_port(&address).into_owned();
             validate_address(&address)?;
             if let Some(name) = &name {
@@ -426,6 +433,9 @@ fn configure(
                 );
                 let mut result = json!({"ok":true});
                 if let Some(name) = name {
+                    if remote_access.is_none() {
+                        context.begin()?;
+                    }
                     let name = Catalog::edit_prepared(
                         |catalog| {
                             if let Some(n) = &name {
@@ -447,20 +457,21 @@ fn configure(
                             // Both inputs and the catalog's file write are prepared
                             // before changing the daemon; publish the name last.
                             if let Some(remote_access) = &remote_access {
-                                set_remote_access(remote_access, cancellation)?;
+                                set_remote_access(remote_access, context)?;
                             }
                             Ok(())
                         },
                     )?;
                     result["name"] = json!(name);
                 } else if let Some(remote_access) = &remote_access {
-                    set_remote_access(remote_access, cancellation)?;
+                    set_remote_access(remote_access, context)?;
                 }
                 if let Some(remote_access) = remote_access {
                     result["remote_access"] = serde_json::to_value(remote_access)?;
                 }
                 result
             } else {
+                context.begin()?;
                 anyhow::ensure!(
                     remote_access.is_none(),
                     "Remote access settings belong to the local connection"
@@ -522,6 +533,7 @@ fn configure(
             }
         }
         ConfigurationRequest::ConnectionRemove { connection, daemon } => {
+            context.begin()?;
             Catalog::edit(|catalog| {
                 anyhow::ensure!(
                     !catalog.is_local(&connection),
@@ -540,12 +552,12 @@ fn configure(
 }
 
 fn remote_access_status(
-    cancellation: Option<&gmux_platform::unix::ipc::Cancellation>,
+    context: &gmux_platform::unix::ipc::RequestContext,
 ) -> anyhow::Result<Value> {
-    let current = gmux_platform::unix::ipc::call_if_running(
+    let current = gmux_platform::unix::ipc::call_if_running_with_context(
         &gmux_platform::unix::ipc::socket_path(),
         json!({"method":"remote-access-get"}),
-        cancellation,
+        context,
     )?;
     let running = current.is_some();
     let mut result = match current {
@@ -562,18 +574,19 @@ fn remote_access_status(
 
 fn set_remote_access(
     remote_access: &gmux_protocol::network::RemoteAccess,
-    cancellation: Option<&gmux_platform::unix::ipc::Cancellation>,
+    context: &gmux_platform::unix::ipc::RequestContext,
 ) -> anyhow::Result<()> {
     if remote_access.enabled {
         gmux_platform::unix::network::token(&remote_access.authentication)?;
     }
-    if gmux_platform::unix::ipc::call_if_running(
+    if gmux_platform::unix::ipc::call_if_running_with_context(
         &gmux_platform::unix::ipc::socket_path(),
         json!({"method":"remote-access-set","remote_access":remote_access}),
-        cancellation,
+        context,
     )?
     .is_none()
     {
+        context.begin()?;
         storage::with_state_lock("remote-access.json", |path| {
             let state = storage::try_lock_daemon_state(path.parent().unwrap())?.ok_or_else(|| {
                 anyhow::anyhow!(

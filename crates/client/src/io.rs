@@ -76,6 +76,7 @@ pub(crate) async fn read_json_bytes(
     );
     Ok(bytes)
 }
+#[cfg(test)]
 pub(crate) async fn read_json(
     reader: &mut (impl AsyncBufRead + Unpin),
     limit: usize,

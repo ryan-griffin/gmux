@@ -93,10 +93,9 @@ impl Launcher {
                 (command, child) = spawn(command, false).await?;
             }
             let mut competing = false;
+            let context = gmux_platform::unix::ipc::RequestContext::from_cancellation(cancellation);
             loop {
-                if let Some(cancellation) = cancellation {
-                    cancellation.check()?;
-                }
+                context.check()?;
                 let hello = tokio::select! {
                     biased;
                     _ = tokio::time::sleep_until(deadline.into()) => {
@@ -119,7 +118,7 @@ impl Launcher {
                     }
                     reply = endpoint.call_async(
                         serde_json::to_value(InternalRequest::<u64, u64>::Hello)?,
-                        cancellation,
+                        &context,
                     ) => reply,
                     Err(error) = check_stalled_handshake(&endpoint, &log_directory),
                         if child.0.is_none() => return Err(error),
@@ -253,26 +252,26 @@ impl Drop for StartedChild {
 
 pub(crate) async fn stop(
     endpoint: &Endpoint,
-    cancellation: Option<&Cancellation>,
+    context: &gmux_platform::unix::ipc::RequestContext,
 ) -> anyhow::Result<gmux_protocol::control::StopReply> {
     let hello = endpoint
         .call_async(
             serde_json::to_value(InternalRequest::<u64, u64>::Hello)?,
-            cancellation,
+            context,
         )
         .await?;
-    stop_after_hello(endpoint, hello, cancellation).await
+    stop_after_hello(endpoint, hello, context).await
 }
 
 /// An absent local daemon is already stopped. Never retry after sending Hello.
 pub(crate) async fn stop_if_running(
     control: &Path,
-    cancellation: Option<&Cancellation>,
+    context: &gmux_platform::unix::ipc::RequestContext,
 ) -> anyhow::Result<Option<gmux_protocol::control::StopReply>> {
     let Some(hello) = Endpoint::call_unix_if_running(
         control,
         serde_json::to_value(InternalRequest::<u64, u64>::Hello)?,
-        cancellation,
+        context,
     )
     .await?
     else {
@@ -282,15 +281,13 @@ pub(crate) async fn stop_if_running(
         control.to_owned(),
         gmux_platform::unix::ipc::companion_at(control, ".stream"),
     );
-    stop_after_hello(&endpoint, hello, cancellation)
-        .await
-        .map(Some)
+    stop_after_hello(&endpoint, hello, context).await.map(Some)
 }
 
 async fn stop_after_hello(
     endpoint: &Endpoint,
     hello: serde_json::Value,
-    cancellation: Option<&Cancellation>,
+    context: &gmux_platform::unix::ipc::RequestContext,
 ) -> anyhow::Result<gmux_protocol::control::StopReply> {
     use gmux_protocol::control::ExecutionRequest;
     let pid = hello["pid"]
@@ -308,10 +305,10 @@ async fn stop_after_hello(
     // OwnedFd keeps the descriptor stable until its registration is dropped.
     let process = unsafe { tokio::io::unix::AsyncFd::register(OwnedFd::from_raw_fd(fd)) }?;
     let reply = endpoint
-        .execute_async(&ExecutionRequest::Stop, cancellation)
+        .execute_async(&ExecutionRequest::Stop, context)
         .await?
         .into_stopped()?;
-    runtime::cancellable(cancellation, async {
+    runtime::cancellable(context.cancellation.as_ref(), async {
         let _ready =
             tokio::time::timeout(gmux_protocol::network::CONTROL_TIMEOUT, process.readable())
                 .await
@@ -499,7 +496,13 @@ mod tests {
                 exit_requested.await.unwrap();
                 process.kill().await.unwrap();
             });
-            let mut stopping = runtime::spawn(async move { stop_if_running(&control, None).await });
+            let mut stopping = runtime::spawn(async move {
+                stop_if_running(
+                    &control,
+                    &gmux_platform::unix::ipc::RequestContext::default(),
+                )
+                .await
+            });
             tokio::time::timeout(Duration::from_secs(2), reply_received)
                 .await
                 .unwrap()
@@ -529,7 +532,15 @@ mod tests {
         let fixture = Fixture::new();
         runtime::block_on(async {
             let control = fixture.0.join("control");
-            assert!(stop_if_running(&control, None).await.unwrap().is_none());
+            assert!(
+                stop_if_running(
+                    &control,
+                    &gmux_platform::unix::ipc::RequestContext::default(),
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
             // A stale socket is also offline, but a failed or canceled handshake
             // after connecting must not be reported as a successful stop.
             let listener = UnixListener::bind(&control).unwrap();
@@ -539,7 +550,15 @@ mod tests {
                 0
             );
             drop(listener);
-            assert!(stop_if_running(&control, None).await.unwrap().is_none());
+            assert!(
+                stop_if_running(
+                    &control,
+                    &gmux_platform::unix::ipc::RequestContext::default(),
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
             std::fs::remove_file(&control).unwrap();
             for cancel in [false, true] {
                 let listener = tokio::net::UnixListener::bind(&control).unwrap();
@@ -561,7 +580,12 @@ mod tests {
                 });
                 let error = tokio::time::timeout(
                     Duration::from_secs(2),
-                    stop_if_running(&control, Some(&cancellation)),
+                    stop_if_running(
+                        &control,
+                        &gmux_platform::unix::ipc::RequestContext::from_cancellation(Some(
+                            &cancellation,
+                        )),
+                    ),
                 )
                 .await
                 .unwrap()

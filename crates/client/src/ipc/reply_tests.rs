@@ -118,7 +118,7 @@ fn sync_async_and_queued_execution_preserve_payloads_and_errors_on_both_transpor
                         point: None,
                         formats: gmux_protocol::control::OutputFormat::TextHtml,
                     },
-                    None,
+                    &gmux_platform::unix::ipc::RequestContext::default(),
                 )
                 .await
                 .unwrap();

@@ -331,40 +331,62 @@ impl Store {
         Ok(explicit.or_else(|| configured.cloned()))
     }
 
-    /// Execute typed work. Organization requests never reach a daemon socket.
+    /// Execute typed work while preserving any local Unix IPC request deadline.
     pub async fn call_cancellable(
         self: &Arc<Self>,
         endpoint: ipc::Endpoint,
         local: Option<DaemonId>,
         request: RoutedRequest,
-        cancellation: &gmux_platform::unix::ipc::Cancellation,
+        context: &gmux_platform::unix::ipc::RequestContext,
     ) -> anyhow::Result<BackendReply> {
         match request {
             RoutedRequest::Organization(request) => {
+                // Organization edits flush on shutdown even after backend cancellation;
+                // only an expired local .ui deadline skips them.
+                if context
+                    .state
+                    .as_ref()
+                    .is_some_and(gmux_platform::unix::ipc::RequestState::is_expired)
+                {
+                    anyhow::bail!("Application did not respond");
+                }
                 let store = self.clone();
-                gmux_client::runtime::blocking(move || store.call_organization(request, local))
-                    .await
+                let state = context.state.clone();
+                gmux_client::runtime::blocking(move || {
+                    if state.as_ref().is_some_and(|s| !s.begin()) {
+                        anyhow::bail!("Application did not respond");
+                    }
+                    store.call_organization(request, local)
+                })
+                .await
             }
             RoutedRequest::Execution { target, request } => {
+                context.check()?;
+                let is_local = matches!(target, super::request::Target::Local(_));
                 let endpoint = target.into_endpoint(endpoint);
+                let forwarded = if is_local {
+                    context.clone()
+                } else {
+                    context.begin()?;
+                    context.without_state()
+                };
                 if matches!(
                     request,
                     execution::Request::Internal(execution::InternalRequest::Hello)
                 ) {
                     return endpoint
-                        .call_async(json!({"method":"_hello"}), Some(cancellation))
+                        .call_async(json!({"method":"_hello"}), &forwarded)
                         .await
                         .map(BackendReply::Value);
                 }
                 endpoint
-                    .request_async(request, Some(cancellation))
+                    .request_async(request, &forwarded)
                     .await
                     .map(BackendReply::Execution)
             }
             RoutedRequest::Configuration(request) => {
-                match gmux_client::connections::request_async(request, Some(cancellation.clone()))
-                    .await?
-                {
+                context.check()?;
+                match gmux_client::connections::request_async(request, context.clone()).await? {
                     gmux_client::connections::Reply::Execution(reply) => {
                         Ok(BackendReply::Execution(reply))
                     }

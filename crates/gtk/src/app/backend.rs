@@ -58,7 +58,7 @@ impl Ui {
         body: impl Into<crate::client::request::Request>,
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<bool>) + 'static,
     ) {
-        self.request_reply(body, move |ui, result| {
+        self.request_reply(body, None, move |ui, result| {
             callback(
                 ui,
                 result.and_then(|reply| match reply {
@@ -74,7 +74,7 @@ impl Ui {
         body: ConfigurationRequest,
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<Value>) + 'static,
     ) {
-        self.request_reply(body, move |ui, result| {
+        self.request_reply(body, None, move |ui, result| {
             callback(
                 ui,
                 result.and_then(|reply| match reply {
@@ -87,6 +87,7 @@ impl Ui {
     pub(super) fn request_reply(
         self: &Rc<Self>,
         body: impl Into<crate::client::request::Request>,
+        state: Option<gmux_platform::unix::ipc::RequestState>,
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<BackendReply>) + 'static,
     ) {
         let routed = self.sessions.borrow().route_request(body);
@@ -97,14 +98,15 @@ impl Ui {
                 return;
             }
         };
-        self.submit_request(routed, callback);
+        self.submit_request(routed, state, callback);
     }
     fn submit_request(
         self: &Rc<Self>,
         request: RoutedRequest,
+        state: Option<gmux_platform::unix::ipc::RequestState>,
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<BackendReply>) + 'static,
     ) {
-        match self.backend.request(request) {
+        match self.backend.request_with_state(request, state) {
             Ok(id) => {
                 self.pending.borrow_mut().insert(id, Box::new(callback));
             }
@@ -124,12 +126,13 @@ impl Ui {
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<CommandResult>) + 'static,
     ) {
         let destination = self.sessions.borrow().default_daemon();
-        self.command_on(command, destination, callback);
+        self.command_on(command, destination, None, callback);
     }
     pub(super) fn command_on(
         self: &Rc<Self>,
         mut command: Command,
         destination: Option<model::DaemonId>,
+        state: Option<gmux_platform::unix::ipc::RequestState>,
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<CommandResult>) + 'static,
     ) {
         let route = (|| {
@@ -171,13 +174,18 @@ impl Ui {
                 self.command_callbacks
                     .borrow_mut()
                     .insert(id, Box::new(callback));
-                self.submit_command(id, request);
+                self.submit_command(id, request, state);
             }
             Err(error) => callback(self, Err(error)),
         }
     }
-    fn submit_command(self: &Rc<Self>, id: CommandId, request: RoutedRequest) {
-        self.submit_request(request, move |ui, result| {
+    fn submit_command(
+        self: &Rc<Self>,
+        id: CommandId,
+        request: RoutedRequest,
+        state: Option<gmux_platform::unix::ipc::RequestState>,
+    ) {
+        self.submit_request(request, state, move |ui, result| {
             let reply = result.and_then(|raw| {
                 let mut sessions = ui.sessions.borrow_mut();
                 let reply = sessions.project(raw)?;
@@ -190,9 +198,11 @@ impl Ui {
                 .reply(id, reply, Selection::capture(ui));
             match effect {
                 Some(Effect::Assign { id, tab }) => {
+                    // Execution already succeeded on the daemon; finish its workspace assignment.
                     ui.submit_command(
                         id,
                         RoutedRequest::Organization(OrganizationRequest::Assign(tab)),
+                        None,
                     );
                 }
                 Some(Effect::Finished {

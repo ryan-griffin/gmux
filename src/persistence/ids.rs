@@ -12,6 +12,8 @@ pub(crate) const FILE_NAME: &str = "daemon-id.json";
 /// Reserve enough IDs per sync to keep routine creations off the disk path
 /// while keeping restart gaps small and readable.
 pub(crate) const DEFAULT_BLOCK_SIZE: u64 = 64;
+/// Largest single allocation (`New` reserves a tab and its first pane).
+const MAX_REQUEST_IDS: u64 = 2;
 const MAX_ID: u64 = u64::MAX - 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +111,7 @@ fn reserve_ids_at(path: &Path, daemon: DaemonId, minimum: u64) -> anyhow::Result
 
 pub(crate) enum AllocResult {
     Allocated(u64),
+    Cancelled,
     NeedRefill,
     Exhausted,
 }
@@ -121,8 +124,8 @@ pub(crate) struct IdAllocator {
     /// Highest ID confirmed durable in `daemon-id.json` (<= MAX_ID).
     reserved_through: u64,
     block_size: u64,
-    /// Target of an in-flight background durable reservation.
-    in_flight: Option<u64>,
+    /// Whether the single background durable reservation is currently running.
+    in_flight: bool,
     /// Suppress repeated automatic prefetches after a background failure until
     /// a refill succeeds or a foreground caller waits for a new block.
     prefetch_blocked: bool,
@@ -145,7 +148,7 @@ impl IdAllocator {
         block_size: u64,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(min_used_id <= MAX_ID, "Invalid restored ID");
-        let block_size = block_size.max(1);
+        let block_size = block_size.max(MAX_REQUEST_IDS);
         let (daemon, next_id, reserved_through) = storage::with_lock_at(&path, || {
             let current = load_identity_at(&path)?;
             let (daemon, creating, previous) = match current {
@@ -176,7 +179,7 @@ impl IdAllocator {
             next_id,
             reserved_through,
             block_size,
-            in_flight: None,
+            in_flight: false,
             prefetch_blocked: false,
         })
     }
@@ -189,7 +192,7 @@ impl IdAllocator {
             next_id: last_id.saturating_add(1),
             reserved_through: reserved_through.min(MAX_ID),
             block_size: DEFAULT_BLOCK_SIZE,
-            in_flight: None,
+            in_flight: false,
             prefetch_blocked: false,
         }
     }
@@ -202,21 +205,30 @@ impl IdAllocator {
         &self.path
     }
 
-    pub(crate) fn allocate(&mut self, count: u64) -> AllocResult {
-        assert!(count >= 1, "ID allocation count must be positive");
-        let Some(last) = self.next_id.checked_add(count - 1) else {
+    /// Claim the request only when its entire range is durable.
+    pub(crate) fn allocate_if(&mut self, count: u64, begin: impl FnOnce() -> bool) -> AllocResult {
+        assert!((1..=MAX_REQUEST_IDS).contains(&count));
+        let Some(last) = self
+            .next_id
+            .checked_add(count - 1)
+            .filter(|&id| id <= MAX_ID)
+        else {
             return AllocResult::Exhausted;
         };
-        if last <= self.reserved_through {
-            let first = self.next_id;
-            // Safe: last <= reserved_through <= MAX_ID < u64::MAX.
-            self.next_id = last + 1;
-            AllocResult::Allocated(first)
-        } else if last <= MAX_ID {
-            AllocResult::NeedRefill
-        } else {
-            AllocResult::Exhausted
+        if last > self.reserved_through {
+            return AllocResult::NeedRefill;
         }
+        if !begin() {
+            return AllocResult::Cancelled;
+        }
+        let first = self.next_id;
+        self.next_id = last + 1;
+        AllocResult::Allocated(first)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocate(&mut self, count: u64) -> AllocResult {
+        self.allocate_if(count, || true)
     }
 
     fn remaining(&self) -> u64 {
@@ -229,7 +241,7 @@ impl IdAllocator {
 
     /// Submit an asynchronous durable refill when the current block drops to half capacity.
     pub(crate) fn maybe_prefetch(&mut self, worker: &IdWorker) {
-        if self.prefetch_blocked || self.in_flight.is_some() {
+        if self.prefetch_blocked || self.in_flight {
             return;
         }
         if self.remaining() <= self.block_size / 2
@@ -240,60 +252,35 @@ impl IdAllocator {
         }
     }
 
-    /// Ensure an asynchronous durable reservation covers at least `count` IDs
-    /// starting at `next_id`.
-    pub(crate) fn request_refill(&mut self, count: u64, worker: &IdWorker) -> anyhow::Result<()> {
-        let needed = self
-            .next_id
-            .checked_add(count.saturating_sub(1))
-            .filter(|&last| last <= MAX_ID)
-            .ok_or_else(|| anyhow::anyhow!("No IDs remain"))?;
-        if self.in_flight.is_some_and(|target| target >= needed) {
+    /// A single block covers the largest request, including one waiting on prefetch.
+    pub(crate) fn request_refill(&mut self, worker: &IdWorker) -> anyhow::Result<()> {
+        if self.in_flight {
             return Ok(());
         }
         let target = block_target(self.reserved_through, self.block_size)
-            .unwrap_or(needed)
-            .max(needed)
-            .min(MAX_ID);
-        anyhow::ensure!(target > self.reserved_through, "No IDs remain");
+            .ok_or_else(|| anyhow::anyhow!("No IDs remain"))?;
         self.submit_refill(target, worker)
     }
 
     fn submit_refill(&mut self, target: u64, worker: &IdWorker) -> anyhow::Result<()> {
         if let Err(error) = worker.submit(target) {
-            self.in_flight = None;
+            self.in_flight = false;
             self.prefetch_blocked = true;
             return Err(error);
         }
-        self.in_flight = Some(self.in_flight.map_or(target, |cur| cur.max(target)));
+        self.in_flight = true;
         Ok(())
     }
 
-    pub(crate) fn has_in_flight(&self) -> bool {
-        self.in_flight.is_some()
-    }
-
-    pub(crate) fn complete_refill(
-        &mut self,
-        requested: u64,
-        result: Result<u64, String>,
-    ) -> Result<(), String> {
+    pub(crate) fn complete_refill(&mut self, result: Result<u64, String>) -> Result<(), String> {
+        self.in_flight = false;
         match result {
             Ok(reserved) => {
                 self.reserved_through = self.reserved_through.max(reserved);
-                if self
-                    .in_flight
-                    .is_some_and(|target| reserved >= target || requested >= target)
-                {
-                    self.in_flight = None;
-                }
                 self.prefetch_blocked = false;
                 Ok(())
             }
             Err(error) => {
-                if self.in_flight.is_some_and(|target| requested >= target) {
-                    self.in_flight = None;
-                }
                 self.prefetch_blocked = true;
                 Err(error)
             }
@@ -311,7 +298,7 @@ struct Pending {
 /// never run on the PTY owner thread or stall behind `execution.json` locks.
 pub(crate) struct IdWorker {
     pending: Arc<(Mutex<Pending>, Condvar)>,
-    completed: mpsc::Receiver<(u64, Result<u64, String>)>,
+    completed: mpsc::Receiver<Result<u64, String>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -348,7 +335,7 @@ impl IdWorker {
                     target
                 };
                 let result = reserve(target).map_err(|error| error.to_string());
-                if sender.send((target, result)).is_err() {
+                if sender.send(result).is_err() {
                     break;
                 }
                 wake.notify();
@@ -365,12 +352,13 @@ impl IdWorker {
         let (lock, ready) = &*self.pending;
         let mut state = lock.lock().unwrap();
         anyhow::ensure!(!state.closed, "ID reservation worker is closed");
-        state.target = Some(state.target.map_or(target, |cur| cur.max(target)));
+        anyhow::ensure!(state.target.is_none(), "ID reservation already pending");
+        state.target = Some(target);
         ready.notify_one();
         Ok(())
     }
 
-    pub(crate) fn results(&self) -> impl Iterator<Item = (u64, Result<u64, String>)> + '_ {
+    pub(crate) fn results(&self) -> impl Iterator<Item = Result<u64, String>> + '_ {
         self.completed.try_iter()
     }
 
@@ -520,7 +508,7 @@ mod tests {
                 );
                 std::thread::yield_now();
             };
-            assert!(result.1.is_err());
+            assert!(result.is_err());
             Ok(())
         })
         .unwrap();
@@ -592,50 +580,90 @@ mod tests {
     }
 
     #[test]
-    fn worker_coalesces_refills_off_the_caller_thread_and_drops_unstarted_on_finish() {
+    fn single_refill_handles_prefetch_failure_retry_and_close() {
         let (started, began) = mpsc::channel();
         let (release, gate) = mpsc::channel();
+        let (seen, writes) = mpsc::channel();
+        let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let failing = fail_next.clone();
+        let mut worker = IdWorker::with_reserve(
+            gmux_platform::unix::ipc::Wake::new().unwrap(),
+            move |target| {
+                started.send(target).unwrap();
+                gate.recv_timeout(Duration::from_secs(3)).unwrap();
+                seen.send(target).unwrap();
+                if failing.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    anyhow::bail!("simulated disk failure");
+                }
+                Ok(target)
+            },
+        );
+        let daemon = gmux_platform::unix::identity::daemon_id().unwrap();
+        let mut allocator = IdAllocator::for_test(daemon, 32, 64);
+
+        // Prefetch triggers once remaining IDs drop to half a block, and only one runs at a time.
+        allocator.maybe_prefetch(&worker);
+        assert_eq!(began.recv_timeout(Duration::from_secs(3)).unwrap(), 128);
+        allocator.maybe_prefetch(&worker);
+        allocator.request_refill(&worker).unwrap();
+        release.send(()).unwrap();
+        let result = worker
+            .completed
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert!(allocator.complete_refill(result).is_err());
+        assert_eq!(allocator.reserved_through, 64);
+
+        // Background failure blocks automatic prefetch until a foreground refill succeeds.
+        allocator.maybe_prefetch(&worker);
+        assert!(began.try_recv().is_err());
+        allocator.request_refill(&worker).unwrap();
+        assert_eq!(began.recv_timeout(Duration::from_secs(3)).unwrap(), 128);
+        release.send(()).unwrap();
+        let result = worker
+            .completed
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert!(allocator.complete_refill(result).is_ok());
+        assert_eq!(allocator.reserved_through, 128);
+        assert!(!allocator.prefetch_blocked);
+
+        // Closing rejects subsequent refills while allowing an active one to finish.
+        allocator = IdAllocator::for_test(daemon, 96, 128);
+        allocator.maybe_prefetch(&worker);
+        assert_eq!(began.recv_timeout(Duration::from_secs(3)).unwrap(), 192);
+        worker.close();
+        assert!(worker.submit(256).is_err());
+        release.send(()).unwrap();
+        worker.finish();
+        assert_eq!(writes.try_iter().collect::<Vec<_>>(), vec![128, 128, 192]);
+    }
+
+    #[test]
+    fn one_block_refill_satisfies_boundary_allocations_near_limit() {
+        let daemon = gmux_platform::unix::identity::daemon_id().unwrap();
+        let mut allocator = IdAllocator::for_test(daemon, MAX_ID - 2, MAX_ID - 1);
+        assert!(matches!(allocator.allocate(2), AllocResult::NeedRefill));
         let (seen, writes) = mpsc::channel();
         let mut worker = IdWorker::with_reserve(
             gmux_platform::unix::ipc::Wake::new().unwrap(),
             move |target| {
-                if target == 16 || target == 48 {
-                    started.send(target).unwrap();
-                    gate.recv_timeout(Duration::from_secs(3)).unwrap();
-                }
                 seen.send(target).unwrap();
                 Ok(target)
             },
         );
-        worker.submit(16).unwrap();
-        assert_eq!(began.recv_timeout(Duration::from_secs(3)).unwrap(), 16);
-        worker.submit(24).unwrap();
-        worker.submit(40).unwrap();
-        worker.submit(32).unwrap();
-        release.send(()).unwrap();
-        assert_eq!(
-            worker
-                .completed
-                .recv_timeout(Duration::from_secs(3))
-                .unwrap()
-                .0,
-            16
-        );
-        assert_eq!(
-            worker
-                .completed
-                .recv_timeout(Duration::from_secs(3))
-                .unwrap()
-                .0,
-            40
-        );
-        // Closing drops queued unstarted reservations instead of advancing IDs on shutdown.
-        worker.submit(48).unwrap();
-        assert_eq!(began.recv_timeout(Duration::from_secs(3)).unwrap(), 48);
-        worker.submit(64).unwrap();
-        worker.close();
-        release.send(()).unwrap();
+        allocator.request_refill(&worker).unwrap();
+        let result = worker
+            .completed
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert!(allocator.complete_refill(result).is_ok());
+        assert_eq!(writes.try_iter().collect::<Vec<_>>(), vec![MAX_ID]);
+        assert!(matches!(
+            allocator.allocate(2),
+            AllocResult::Allocated(id) if id == MAX_ID - 1
+        ));
+        assert!(matches!(allocator.allocate(1), AllocResult::Exhausted));
         worker.finish();
-        assert_eq!(writes.try_iter().collect::<Vec<_>>(), vec![16, 40, 48]);
     }
 }

@@ -303,11 +303,6 @@ impl Daemon {
         anyhow::ensure!(self.sessions.contains_key(&id), "Pane {id} does not exist");
         Ok(id)
     }
-    fn reserve_ids(&mut self, count: u64) -> AllocResult {
-        // IDs are allocated from a durably reserved block in daemon-id.json so
-        // crashes before execution.json commits can never reuse them.
-        self.ids.allocate(count)
-    }
     fn insert_session(&mut self, mut session: TerminalSession) {
         session.attach_reapers(self.reapers.clone());
         session.attach_graphics_budget(self.graphics_budget.clone());

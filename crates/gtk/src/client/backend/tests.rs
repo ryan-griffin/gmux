@@ -421,3 +421,54 @@ fn removing_the_default_remote_cancels_its_execution_queue() {
     assert!(backend.workers.borrow().is_empty());
     drop(held);
 }
+
+#[test]
+fn backend_queue_skips_expired_local_requests_and_forwards_remaining_deadline() {
+    let f = Fixture::new();
+    let backend = f.backend();
+    let now = Instant::now();
+
+    // Already-expired request is rejected without consuming queue capacity or hitting the daemon.
+    let already_expired = gmux_platform::unix::ipc::RequestState::with_deadline(now);
+    assert!(
+        backend
+            .request_with_state(execution(f.local, rename("gone")), Some(already_expired))
+            .is_err()
+    );
+    assert_eq!(backend.available_requests(), 128);
+    assert!(f.server.receiver.try_recv().is_err());
+
+    let first_id = backend
+        .request(execution(f.local, rename("first")))
+        .unwrap();
+    let first = f.incoming();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let queued = gmux_platform::unix::ipc::RequestState::with_deadline(deadline);
+    let expired_id = backend
+        .request_with_state(execution(f.local, rename("expired")), Some(queued.clone()))
+        .unwrap();
+    let forwarded_id = backend
+        .request_with_state(
+            execution(f.local, rename("forwarded")),
+            Some(gmux_platform::unix::ipc::RequestState::with_deadline(
+                deadline,
+            )),
+        )
+        .unwrap();
+
+    // Expire the queued command while the worker is still awaiting the first reply.
+    assert!(queued.cancel_if_pending());
+    f.answer(first, f.local);
+    let forwarded = f.incoming();
+    assert_eq!(forwarded.body["command"]["name"], "forwarded");
+    assert!(forwarded.state.deadline() <= deadline);
+    assert!(forwarded.state.begin());
+    f.answer(forwarded, f.local);
+
+    let replies = collect(&backend, 3);
+    assert_eq!(backend.available_requests(), 128);
+    let reply_for = |id| &replies.iter().find(|(reply, _)| *reply == id).unwrap().1;
+    assert!(reply_for(first_id).is_ok());
+    assert!(reply_for(expired_id).is_err());
+    assert!(reply_for(forwarded_id).is_ok());
+}

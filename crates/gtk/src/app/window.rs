@@ -883,6 +883,7 @@ impl Ui {
                     workspace: Some(self.selected_workspace()),
                 },
                 launch.destination,
+                None,
                 |ui, result| {
                     if let Err(error) = result {
                         ui.message(&error.to_string());
@@ -897,10 +898,10 @@ impl Ui {
         request: Request,
         reply: std::sync::mpsc::SyncSender<Value>,
         connection: Option<String>,
+        state: gmux_platform::unix::ipc::RequestState,
     ) {
         let ui = self;
         if matches!(request, Request::Public(PublicRequest::Quit)) {
-            ui.save_session();
             let local_connected = {
                 let sessions = ui.sessions.borrow();
                 sessions
@@ -908,7 +909,8 @@ impl Ui {
                     .is_some_and(|id| sessions.connected(id))
             };
             if local_connected {
-                ui.request_stop(move |ui, result| {
+                ui.save_session();
+                ui.request_stop(Some(state), move |ui, result| {
                     let result = result.and_then(|value| Ok(serde_json::to_value(value)?));
                     let success = result.is_ok();
                     let _ = reply.try_send(
@@ -919,12 +921,19 @@ impl Ui {
                     }
                 });
             } else {
+                if !state.begin() {
+                    return;
+                }
+                ui.save_session();
                 let _ = reply.try_send(json!({"ok":true}));
                 ui.app.quit();
             }
             return;
         }
         if matches!(request, Request::Internal(InternalRequest::State)) {
+            if !state.begin() {
+                return;
+            }
             let snapshot = ui.sessions.borrow_mut().snapshot();
             let _ = reply.try_send(serde_json::to_value(snapshot).unwrap());
             return;
@@ -957,7 +966,8 @@ impl Ui {
             None
         };
         if let Some(command) = action_command {
-            ui.command(command, move |_, result| {
+            let destination = ui.sessions.borrow().default_daemon();
+            ui.command_on(command, destination, Some(state), move |_, result| {
                 let response = result
                     .map(|_| json!({"ok":true}))
                     .unwrap_or_else(|e| json!({"error":e.to_string()}));
@@ -978,7 +988,7 @@ impl Ui {
                 }
             };
             ui.save_session();
-            ui.request_reply(body, move |ui, result| {
+            ui.request_reply(body, Some(state), move |ui, result| {
                 let result = result.and_then(|raw| {
                     if !matches!(
                         raw,
@@ -1016,7 +1026,7 @@ impl Ui {
                     return;
                 }
             };
-            ui.command_on(command, destination, move |_, result| {
+            ui.command_on(command, destination, Some(state), move |_, result| {
                 let response = result
                     .map(|result| result.into_external_value(destination))
                     .unwrap_or_else(|e| json!({"error":e.to_string()}));
@@ -1048,6 +1058,9 @@ impl Ui {
                 }
             };
             if let PaneRequest::Links { .. } = body {
+                if !state.begin() {
+                    return;
+                }
                 let _ = reply.try_send(pane.links());
                 return;
             }
@@ -1058,6 +1071,9 @@ impl Ui {
                 && end.is_none()
                 && ui.sessions.borrow().is_visible(pane.id)
             {
+                if !state.begin() {
+                    return;
+                }
                 if !*ansi {
                     let _ = reply.try_send(json!({"text":pane.text()}));
                     return;
@@ -1070,10 +1086,13 @@ impl Ui {
                 *start = Some(frame.scrollback.offset as u32);
                 *end = Some((frame.scrollback.offset + u64::from(frame.rows) - 1) as u32);
             }
-            ui.request_reply(body, move |_, result| {
+            ui.request_reply(body, Some(state), move |_, result| {
                 let result = result.and_then(BackendReply::into_value);
                 let _ = reply.try_send(result.unwrap_or_else(|e| json!({"error":e.to_string()})));
             });
+            return;
+        }
+        if !state.begin() {
             return;
         }
         let response = match request {

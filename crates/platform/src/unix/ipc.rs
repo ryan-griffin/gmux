@@ -7,8 +7,12 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
 // Leave time for durable execution saves and GTK organization updates.
@@ -89,9 +93,240 @@ impl Drop for ControlSlot {
     }
 }
 
+const REQUEST_PENDING: u8 = 0;
+const REQUEST_STARTED: u8 = 1;
+const REQUEST_EXPIRED: u8 = 2;
+const MAX_REQUEST_BYTES: usize = 1_048_576;
+const DEADLINE_FIELD: &str = "_gmux_deadline_ns";
+const DEADLINE_PREFIX: &str = "{\"_gmux_deadline_ns\":";
+// Extra bytes allowed solely for the canonical `"_gmux_deadline_ns":<u64>,` prefix.
+// The leading `{` is already counted in MAX_REQUEST_BYTES.
+const MAX_DEADLINE_PREFIX_BYTES: usize = DEADLINE_PREFIX.len() - 1 + 20 + 1;
+
+/// Cancellation and deadline context shared across local Unix and client IPC calls.
+#[derive(Clone, Default)]
+pub struct RequestContext {
+    pub cancellation: Option<Cancellation>,
+    pub state: Option<RequestState>,
+}
+
+impl RequestContext {
+    pub fn from_cancellation(cancellation: Option<&Cancellation>) -> Self {
+        Self {
+            cancellation: cancellation.cloned(),
+            state: None,
+        }
+    }
+
+    pub fn check(&self) -> anyhow::Result<()> {
+        if let Some(cancellation) = &self.cancellation {
+            cancellation.check()?;
+        }
+        if let Some(state) = &self.state {
+            anyhow::ensure!(!state.is_expired(), "Application did not respond");
+        }
+        Ok(())
+    }
+
+    /// Mark a non-forwarded request as started unless cancelled or expired.
+    pub fn begin(&self) -> anyhow::Result<()> {
+        if let Some(cancellation) = &self.cancellation {
+            cancellation.check()?;
+        }
+        if let Some(state) = &self.state {
+            anyhow::ensure!(state.begin(), "Application did not respond");
+        }
+        Ok(())
+    }
+
+    pub fn without_state(&self) -> Self {
+        Self {
+            cancellation: self.cancellation.clone(),
+            state: None,
+        }
+    }
+}
+
+/// Coordinates timeout expiry between the IPC server thread and a handler
+/// before work begins. Once [`Self::begin`] succeeds, timeout expiry no longer
+/// cancels the in-progress work, though the server still stops waiting at its
+/// deadline.
+#[derive(Clone)]
+pub struct RequestState(Arc<RequestStateInner>);
+
+struct RequestStateInner {
+    phase: AtomicU8,
+    deadline: Instant,
+}
+
+impl RequestState {
+    pub fn with_deadline(deadline: Instant) -> Self {
+        Self(Arc::new(RequestStateInner {
+            phase: AtomicU8::new(REQUEST_PENDING),
+            deadline,
+        }))
+    }
+
+    pub fn deadline(&self) -> Instant {
+        self.0.deadline
+    }
+
+    pub fn is_expired(&self) -> bool {
+        match self.0.phase.load(Ordering::Acquire) {
+            REQUEST_EXPIRED => true,
+            REQUEST_STARTED => false,
+            _ => Instant::now() >= self.0.deadline,
+        }
+    }
+
+    /// Mark a pending request as started unless it has already expired.
+    pub fn begin(&self) -> bool {
+        match self.0.phase.load(Ordering::Acquire) {
+            REQUEST_STARTED => return true,
+            REQUEST_EXPIRED => return false,
+            _ => {}
+        }
+        if Instant::now() >= self.0.deadline {
+            self.cancel_if_pending();
+            return false;
+        }
+        match self.0.phase.compare_exchange(
+            REQUEST_PENDING,
+            REQUEST_STARTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(current) => current == REQUEST_STARTED,
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        self.0.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// Returns true if cancellation won the race with the handler.
+    pub fn cancel_if_pending(&self) -> bool {
+        self.0
+            .phase
+            .compare_exchange(
+                REQUEST_PENDING,
+                REQUEST_EXPIRED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
+fn monotonic_now_ns() -> Option<u64> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
+        return None;
+    }
+    u64::try_from(time.tv_sec)
+        .ok()
+        .and_then(|s| s.checked_mul(1_000_000_000))
+        .and_then(|ns| ns.checked_add(time.tv_nsec as u64))
+}
+
+/// Encode a local Unix IPC request line, carrying the caller's remaining
+/// monotonic deadline so forwarded requests cannot reset the daemon timeout.
+pub fn encode_request(
+    body: &impl serde::Serialize,
+    state: Option<&RequestState>,
+) -> anyhow::Result<Vec<u8>> {
+    #[derive(serde::Serialize)]
+    struct Forwarded<'a, T> {
+        _gmux_deadline_ns: u64,
+        #[serde(flatten)]
+        body: &'a T,
+    }
+    let mut bytes = if let Some(state) = state {
+        // Sample in this order so scheduling and serialization can only shorten the deadline.
+        let now =
+            monotonic_now_ns().ok_or_else(|| anyhow::anyhow!("Monotonic clock unavailable"))?;
+        let remaining = state.remaining();
+        anyhow::ensure!(
+            !remaining.is_zero() && !state.is_expired(),
+            "Application did not respond"
+        );
+        let deadline = now
+            .checked_add(u64::try_from(remaining.as_nanos())?)
+            .ok_or_else(|| anyhow::anyhow!("Invalid request deadline"))?;
+        serde_json::to_vec(&Forwarded {
+            _gmux_deadline_ns: deadline,
+            body,
+        })?
+    } else {
+        serde_json::to_vec(body)?
+    };
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn canonical_deadline_prefix_len(line: &str) -> Option<usize> {
+    let rest = line.strip_prefix(DEADLINE_PREFIX)?;
+    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 || digits_len > 20 {
+        return None;
+    }
+    let (digits, after_digits) = rest.split_at(digits_len);
+    if digits_len > 1 && digits.starts_with('0') {
+        return None;
+    }
+    if after_digits.starts_with(',') {
+        Some(DEADLINE_PREFIX.len() - 1 + digits_len + 1)
+    } else if after_digits.starts_with('}') {
+        Some(DEADLINE_PREFIX.len() - 1 + digits_len)
+    } else {
+        None
+    }
+}
+
+fn parse_request_line(
+    line: &str,
+    max_timeout: Duration,
+) -> Result<Option<(Value, Instant)>, &'static str> {
+    let metadata_bytes = canonical_deadline_prefix_len(line).unwrap_or(0);
+    if line.len() - metadata_bytes > MAX_REQUEST_BYTES {
+        return Err("Request is too large");
+    }
+    let mut body =
+        gmux_protocol::json::parse(line.as_bytes()).map_err(|_| "Invalid JSON request")?;
+    let deadline = extract_deadline(&mut body, max_timeout)?;
+    Ok(deadline.map(|deadline| (body, deadline)))
+}
+
+fn extract_deadline(
+    body: &mut Value,
+    max_timeout: Duration,
+) -> Result<Option<Instant>, &'static str> {
+    let Some(value) = body
+        .as_object_mut()
+        .and_then(|object| object.remove(DEADLINE_FIELD))
+    else {
+        return Ok(Some(Instant::now() + max_timeout));
+    };
+    let Some(target_ns) = value.as_u64() else {
+        return Err("Invalid request deadline");
+    };
+    let now = Instant::now();
+    let now_ns = monotonic_now_ns().ok_or("Monotonic clock unavailable")?;
+    let remaining = Duration::from_nanos(target_ns.saturating_sub(now_ns));
+    if remaining.is_zero() {
+        return Ok(None);
+    }
+    Ok(Some(now + remaining.min(max_timeout)))
+}
+
 pub struct Request {
     pub body: Value,
     pub reply: mpsc::SyncSender<Value>,
+    pub state: RequestState,
 }
 pub struct Server {
     pub receiver: mpsc::Receiver<Request>,
@@ -289,6 +524,10 @@ pub fn bind_socket(path: PathBuf) -> anyhow::Result<(UnixListener, SocketCleanup
 
 impl Server {
     pub fn start_at(path: PathBuf, wake: Wake) -> anyhow::Result<Self> {
+        Self::start_at_with_timeout(path, wake, SERVER_RESPONSE_TIMEOUT)
+    }
+
+    fn start_at_with_timeout(path: PathBuf, wake: Wake, timeout: Duration) -> anyhow::Result<Self> {
         let (listener, socket) = bind_socket(path)?;
         let stop = Wake::new()?;
         let stopping = stop.clone();
@@ -339,28 +578,44 @@ impl Server {
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                     let mut line = String::new();
                     use std::io::Read;
-                    let response =
-                        if BufReader::new(&stream)
-                            .take(1_048_577)
-                            .read_line(&mut line)
-                            .is_err()
-                        {
-                            serde_json::json!({"error": "Could not read request"})
-                        } else if line.len() > 1_048_576 {
-                            serde_json::json!({"error": "Request is too large"})
-                        } else if let Ok(body) = gmux_protocol::json::parse(line.as_bytes()) {
-                            let (reply, response) = mpsc::sync_channel(1);
-                            if sender.try_send(Request { body, reply }).is_err() {
-                                serde_json::json!({"error": "Request queue is full"})
-                            } else {
-                                wake.notify();
-                                response.recv_timeout(SERVER_RESPONSE_TIMEOUT).unwrap_or_else(
-                                |_| serde_json::json!({"error": "Application did not respond"}),
-                            )
+                    let response = if BufReader::new(&stream)
+                        .take((MAX_REQUEST_BYTES + MAX_DEADLINE_PREFIX_BYTES + 1) as u64)
+                        .read_line(&mut line)
+                        .is_err()
+                    {
+                        serde_json::json!({"error": "Could not read request"})
+                    } else {
+                        match parse_request_line(&line, timeout) {
+                            Err(error) => serde_json::json!({"error": error}),
+                            Ok(None) => serde_json::json!({"error": "Application did not respond"}),
+                            Ok(Some((body, deadline))) => {
+                                let (reply, response) = mpsc::sync_channel(1);
+                                let state = RequestState::with_deadline(deadline);
+                                if sender
+                                    .try_send(Request {
+                                        body,
+                                        reply,
+                                        state: state.clone(),
+                                    })
+                                    .is_err()
+                                {
+                                    serde_json::json!({"error": "Request queue is full"})
+                                } else {
+                                    wake.notify();
+                                    response
+                                        .recv_timeout(state.remaining())
+                                        .unwrap_or_else(|error| {
+                                            if matches!(error, mpsc::RecvTimeoutError::Timeout)
+                                                && state.cancel_if_pending()
+                                            {
+                                                wake.notify();
+                                            }
+                                            serde_json::json!({"error": "Application did not respond"})
+                                        })
+                                }
                             }
-                        } else {
-                            serde_json::json!({"error": "Invalid JSON request"})
-                        };
+                        }
+                    };
                     let _ = writeln!(stream, "{response}");
                 });
             }
@@ -394,9 +649,18 @@ pub fn call_if_running(
     request: impl serde::Serialize,
     cancellation: Option<&Cancellation>,
 ) -> anyhow::Result<Option<Value>> {
-    if let Some(cancellation) = cancellation {
-        cancellation.check()?;
-    }
+    call_if_running_with_context(
+        path,
+        request,
+        &RequestContext::from_cancellation(cancellation),
+    )
+}
+pub fn call_if_running_with_context(
+    path: &Path,
+    request: impl serde::Serialize,
+    context: &RequestContext,
+) -> anyhow::Result<Option<Value>> {
+    context.check()?;
     let stream = match connect(path) {
         Ok(stream) => stream,
         Err(error)
@@ -405,14 +669,12 @@ pub fn call_if_running(
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
             ) =>
         {
-            if let Some(cancellation) = cancellation {
-                cancellation.check()?;
-            }
+            context.check()?;
             return Ok(None);
         }
         Err(error) => return Err(error.into()),
     };
-    call_on(stream, request, cancellation).map(Some)
+    call_on(stream, request, context).map(Some)
 }
 
 /// Interrupt one active control call or stream handshake without waiting for its socket timeout.
@@ -486,21 +748,40 @@ pub fn call_at_cancellable(
             path.display()
         )
     })?;
-    call_on(stream, request, cancellation)
+    call_on(
+        stream,
+        request,
+        &RequestContext::from_cancellation(cancellation),
+    )
 }
 fn call_on(
     mut stream: UnixStream,
     request: impl serde::Serialize,
-    cancellation: Option<&Cancellation>,
+    context: &RequestContext,
 ) -> anyhow::Result<Value> {
-    let _active = cancellation
+    let _active = context
+        .cancellation
+        .as_ref()
         .map(|cancellation| cancellation.register(&stream))
         .transpose()?;
-    stream.set_read_timeout(Some(RESPONSE_TIMEOUT))?;
-    stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+    let (read_timeout, write_timeout) = if let Some(state) = &context.state {
+        let remaining = state.remaining();
+        anyhow::ensure!(
+            !remaining.is_zero() && !state.is_expired(),
+            "Application did not respond"
+        );
+        (
+            remaining.min(RESPONSE_TIMEOUT),
+            remaining.min(REQUEST_TIMEOUT),
+        )
+    } else {
+        (RESPONSE_TIMEOUT, REQUEST_TIMEOUT)
+    };
+    stream.set_read_timeout(Some(read_timeout))?;
+    stream.set_write_timeout(Some(write_timeout))?;
     let result = (|| {
-        serde_json::to_writer(&mut stream, &request)?;
-        stream.write_all(b"\n")?;
+        let bytes = encode_request(&request, context.state.as_ref())?;
+        stream.write_all(&bytes)?;
         let mut response = String::new();
         BufReader::new(stream).read_line(&mut response)?;
         let value = gmux_protocol::json::parse(response.as_bytes())?;
@@ -509,7 +790,7 @@ fn call_on(
         }
         Ok(value)
     })();
-    if let Some(cancellation) = cancellation {
+    if let Some(cancellation) = &context.cancellation {
         cancellation.check()?;
     }
     result
@@ -688,6 +969,203 @@ mod tests {
         assert_eq!(request.body["method"], "hello");
         request.reply.send(serde_json::json!({"ok": true})).unwrap();
         assert_eq!(client.join().unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn timed_out_pending_request_expires_and_wakes_without_cancelling_started_work() {
+        let path = std::env::temp_dir().join(format!(
+            "gmux-expiry-{}.sock",
+            crate::unix::identity::daemon_id().unwrap()
+        ));
+        let wake = Wake::new().unwrap();
+        let server =
+            Server::start_at_with_timeout(path.clone(), wake.clone(), Duration::from_millis(150))
+                .unwrap();
+
+        wake.drain();
+        let client_path = path.clone();
+        let client =
+            std::thread::spawn(move || call_at(&client_path, serde_json::json!({"method": "new"})));
+        let request = server
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        let error = client.join().unwrap().unwrap_err().to_string();
+        assert_eq!(error, "Application did not respond");
+        assert!(request.state.is_expired());
+        assert!(!request.state.begin());
+        // eventfd sums both notifications (request arrival + timeout expiry) even if coalesced.
+        let mut count = 0u64;
+        assert_eq!(
+            unsafe { libc::read(wake.as_raw_fd(), (&mut count as *mut u64).cast(), 8) },
+            8
+        );
+        assert_eq!(count, 2);
+
+        let started = RequestState::with_deadline(Instant::now() + SERVER_RESPONSE_TIMEOUT);
+        assert!(started.begin());
+        assert!(!started.cancel_if_pending());
+        assert!(!started.is_expired());
+
+        let expired = RequestState::with_deadline(Instant::now());
+        assert!(!expired.begin());
+        assert!(expired.is_expired());
+    }
+
+    #[test]
+    fn forwarded_deadlines_can_only_shorten_the_server_timeout() {
+        let original = RequestState::with_deadline(Instant::now() + Duration::from_secs(10));
+        let body = serde_json::json!({"method": "hello"});
+        let bytes = encode_request(&body, Some(&original)).unwrap();
+        let mut forwarded = gmux_protocol::json::parse(&bytes).unwrap();
+        let deadline = extract_deadline(&mut forwarded, SERVER_RESPONSE_TIMEOUT)
+            .unwrap()
+            .unwrap();
+        assert_eq!(forwarded, body);
+        assert!(deadline <= original.deadline());
+        assert!(deadline > Instant::now());
+
+        let mut expired = serde_json::json!({DEADLINE_FIELD: 0});
+        assert_eq!(
+            extract_deadline(&mut expired, SERVER_RESPONSE_TIMEOUT),
+            Ok(None)
+        );
+        let mut invalid = serde_json::json!({DEADLINE_FIELD: "invalid"});
+        assert!(extract_deadline(&mut invalid, SERVER_RESPONSE_TIMEOUT).is_err());
+
+        let mut oversized = serde_json::json!({DEADLINE_FIELD: u64::MAX});
+        let before = Instant::now();
+        let clamped = extract_deadline(&mut oversized, SERVER_RESPONSE_TIMEOUT)
+            .unwrap()
+            .unwrap();
+        assert!(clamped >= before + SERVER_RESPONSE_TIMEOUT);
+        assert!(clamped <= Instant::now() + SERVER_RESPONSE_TIMEOUT);
+    }
+
+    #[test]
+    fn request_size_limit_accounts_separately_for_the_canonical_deadline_prefix() {
+        let send_with_len = |target: usize| {
+            let overhead =
+                r#"{"method":"send","pane":2,"text":"","paste":false,"enter":false}"#.len() + 1;
+            serde_json::json!({
+                "method": "send",
+                "pane": 2,
+                "text": "x".repeat(target - overhead),
+                "paste": false,
+                "enter": false,
+            })
+        };
+        let state = RequestState::with_deadline(Instant::now() + Duration::from_secs(10));
+
+        // Exact 1 MiB public payload succeeds both directly and when forwarded with a deadline.
+        let max_body = send_with_len(MAX_REQUEST_BYTES);
+        let plain = String::from_utf8(encode_request(&max_body, None).unwrap()).unwrap();
+        assert_eq!(plain.len(), MAX_REQUEST_BYTES);
+        let (parsed, _) = parse_request_line(&plain, SERVER_RESPONSE_TIMEOUT)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            parsed["text"].as_str().unwrap().len(),
+            max_body["text"].as_str().unwrap().len()
+        );
+
+        let forwarded =
+            String::from_utf8(encode_request(&max_body, Some(&state)).unwrap()).unwrap();
+        assert!(forwarded.len() > MAX_REQUEST_BYTES);
+        let (parsed, deadline) = parse_request_line(&forwarded, SERVER_RESPONSE_TIMEOUT)
+            .unwrap()
+            .unwrap();
+        assert!(parsed.get(DEADLINE_FIELD).is_none());
+        assert_eq!(
+            parsed["text"].as_str().unwrap().len(),
+            max_body["text"].as_str().unwrap().len()
+        );
+        assert!(deadline <= state.deadline());
+
+        // 1 MiB + 1 public payload fails both directly and when forwarded with a deadline.
+        let over_body = send_with_len(MAX_REQUEST_BYTES + 1);
+        let over_plain = String::from_utf8(encode_request(&over_body, None).unwrap()).unwrap();
+        assert_eq!(over_plain.len(), MAX_REQUEST_BYTES + 1);
+        assert_eq!(
+            parse_request_line(&over_plain, SERVER_RESPONSE_TIMEOUT).unwrap_err(),
+            "Request is too large"
+        );
+        let over_forwarded =
+            String::from_utf8(encode_request(&over_body, Some(&state)).unwrap()).unwrap();
+        assert_eq!(
+            parse_request_line(&over_forwarded, SERVER_RESPONSE_TIMEOUT).unwrap_err(),
+            "Request is too large"
+        );
+
+        // Duplicate deadline keys and non-canonical prefixes cannot bypass limits or uniqueness.
+        let duplicate =
+            format!("{DEADLINE_PREFIX}100,\"_gmux_deadline_ns\":200,\"method\":\"hello\"}}\n");
+        assert_eq!(
+            parse_request_line(&duplicate, SERVER_RESPONSE_TIMEOUT).unwrap_err(),
+            "Invalid JSON request"
+        );
+        let leading_zero = format!("{DEADLINE_PREFIX}01,{}\n", &plain[1..plain.len() - 1]);
+        assert_eq!(
+            parse_request_line(&leading_zero, SERVER_RESPONSE_TIMEOUT).unwrap_err(),
+            "Request is too large"
+        );
+        let too_many_digits = format!(
+            "{DEADLINE_PREFIX}111111111111111111111,{}\n",
+            &plain[1..plain.len() - 1]
+        );
+        assert_eq!(
+            parse_request_line(&too_many_digits, SERVER_RESPONSE_TIMEOUT).unwrap_err(),
+            "Request is too large"
+        );
+        let empty = format!("{DEADLINE_PREFIX}100}}\n");
+        assert_eq!(
+            parse_request_line(&empty, SERVER_RESPONSE_TIMEOUT),
+            Ok(None)
+        );
+
+        // Exercise Server's socket read bound end-to-end for forwarded 1 MiB and 1 MiB + 1 payloads.
+        let path = std::env::temp_dir().join(format!(
+            "gmux-size-limit-{}.sock",
+            crate::unix::identity::daemon_id().unwrap()
+        ));
+        let server = Server::start_at(path.clone(), Wake::new().unwrap()).unwrap();
+        let client_path = path.clone();
+        let state_copy = state.clone();
+        let ok_client = std::thread::spawn(move || {
+            call_if_running_with_context(
+                &client_path,
+                max_body,
+                &RequestContext {
+                    cancellation: None,
+                    state: Some(state_copy),
+                },
+            )
+            .unwrap()
+            .unwrap()
+        });
+        let received = server
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(received.body.get(DEADLINE_FIELD).is_none());
+        received
+            .reply
+            .send(serde_json::json!({"ok": true}))
+            .unwrap();
+        assert_eq!(ok_client.join().unwrap()["ok"], true);
+
+        let err = call_if_running_with_context(
+            &path,
+            over_body,
+            &RequestContext {
+                cancellation: None,
+                state: Some(state),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(err, "Request is too large");
+        assert!(server.receiver.try_recv().is_err());
     }
 
     #[test]

@@ -79,6 +79,7 @@ impl Ui {
                 workspace: Some(workspace),
             },
             Some(daemon),
+            None,
             |ui, result| {
                 if let Err(e) = result {
                     ui.message(&e.to_string());

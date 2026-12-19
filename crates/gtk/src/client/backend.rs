@@ -12,8 +12,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+struct QueuedRequest {
+    request: RoutedRequest,
+    state: Option<gmux_platform::unix::ipc::RequestState>,
+}
 struct Worker {
-    client: ipc::Client<BackendReply, RoutedRequest>,
+    client: ipc::Client<BackendReply, QueuedRequest>,
     cancellation: gmux_platform::unix::ipc::Cancellation,
     execution: bool,
 }
@@ -33,12 +37,19 @@ impl Worker {
     ) -> Self {
         let cancellation = gmux_platform::unix::ipc::Cancellation::default();
         let calls = cancellation.clone();
-        let client = ipc::Client::with_async_handler(wake, move |body| {
+        let client = ipc::Client::with_async_handler(wake, move |job: QueuedRequest| {
             let local = *local.lock().unwrap();
             let store = store.clone();
             let endpoint = endpoint.clone();
-            let calls = calls.clone();
-            async move { store.call_cancellable(endpoint, local, body, &calls).await }
+            let context = gmux_platform::unix::ipc::RequestContext {
+                cancellation: Some(calls.clone()),
+                state: job.state,
+            };
+            async move {
+                store
+                    .call_cancellable(endpoint, local, job.request, &context)
+                    .await
+            }
         });
         Self {
             client,
@@ -107,16 +118,32 @@ impl Backend {
     pub fn available_requests(&self) -> usize {
         128 - self.outstanding.get()
     }
+    #[cfg(test)]
     pub fn request(&self, request: RoutedRequest) -> anyhow::Result<u64> {
+        self.request_with_state(request, None)
+    }
+    pub fn request_with_state(
+        &self,
+        request: RoutedRequest,
+        state: Option<gmux_platform::unix::ipc::RequestState>,
+    ) -> anyhow::Result<u64> {
         anyhow::ensure!(!self.closed.get(), "Request worker is closed");
         anyhow::ensure!(self.available_requests() > 0, "Request queue is full");
+        if state
+            .as_ref()
+            .is_some_and(gmux_platform::unix::ipc::RequestState::is_expired)
+        {
+            anyhow::bail!("Application did not respond");
+        }
         let id = self.next.get();
         self.next.set(
             id.checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("No request IDs remain"))?,
         );
         if matches!(request, RoutedRequest::Organization(_)) {
-            self.organization.client.request_with_id(id, request)?;
+            self.organization
+                .client
+                .request_with_id(id, QueuedRequest { request, state })?;
         } else {
             let mut workers = self.workers.borrow_mut();
             let lane = match &request {
@@ -151,7 +178,9 @@ impl Backend {
                     ),
                 );
             }
-            workers[&lane].client.request_with_id(id, request)?;
+            workers[&lane]
+                .client
+                .request_with_id(id, QueuedRequest { request, state })?;
         }
         self.outstanding.set(self.outstanding.get() + 1);
         Ok(id)
