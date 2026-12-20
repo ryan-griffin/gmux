@@ -56,7 +56,6 @@ fn measure_decode(bytes: &[u8], typed: bool) -> anyhow::Result<serde_json::Value
 
 fn run(tabs: u64, checkpoints: bool) -> anyhow::Result<serde_json::Value> {
     let saved = SavedExecution {
-        last_id: 10_000,
         tabs: (0..tabs)
             .map(|index| {
                 let id = index * 5 + 1;

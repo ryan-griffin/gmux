@@ -191,6 +191,82 @@ pub fn diagnostic_path(path: &Path) -> PathBuf {
     path.to_owned()
 }
 
+pub const DAEMON_IDENTITY_FILE: &str = "daemon-id.json";
+pub const MAX_ENTITY_ID: u64 = u64::MAX - 1;
+const MAX_DAEMON_IDENTITY_BYTES: u64 = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonIdentity {
+    pub daemon: gmux_protocol::model::DaemonId,
+    /// Highest tab or pane ID durably reserved for this daemon identity.
+    pub reserved_through: u64,
+}
+
+fn read_daemon_identity_bytes(reader: impl std::io::Read) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_DAEMON_IDENTITY_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_DAEMON_IDENTITY_BYTES {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
+/// Load `daemon-id.json` without blocking on FIFOs, following symlinks, or
+/// reading past 4 KiB. Returns `Ok(None)` only when the file does not exist.
+pub fn load_daemon_identity_at(path: &Path) -> anyhow::Result<Option<DaemonIdentity>> {
+    use anyhow::Context;
+    let display = || diagnostic_path(path).display().to_string();
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("Could not read {}", display())),
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("Could not inspect {}", display()))?;
+    anyhow::ensure!(
+        metadata.file_type().is_file(),
+        "Invalid daemon identity in {}: not a regular file",
+        display()
+    );
+    let oversize = || {
+        anyhow::anyhow!(
+            "Could not load {}: file exceeds {} bytes. The file is unchanged. Repair it or move it aside to start with defaults",
+            display(),
+            MAX_DAEMON_IDENTITY_BYTES
+        )
+    };
+    if metadata.len() > MAX_DAEMON_IDENTITY_BYTES {
+        return Err(oversize());
+    }
+    let bytes = read_daemon_identity_bytes(file)
+        .with_context(|| format!("Could not read {}", display()))?
+        .ok_or_else(oversize)?;
+    let load_error = || {
+        format!(
+            "Could not load {}. The file is unchanged. Repair it or move it aside to start with defaults",
+            display()
+        )
+    };
+    let value = gmux_protocol::json::parse(&bytes).with_context(load_error)?;
+    anyhow::ensure!(value.is_object(), "{}", load_error());
+    let identity: DaemonIdentity = serde_json::from_value(value).with_context(load_error)?;
+    anyhow::ensure!(
+        identity.reserved_through <= MAX_ENTITY_ID,
+        "Invalid ID reservation in {}: exceeds maximum ID",
+        display()
+    );
+    Ok(Some(identity))
+}
+
 pub fn load<T: serde::de::DeserializeOwned + Default>(name: &str) -> anyhow::Result<T> {
     load_at(&config_dir().join(name))
 }
@@ -228,12 +304,7 @@ fn save_at<T: Serialize + serde::de::DeserializeOwned + Default>(
     with_lock_at(path, || save_locked_at(path, value))
 }
 
-/// Hold the state writer lock through publication and any dependent cleanup.
-pub fn with_lock_at<T>(
-    path: &Path,
-    operation: impl FnOnce() -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    use std::os::fd::AsRawFd;
+fn open_state_lock(path: &Path) -> anyhow::Result<File> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
         .file_name()
@@ -241,7 +312,16 @@ pub fn with_lock_at<T>(
     let mut lock_name = std::ffi::OsString::from(".");
     lock_name.push(name);
     lock_name.push(".lock");
-    let lock = open_lock(&parent.join(lock_name))?;
+    Ok(open_lock(&parent.join(lock_name))?)
+}
+
+/// Hold the state writer lock through publication and any dependent cleanup.
+pub fn with_lock_at<T>(
+    path: &Path,
+    operation: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    use std::os::fd::AsRawFd;
+    let lock = open_state_lock(path)?;
     loop {
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
             break;
@@ -252,6 +332,18 @@ pub fn with_lock_at<T>(
         }
     }
     operation()
+}
+
+/// Like `with_lock_at`, but returns `Ok(None)` immediately if another process
+/// holds the cooperative lock.
+pub fn try_with_lock_at<T>(
+    path: &Path,
+    operation: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<Option<T>> {
+    let Some(_lock) = try_lock(open_state_lock(path)?)? else {
+        return Ok(None);
+    };
+    operation().map(Some)
 }
 
 /// The caller must hold this path's state writer lock.
@@ -285,6 +377,11 @@ pub fn save_prepared_locked_at<T: Serialize + serde::de::DeserializeOwned + Defa
     )
 }
 
+/// Sync the parent directory of `path` to make directory entry updates durable.
+pub fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    File::open(path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()
+}
+
 /// Publish bytes durably. Callers serialize ownership and validate as needed.
 pub fn atomic_write_at(
     path: &Path,
@@ -292,7 +389,7 @@ pub fn atomic_write_at(
     validate: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     atomic_write_file_at(path, write, validate)?;
-    std::fs::File::open(path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()?;
+    sync_parent_dir(path)?;
     Ok(())
 }
 
@@ -484,5 +581,40 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"null");
         assert_eq!(std::fs::read_dir(&path).unwrap().count(), 2);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn daemon_identity_reader_bounds_size() {
+        use std::io::Read;
+        let dir = test_directory();
+        let path = dir.join(DAEMON_IDENTITY_FILE);
+        let identity = DaemonIdentity {
+            daemon: crate::unix::identity::daemon_id().unwrap(),
+            reserved_through: 64,
+        };
+        let valid = serde_json::to_vec(&identity).unwrap();
+        let mut exact = valid.clone();
+        exact.resize(MAX_DAEMON_IDENTITY_BYTES as usize, b' ');
+        std::fs::write(&path, &exact).unwrap();
+        assert_eq!(load_daemon_identity_at(&path).unwrap(), Some(identity));
+
+        for suffix in *b" x" {
+            let mut oversize = valid.clone();
+            oversize.resize(MAX_DAEMON_IDENTITY_BYTES as usize + 1, suffix);
+            std::fs::write(&path, &oversize).unwrap();
+            let err = load_daemon_identity_at(&path).unwrap_err().to_string();
+            assert!(err.contains("exceeds 4096 bytes"), "{err}");
+            assert_eq!(std::fs::read(&path).unwrap(), oversize);
+        }
+
+        let mut tail = std::io::repeat(b' ').take(64 * 1024);
+        assert_eq!(
+            read_daemon_identity_bytes(valid.as_slice().chain(&mut tail)).unwrap(),
+            None
+        );
+        let consumed = 64 * 1024 - tail.limit();
+        assert_eq!(valid.len() as u64 + consumed, MAX_DAEMON_IDENTITY_BYTES + 1);
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

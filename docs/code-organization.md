@@ -154,10 +154,13 @@ focus remain on the connection.
 `ExecutionSnapshot`, and pane topology. A snapshot contains only live tabs;
 `ExecutionTab` and `PaneTree` also describe the saved topology.
 `src/persistence/execution.rs` owns `SavedExecution`, the daemon runtime and
-`execution.json` record with checkpoint filenames and the durable ID counter.
+`execution.json` record with checkpoint filenames.
 It constructs client snapshots by cloning only the shared tabs.
+`src/persistence/ids.rs` stores the daemon identity and the highest reserved
+tab or pane ID together in `daemon-id.json`. Its worker reserves more IDs
+independently of layout saves.
 `crates/platform/src/unix/storage.rs` loads JSON and writes files atomically.
-`src/persistence.rs` creates the daemon identity and runs the disk worker.
+`src/persistence.rs` runs the worker for layout, settings, and checkpoint writes.
 
 Handlers return `Mutation<T>` with a result and an `Effects` variant. Execution
 changes are already live when returned. Starting their effects advances the
