@@ -89,3 +89,36 @@ pub enum RoutedRequest {
     Organization(OrganizationRequest),
     Configuration(connections::ConfigurationRequest),
 }
+impl RoutedRequest {
+    pub fn is_local_new(&self) -> bool {
+        matches!(
+            self,
+            Self::Execution {
+                target: Target::Local(_),
+                request: execution::Request::Internal(execution::InternalRequest::Command {
+                    command: execution::Command::New { .. },
+                }),
+            }
+        )
+    }
+    /// Local creation routes that propagate committed IDs without starting a workspace assignment.
+    pub fn needs_started_ids(&self) -> bool {
+        matches!(
+            self,
+            Self::Execution {
+                target: Target::Local(_),
+                request: execution::Request::Internal(
+                    execution::InternalRequest::Command {
+                        command: execution::Command::Tab(execution::TabCommand::Split { .. }),
+                    } | execution::InternalRequest::Execution {
+                        request: execution::ExecutionRequest::New { .. }
+                            | execution::ExecutionRequest::Split { .. },
+                    },
+                ) | execution::Request::Layout(
+                    execution::Command::New { .. }
+                        | execution::Command::Tab(execution::TabCommand::Split { .. }),
+                ),
+            }
+        )
+    }
+}

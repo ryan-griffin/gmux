@@ -35,8 +35,7 @@ pub fn run() -> anyhow::Result<()> {
     let mut id_worker = IdWorker::new(daemon.ids.path().to_owned(), daemon.id, wake.clone());
     // Optional cache cleanup must not rewrite execution.json during startup.
     persistence.submit(Save::Prune, SaveMode::Explicit)?;
-    let mut saving: Option<PendingControl> = None;
-    let mut waiting_ids: Option<WaitingControl> = None;
+    let mut pending: Option<PendingMutation> = None;
     let mut controls = VecDeque::new();
     let mut control_pending = false;
     let mut remote_turn = false;
@@ -46,6 +45,7 @@ pub fn run() -> anyhow::Result<()> {
     let mut fds = Vec::new();
     let mut pane_indices = Vec::new();
     let mut frontend_indices = Vec::new();
+    let mut rdhup_watches = Vec::new();
     let mut ready = gmux_platform::work::Queue::default();
     let mut frontend_ready = gmux_platform::work::Queue::default();
     let mut exited = Vec::new();
@@ -57,7 +57,10 @@ pub fn run() -> anyhow::Result<()> {
         if quit_at.is_some_and(|deadline| now >= deadline) {
             break;
         }
-        if daemon.quitting && saving.is_none() && quit_at.is_none() {
+        if daemon.quitting
+            && !matches!(pending, Some(PendingMutation::Saving(_)))
+            && quit_at.is_none()
+        {
             quit_at = Some(now + Duration::from_millis(100));
         }
         let readiness_cost = profile::scope(
@@ -120,6 +123,9 @@ pub fn run() -> anyhow::Result<()> {
                 });
             }
         }
+        // Event-driven POLLRDHUP watch for opted-in unclaimed requests only.
+        let rdhup_cancelled =
+            collect_rdhup_watches(&controls, &pending, &mut fds, &mut rdhup_watches);
         drop(readiness_cost);
         let deadline_cost = profile::scope(
             profile::Stage::Deadlines,
@@ -145,13 +151,14 @@ pub fn run() -> anyhow::Result<()> {
                 .values()
                 .filter_map(Frontend::output_deadline)
                 .min(),
-            (!ready.is_empty() || !frontend_ready.is_empty() || control_pending).then_some(now),
+            (!ready.is_empty() || !frontend_ready.is_empty() || control_pending || rdhup_cancelled)
+                .then_some(now),
             daemon
                 .sessions
                 .values()
                 .any(TerminalSession::needs_output_poll)
                 .then_some(now),
-            (saving.is_none() && waiting_ids.is_none() && !controls.is_empty()).then_some(now),
+            (pending.is_none() && !controls.is_empty()).then_some(now),
             // Socket readiness cannot report commands already read into userspace.
             daemon
                 .frontends
@@ -202,12 +209,14 @@ pub fn run() -> anyhow::Result<()> {
             )
         };
         if result < 0 {
+            rdhup_watches.clear();
             let error = std::io::Error::last_os_error();
             if error.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
             return Err(error.into());
         }
+        cancel_ready_rdhup(&fds, &mut rdhup_watches);
         if fds[0].revents & libc::POLLIN != 0 {
             for _ in 0..8 {
                 match listener.accept() {
@@ -225,11 +234,13 @@ pub fn run() -> anyhow::Result<()> {
             wake.drain();
         }
         for (id, result) in persistence.results() {
-            if saving.as_ref().is_some_and(|pending| pending.id() == id) {
-                saving = saving
-                    .take()
-                    .unwrap()
-                    .complete(&mut daemon, &persistence, result);
+            if matches!(&pending, Some(PendingMutation::Saving(control)) if control.id() == id) {
+                let Some(PendingMutation::Saving(control)) = pending.take() else {
+                    unreachable!()
+                };
+                pending = control
+                    .complete(&mut daemon, &persistence, result)
+                    .map(PendingMutation::Saving);
             } else if let Err(error) = result {
                 eprintln!("Could not save layout: {error}");
             }
@@ -256,40 +267,14 @@ pub fn run() -> anyhow::Result<()> {
             }
         }
         if daemon.quitting
-            && let Some(waiting) = waiting_ids.take()
+            && let Some(PendingMutation::WaitingForIds(waiting)) =
+                pending.take_if(|p| matches!(p, PendingMutation::WaitingForIds(_)))
             && !waiting.cancelled()
         {
             waiting.fail(&daemon, "Daemon is shutting down".into());
         }
-        for (requested, result) in id_worker.results() {
-            match daemon.ids.complete_refill(requested, result) {
-                Ok(()) => {
-                    if let Some(waiting) = waiting_ids.take() {
-                        if waiting.cancelled() {
-                            continue;
-                        }
-                        apply_start_outcome(
-                            waiting.retry(&mut daemon, &persistence),
-                            &mut daemon,
-                            &id_worker,
-                            &mut saving,
-                            &mut waiting_ids,
-                        );
-                    }
-                }
-                Err(error) => {
-                    if !daemon.ids.has_in_flight()
-                        && let Some(waiting) = waiting_ids.take()
-                    {
-                        if !waiting.cancelled() {
-                            waiting
-                                .fail(&daemon, format!("Could not durably reserve IDs: {error}"));
-                        }
-                    } else {
-                        eprintln!("Could not prefetch ID reservation: {error}");
-                    }
-                }
-            }
+        for result in id_worker.results() {
+            complete_id_refill(result, &mut daemon, &persistence, &id_worker, &mut pending);
         }
         let now = Instant::now();
         if child_event || reaper_deadline.is_some_and(|at| now >= at) {
@@ -355,14 +340,11 @@ pub fn run() -> anyhow::Result<()> {
         }
         drop(input_cost);
         let control_cost = profile::scope(profile::Stage::Control, 1);
-        // Revoked or timed-out remote requests release their payloads even
+        // Expired local or revoked remote requests release their payloads even
         // while a preceding durable save or ID refill is still pending.
-        controls.retain(|request: &ControlRequest| !request.cancelled());
-        if waiting_ids.as_ref().is_some_and(WaitingControl::cancelled) {
-            waiting_ids = None;
-        }
+        prune_cancelled(&mut controls, &mut pending);
         let mut control_budget = gmux_platform::work::Budget::new(Duration::from_millis(2), 32);
-        while saving.is_none() && waiting_ids.is_none() && control_budget.take() {
+        while pending.is_none() && control_budget.take() {
             let Some(request) = controls.pop_front() else {
                 break;
             };
@@ -370,8 +352,7 @@ pub fn run() -> anyhow::Result<()> {
                 PendingControl::start(request, &mut daemon, &persistence),
                 &mut daemon,
                 &id_worker,
-                &mut saving,
-                &mut waiting_ids,
+                &mut pending,
             );
         }
         loop {
@@ -424,7 +405,10 @@ pub fn run() -> anyhow::Result<()> {
                 control_pending = false;
                 break;
             };
-            if (saving.is_some() || waiting_ids.is_some() || !controls.is_empty())
+            if request.cancelled() {
+                continue;
+            }
+            if (pending.is_some() || !controls.is_empty())
                 && request.body.mutates_state()
                 && !daemon.quitting
             {
@@ -434,8 +418,7 @@ pub fn run() -> anyhow::Result<()> {
                     PendingControl::start(request, &mut daemon, &persistence),
                     &mut daemon,
                     &id_worker,
-                    &mut saving,
-                    &mut waiting_ids,
+                    &mut pending,
                 );
             }
         }
@@ -632,26 +615,127 @@ pub fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
+enum PendingMutation {
+    Saving(PendingControl),
+    WaitingForIds(WaitingControl),
+}
+
+type RdhupWatch = (
+    usize,
+    std::sync::Arc<std::os::unix::net::UnixStream>,
+    gmux_platform::unix::ipc::RequestState,
+);
+
+fn collect_rdhup_watches(
+    controls: &VecDeque<ControlRequest>,
+    pending: &Option<PendingMutation>,
+    fds: &mut Vec<libc::pollfd>,
+    watches: &mut Vec<RdhupWatch>,
+) -> bool {
+    watches.clear();
+    let mut cancelled = false;
+    let mut watch = |peer: Option<(
+        std::sync::Arc<std::os::unix::net::UnixStream>,
+        gmux_platform::unix::ipc::RequestState,
+    )>,
+                     is_cancelled: &dyn Fn() -> bool| {
+        if let Some((peer, state)) = peer {
+            let index = fds.len();
+            fds.push(libc::pollfd {
+                fd: peer.as_raw_fd(),
+                events: libc::POLLRDHUP,
+                revents: 0,
+            });
+            watches.push((index, peer, state));
+        } else if is_cancelled() {
+            cancelled = true;
+        }
+    };
+    if let Some(PendingMutation::WaitingForIds(waiting)) = pending {
+        watch(waiting.rdhup_watch(), &|| waiting.cancelled());
+    }
+    for request in controls {
+        watch(request.rdhup_watch(), &|| request.cancelled());
+    }
+    cancelled
+}
+
+fn cancel_ready_rdhup(fds: &[libc::pollfd], watches: &mut Vec<RdhupWatch>) {
+    for (index, _peer, state) in watches.drain(..) {
+        if fds[index].revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0 {
+            state.cancel_if_pending();
+        }
+    }
+}
+
+fn prune_cancelled(controls: &mut VecDeque<ControlRequest>, pending: &mut Option<PendingMutation>) {
+    controls.retain(|request| !request.cancelled());
+    pending.take_if(|p| matches!(p, PendingMutation::WaitingForIds(w) if w.cancelled()));
+}
+
+fn complete_id_refill(
+    result: Result<u64, String>,
+    daemon: &mut Daemon,
+    persistence: &Worker,
+    id_worker: &IdWorker,
+    pending: &mut Option<PendingMutation>,
+) {
+    match daemon.ids.complete_refill(result) {
+        Ok(()) => {
+            if let Some(PendingMutation::WaitingForIds(waiting)) =
+                pending.take_if(|p| matches!(p, PendingMutation::WaitingForIds(_)))
+            {
+                if waiting.cancelled() {
+                    return;
+                }
+                apply_start_outcome(
+                    waiting.retry(daemon, persistence),
+                    daemon,
+                    id_worker,
+                    pending,
+                );
+            }
+        }
+        Err(error) => {
+            if let Some(PendingMutation::WaitingForIds(waiting)) =
+                pending.take_if(|p| matches!(p, PendingMutation::WaitingForIds(_)))
+                && !waiting.cancelled()
+            {
+                waiting.fail(daemon, format!("Could not durably reserve IDs: {error}"));
+            } else {
+                eprintln!("Could not reserve IDs: {error}");
+            }
+        }
+    }
+}
+
 fn apply_start_outcome(
     outcome: StartOutcome,
     daemon: &mut Daemon,
     id_worker: &IdWorker,
-    saving: &mut Option<PendingControl>,
-    waiting_ids: &mut Option<WaitingControl>,
+    pending: &mut Option<PendingMutation>,
 ) {
     match outcome {
         StartOutcome::Complete => {}
-        StartOutcome::Saving(pending) => *saving = Some(pending),
+        StartOutcome::Saving(control) => {
+            debug_assert!(pending.is_none());
+            *pending = Some(PendingMutation::Saving(control));
+        }
         StartOutcome::WaitingForIds(waiting) => {
-            match daemon.ids.request_refill(waiting.count(), id_worker) {
-                Ok(()) => *waiting_ids = Some(waiting),
+            debug_assert!(pending.is_none());
+            match daemon.ids.request_refill(id_worker) {
+                Ok(()) => *pending = Some(PendingMutation::WaitingForIds(waiting)),
                 Err(error) => {
-                    waiting.fail(daemon, format!("Could not durably reserve IDs: {error}"))
+                    if !waiting.cancelled() {
+                        waiting.fail(daemon, format!("Could not durably reserve IDs: {error}"));
+                    }
                 }
             }
         }
     }
-    daemon.ids.maybe_prefetch(id_worker);
+    if !daemon.quitting {
+        daemon.ids.maybe_prefetch(id_worker);
+    }
 }
 
 fn save_exits(daemon: &mut Daemon, persistence: &Worker, exited: impl Iterator<Item = u64>) {
@@ -662,5 +746,173 @@ fn save_exits(daemon: &mut Daemon, persistence: &Worker, exited: impl Iterator<I
             .start(daemon, persistence, SaveMode::Automatic)
     {
         eprintln!("Could not save layout after process exit: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gmux_platform::unix::ipc::{Request, RequestState, Wake};
+
+    fn local_request(body: Value) -> (ControlRequest, RequestState) {
+        let state = RequestState::with_deadline(Instant::now() + Duration::from_secs(10));
+        let (reply, _) = gmux_platform::unix::ipc::reply_channel();
+        let raw = Request {
+            body,
+            reply,
+            state: state.clone(),
+        };
+        (ControlRequest::decode(raw).unwrap(), state)
+    }
+
+    #[test]
+    fn expiring_a_refill_waiter_releases_live_commands_and_prunes_expired_ones() {
+        let mut daemon = Daemon::empty_for_test();
+        daemon.ids = IdAllocator::for_test(daemon.id, 64, 64);
+        let worker = Worker::with_save(Wake::new().unwrap(), |_| Ok(None));
+        let (new, pending) =
+            local_request(json!({"method":"new", "directory":std::env::temp_dir()}));
+        let StartOutcome::WaitingForIds(waiting) = PendingControl::start(new, &mut daemon, &worker)
+        else {
+            panic!("Expected a refill");
+        };
+        let mut pending_mutation = Some(PendingMutation::WaitingForIds(waiting));
+        let (stale, expired) = local_request(json!({"method":"stop"}));
+        let (live, active) = local_request(json!({"method":"scrollback", "max_lines":0}));
+        let mut controls = VecDeque::from([stale, live]);
+        assert!(pending.cancel_if_pending());
+        assert!(expired.cancel_if_pending());
+        prune_cancelled(&mut controls, &mut pending_mutation);
+        assert!(pending_mutation.is_none());
+        assert_eq!(controls.len(), 1);
+        assert!(matches!(
+            PendingControl::start(controls.pop_front().unwrap(), &mut daemon, &worker),
+            StartOutcome::Saving(_)
+        ));
+        assert!(!active.cancel_if_pending());
+        assert!(!daemon.quitting);
+    }
+
+    #[test]
+    fn prefetch_completion_while_saving_preserves_the_active_save() {
+        let mut daemon = Daemon::empty_for_test();
+        let worker = Worker::with_save(Wake::new().unwrap(), |_| Ok(None));
+        let id_worker = IdWorker::new(
+            daemon.ids.path().to_owned(),
+            daemon.id,
+            Wake::new().unwrap(),
+        );
+        let (settings, _) = local_request(json!({"method":"scrollback", "max_lines":0}));
+        let StartOutcome::Saving(control) = PendingControl::start(settings, &mut daemon, &worker)
+        else {
+            panic!("Expected a saving control");
+        };
+        let save_id = control.id();
+        let mut pending = Some(PendingMutation::Saving(control));
+
+        complete_id_refill(Ok(128), &mut daemon, &worker, &id_worker, &mut pending);
+        assert!(matches!(
+            &pending,
+            Some(PendingMutation::Saving(control)) if control.id() == save_id
+        ));
+
+        complete_id_refill(
+            Err("disk busy".into()),
+            &mut daemon,
+            &worker,
+            &id_worker,
+            &mut pending,
+        );
+        assert!(matches!(
+            &pending,
+            Some(PendingMutation::Saving(control)) if control.id() == save_id
+        ));
+        // Updating reserved_through succeeded without losing the active save.
+        assert!(matches!(daemon.ids.allocate(1), AllocResult::Allocated(1)));
+    }
+
+    #[test]
+    fn queued_rdhup_request_wakes_and_cancels_without_manual_begin() {
+        let mut daemon = Daemon::empty_for_test();
+        daemon.ids = IdAllocator::for_test(daemon.id, 64, 64);
+        let worker = Worker::with_save(Wake::new().unwrap(), |_| Ok(None));
+        let path = std::env::temp_dir().join(format!(
+            "gmux-evloop-rdhup-{}.sock",
+            gmux_platform::unix::identity::daemon_id().unwrap()
+        ));
+        let server =
+            gmux_platform::unix::ipc::Server::start_at(path.clone(), Wake::new().unwrap()).unwrap();
+        let state = RequestState::with_deadline(Instant::now() + Duration::from_secs(10));
+        let body = json!({"method":"_command","command":{"method":"new","directory":std::env::temp_dir()}});
+        let opt_line =
+            gmux_platform::unix::ipc::encode_request_with_started_cancel(&body, &state).unwrap();
+        let keep_line =
+            gmux_platform::unix::ipc::encode_request_with_started(&body, &state).unwrap();
+
+        let connect_send = |line: &[u8]| {
+            let mut stream = std::os::unix::net::UnixStream::connect(&path).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            std::io::Write::write_all(&mut stream, line).unwrap();
+            let req = server
+                .receiver
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            (stream, ControlRequest::decode(req).unwrap())
+        };
+        let (wait_client, wait_req) = connect_send(&opt_line);
+        let (queued_client, queued_req) = connect_send(&opt_line);
+        let (keep_client, keep_req) = connect_send(&keep_line);
+
+        let StartOutcome::WaitingForIds(waiting) =
+            PendingControl::start(wait_req, &mut daemon, &worker)
+        else {
+            panic!("Expected WaitingForIds");
+        };
+        let mut pending = Some(PendingMutation::WaitingForIds(waiting));
+        let mut controls = VecDeque::from([queued_req, keep_req]);
+        let mut fds = Vec::new();
+        let mut watches = Vec::new();
+        assert!(!collect_rdhup_watches(
+            &controls,
+            &pending,
+            &mut fds,
+            &mut watches
+        ));
+        assert_eq!(watches.len(), 2);
+
+        // Half-closing all three peers wakes ppoll only for the two opted-in requests.
+        wait_client.shutdown(std::net::Shutdown::Write).unwrap();
+        queued_client.shutdown(std::net::Shutdown::Write).unwrap();
+        keep_client.shutdown(std::net::Shutdown::Write).unwrap();
+        let timeout = libc::timespec {
+            tv_sec: 2,
+            tv_nsec: 0,
+        };
+        let ready = unsafe {
+            libc::ppoll(
+                fds.as_mut_ptr(),
+                fds.len() as libc::nfds_t,
+                &timeout,
+                std::ptr::null(),
+            )
+        };
+        assert!(ready > 0);
+        cancel_ready_rdhup(&fds, &mut watches);
+        prune_cancelled(&mut controls, &mut pending);
+        assert!(pending.is_none());
+        assert_eq!(controls.len(), 1);
+        for client in [&wait_client, &queued_client] {
+            let mut reply = String::new();
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(client), &mut reply).unwrap();
+            assert_eq!(
+                gmux_protocol::json::parse(reply.as_bytes()).unwrap()["outcome"],
+                "not_started"
+            );
+        }
+        assert!(daemon.state.tabs.is_empty());
+        assert!(daemon.sessions.is_empty());
+        drop(controls);
     }
 }

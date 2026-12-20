@@ -4,18 +4,56 @@ use crate::persistence::{SaveMode, SaveResult};
 use gmux_protocol::control::*;
 use gmux_protocol::directory::Directory;
 
+enum Cancellation {
+    /// Local Unix IPC request: transitions Pending -> Started atomically before
+    /// executing a mutation, expiring cleanly before that point.
+    Local(gmux_platform::unix::ipc::RequestState),
+    /// Remote TCP connection cancellation (revocation, timeout, disconnect).
+    /// Shared across the connection, so starting one request does not lock out
+    /// subsequent cancellation.
+    Remote(std::sync::Arc<std::sync::atomic::AtomicBool>),
+}
+impl Cancellation {
+    fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Local(state) => state.is_expired(),
+            Self::Remote(flag) => flag.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+    fn begin(&self) -> bool {
+        match self {
+            Self::Local(state) => state.begin(),
+            Self::Remote(flag) => !flag.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+    fn rdhup_watch(
+        &self,
+    ) -> Option<(
+        std::sync::Arc<std::os::unix::net::UnixStream>,
+        gmux_platform::unix::ipc::RequestState,
+    )> {
+        match self {
+            Self::Local(state) => state.rdhup_peer().map(|peer| (peer, state.clone())),
+            Self::Remote(_) => None,
+        }
+    }
+}
+
 pub(super) struct ControlRequest {
     pub(super) body: Request,
     reply: Reply,
-    cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    cancellation: Cancellation,
 }
 impl ControlRequest {
     pub(super) fn decode(request: gmux_platform::unix::ipc::Request) -> Option<Self> {
+        if request.state.is_expired() {
+            return None;
+        }
         match Request::decode(request.body) {
             Ok(body) => Some(Self {
                 body,
                 reply: Reply::local(request.reply),
-                cancelled: None,
+                cancellation: Cancellation::Local(request.state),
             }),
             Err(error) => {
                 let _ = request.reply.try_send(json!({"error": error.to_string()}));
@@ -25,27 +63,39 @@ impl ControlRequest {
     }
 }
 /// A completion never waits for socket I/O. Remote replies wake their I/O reactor.
-pub(super) struct Reply {
-    sender: std::sync::mpsc::SyncSender<Value>,
-    wake: Option<gmux_platform::unix::ipc::Wake>,
+pub(super) enum Reply {
+    Local(gmux_platform::unix::ipc::ReplySender),
+    Remote {
+        sender: std::sync::mpsc::SyncSender<Value>,
+        wake: gmux_platform::unix::ipc::Wake,
+    },
 }
 impl Reply {
-    fn local(sender: std::sync::mpsc::SyncSender<Value>) -> Self {
-        Self { sender, wake: None }
+    fn local(sender: gmux_platform::unix::ipc::ReplySender) -> Self {
+        Self::Local(sender)
     }
     pub(super) fn remote(
         sender: std::sync::mpsc::SyncSender<Value>,
         wake: gmux_platform::unix::ipc::Wake,
     ) -> Self {
-        Self {
-            sender,
-            wake: Some(wake),
+        Self::Remote { sender, wake }
+    }
+    fn wants_started(&self) -> bool {
+        matches!(self, Self::Local(sender) if sender.wants_started())
+    }
+    fn send_committed(&self, ids: gmux_platform::unix::ipc::StartedIds, name: Option<String>) {
+        if let Self::Local(sender) = self {
+            sender.send_committed(ids, name);
         }
     }
-    fn send(self, value: Value) {
-        let _ = self.sender.try_send(value);
-        if let Some(wake) = self.wake {
-            wake.notify();
+    fn send(self, value: Value) -> bool {
+        match self {
+            Self::Local(sender) => sender.send(value).is_ok(),
+            Self::Remote { sender, wake } => {
+                let delivered = sender.try_send(value).is_ok();
+                wake.notify();
+                delivered
+            }
         }
     }
 }
@@ -58,13 +108,19 @@ impl ControlRequest {
         Self {
             body: Request::Internal(InternalRequest::Execution { request }),
             reply,
-            cancelled: Some(cancelled),
+            cancellation: Cancellation::Remote(cancelled),
         }
     }
     pub(super) fn cancelled(&self) -> bool {
-        self.cancelled
-            .as_ref()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        self.cancellation.is_cancelled()
+    }
+    pub(super) fn rdhup_watch(
+        &self,
+    ) -> Option<(
+        std::sync::Arc<std::os::unix::net::UnixStream>,
+        gmux_platform::unix::ipc::RequestState,
+    )> {
+        self.cancellation.rdhup_watch()
     }
 }
 enum ControlValue {
@@ -79,10 +135,8 @@ struct ControlReply {
 }
 enum ControlStep {
     Done(Mutation<ControlValue>),
-    NeedIds {
-        request: ExecutionRequest,
-        count: u64,
-    },
+    Cancelled,
+    NeedIds { request: ExecutionRequest },
 }
 pub(super) enum StartOutcome {
     Complete,
@@ -93,17 +147,19 @@ pub(super) struct WaitingControl {
     request: ExecutionRequest,
     reply: Reply,
     output_only: bool,
-    cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    count: u64,
+    cancellation: Cancellation,
 }
 impl WaitingControl {
-    pub(super) fn count(&self) -> u64 {
-        self.count
-    }
     pub(super) fn cancelled(&self) -> bool {
-        self.cancelled
-            .as_ref()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        self.cancellation.is_cancelled()
+    }
+    pub(super) fn rdhup_watch(
+        &self,
+    ) -> Option<(
+        std::sync::Arc<std::os::unix::net::UnixStream>,
+        gmux_platform::unix::ipc::RequestState,
+    )> {
+        self.cancellation.rdhup_watch()
     }
     pub(super) fn fail(self, daemon: &Daemon, message: String) {
         ControlReply {
@@ -118,7 +174,7 @@ impl WaitingControl {
             self.request,
             self.reply,
             self.output_only,
-            self.cancelled,
+            self.cancellation,
             daemon,
             worker,
         )
@@ -166,7 +222,7 @@ impl PendingControl {
                 exec,
                 request.reply,
                 output_only,
-                request.cancelled,
+                request.cancellation,
                 daemon,
                 worker,
             ),
@@ -186,18 +242,18 @@ impl PendingControl {
         request: ExecutionRequest,
         sender: Reply,
         output_only: bool,
-        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        cancellation: Cancellation,
         daemon: &mut Daemon,
         worker: &Worker,
     ) -> StartOutcome {
-        let (result, effects) = match daemon.control(request) {
-            Ok(ControlStep::NeedIds { request, count }) => {
+        let (result, effects) = match daemon.control(request, &cancellation) {
+            Ok(ControlStep::Cancelled) => return StartOutcome::Complete,
+            Ok(ControlStep::NeedIds { request }) => {
                 return StartOutcome::WaitingForIds(WaitingControl {
                     request,
                     reply: sender,
                     output_only,
-                    cancelled,
-                    count,
+                    cancellation,
                 });
             }
             Ok(ControlStep::Done(Mutation { value, effects })) => (Ok(value), effects),
@@ -217,7 +273,46 @@ impl PendingControl {
 
     fn progress(daemon: &Daemon, reply: ControlReply, progress: Progress) -> Option<Self> {
         match progress {
-            Progress::Saving(effects) => Some(Self { reply, effects }),
+            Progress::Saving(effects) => {
+                // Record committed IDs nonblockingly so timeout replies stay
+                // actionable and opted-in GTK callers can persist new tabs
+                // before execution.json finishes saving. Splits never emit
+                // early `started` tab notifications.
+                if let Ok(ControlValue::Command(result)) = &reply.result {
+                    let committed = match result.output {
+                        CommandOutput::New { tab, pane } => {
+                            let notify_name = reply.sender.wants_started().then(|| {
+                                daemon
+                                    .state
+                                    .tabs
+                                    .iter()
+                                    .find(|t| t.id == tab)
+                                    .map(|t| t.name.clone())
+                                    .unwrap_or_default()
+                            });
+                            Some((tab, pane, notify_name))
+                        }
+                        CommandOutput::Split { pane } => daemon
+                            .state
+                            .tabs
+                            .iter()
+                            .find(|t| t.layout.contains(pane))
+                            .map(|tab| (tab.id, pane, None)),
+                        _ => None,
+                    };
+                    if let Some((tab, pane, notify_name)) = committed {
+                        reply.sender.send_committed(
+                            gmux_platform::unix::ipc::StartedIds {
+                                daemon: daemon.id,
+                                tab,
+                                pane,
+                            },
+                            notify_name,
+                        );
+                    }
+                }
+                Some(Self { reply, effects })
+            }
             Progress::Complete(completion) => {
                 reply.complete(completion).send(daemon);
                 None
@@ -264,6 +359,11 @@ impl ControlReply {
         self
     }
     fn send(self, daemon: &Daemon) {
+        let warning = match &self.result {
+            Ok(ControlValue::Command(result)) => result.warning.clone(),
+            Ok(ControlValue::Execution(ExecutionReply::Stopped(reply))) => reply.warning.clone(),
+            _ => None,
+        };
         let value = self
             .result
             .and_then(|value| {
@@ -284,7 +384,11 @@ impl ControlReply {
                 })
             })
             .unwrap_or_else(|error| json!({"error":error.to_string()}));
-        self.sender.send(value);
+        if !self.sender.send(value)
+            && let Some(warning) = warning
+        {
+            eprintln!("{warning}");
+        }
     }
 }
 impl Daemon {
@@ -346,7 +450,19 @@ impl Daemon {
             tabs,
         })
     }
-    fn control(&mut self, request: ExecutionRequest) -> anyhow::Result<ControlStep> {
+    fn control(
+        &mut self,
+        request: ExecutionRequest,
+        cancellation: &Cancellation,
+    ) -> anyhow::Result<ControlStep> {
+        // Creation stays pending until the allocator has a durable range.
+        if !matches!(
+            request,
+            ExecutionRequest::New { .. } | ExecutionRequest::Split { .. }
+        ) && !cancellation.begin()
+        {
+            return Ok(ControlStep::Cancelled);
+        }
         let value: anyhow::Result<ControlValue> = match request {
             ExecutionRequest::New { directory, name } => {
                 let directory = directory.unwrap_or_else(gmux_platform::unix::paths::home);
@@ -356,7 +472,7 @@ impl Daemon {
                     "{} is not a directory",
                     directory.display()
                 );
-                let tab = match self.reserve_ids(2) {
+                let tab = match self.ids.allocate_if(2, || cancellation.begin()) {
                     AllocResult::Allocated(first) => first,
                     AllocResult::NeedRefill => {
                         return Ok(ControlStep::NeedIds {
@@ -364,9 +480,9 @@ impl Daemon {
                                 directory: Some(directory),
                                 name,
                             },
-                            count: 2,
                         });
                     }
+                    AllocResult::Cancelled => return Ok(ControlStep::Cancelled),
                     AllocResult::Exhausted => anyhow::bail!("No IDs remain"),
                 };
                 let pane = tab + 1;
@@ -419,14 +535,14 @@ impl Daemon {
                     "A tab can have at most 24 panes"
                 );
                 let tab_id = tab.id;
-                let pane = match self.reserve_ids(1) {
+                let pane = match self.ids.allocate_if(1, || cancellation.begin()) {
                     AllocResult::Allocated(id) => id,
                     AllocResult::NeedRefill => {
                         return Ok(ControlStep::NeedIds {
                             request: ExecutionRequest::Split { pane: target, down },
-                            count: 1,
                         });
                     }
+                    AllocResult::Cancelled => return Ok(ControlStep::Cancelled),
                     AllocResult::Exhausted => anyhow::bail!("No IDs remain"),
                 };
                 self.sessions.get_mut(&target).unwrap().refresh_directory();
@@ -709,16 +825,25 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gmux_platform::unix::ipc::{ReplyReceiver, reply_channel};
     use std::sync::mpsc;
 
-    fn request(body: Value) -> (ControlRequest, mpsc::Receiver<Value>) {
-        let (reply, receiver) = mpsc::sync_channel(1);
+    fn request_with_deadline(body: Value, deadline: Instant) -> (ControlRequest, ReplyReceiver) {
+        let (reply, receiver) = reply_channel();
         let request = ControlRequest {
             body: Request::decode(body).unwrap(),
             reply: Reply::local(reply),
-            cancelled: None,
+            cancellation: Cancellation::Local(
+                gmux_platform::unix::ipc::RequestState::with_deadline(deadline),
+            ),
         };
         (request, receiver)
+    }
+    fn request(body: Value) -> (ControlRequest, ReplyReceiver) {
+        request_with_deadline(
+            body,
+            Instant::now() + gmux_platform::unix::ipc::RESPONSE_TIMEOUT,
+        )
     }
     fn daemon() -> Daemon {
         let mut daemon = Daemon::empty_for_test();
@@ -851,5 +976,353 @@ mod tests {
             Progress::Complete(Completion::SavedWithWarning(warning)) if warning == "Pane omitted"
         ));
         assert!(daemon.checkpointed);
+    }
+
+    #[test]
+    fn expired_request_is_dropped_but_started_save_completes() {
+        let mut daemon = daemon();
+        let mut worker =
+            Worker::with_save(gmux_platform::unix::ipc::Wake::new().unwrap(), |_| Ok(None));
+        let (expired_rename, reply) = request_with_deadline(
+            json!({"method":"rename", "tab":1, "name":"Stale"}),
+            Instant::now(),
+        );
+        assert!(start_control(expired_rename, &mut daemon, &worker).is_none());
+        assert!(reply.try_recv().is_err());
+        assert_eq!(daemon.revision, 0);
+        assert_eq!(daemon.state.tabs[0].name, "Before");
+
+        let (rename, reply) = request(json!({"method":"rename", "tab":1, "name":"Started"}));
+        let Cancellation::Local(state) = &rename.cancellation else {
+            unreachable!()
+        };
+        let state = state.clone();
+        let pending = start_control(rename, &mut daemon, &worker).unwrap();
+        assert!(!state.cancel_if_pending());
+        worker.finish();
+        let (id, result) = worker.results().next().unwrap();
+        assert_eq!(pending.id(), id);
+        assert!(pending.complete(&mut daemon, &worker, result).is_none());
+        assert_eq!(reply.recv().unwrap()["ok"], true);
+        assert_eq!(daemon.revision, 1);
+        assert_eq!(daemon.state.tabs[0].name, "Started");
+    }
+
+    #[test]
+    fn expired_or_remote_cancelled_waiting_new_skips_allocation_and_spawn_on_retry() {
+        let mut daemon = Daemon::empty_for_test();
+        daemon.ids = IdAllocator::for_test(daemon.id, 64, 64);
+        let worker =
+            Worker::with_save(gmux_platform::unix::ipc::Wake::new().unwrap(), |_| Ok(None));
+        let directory = std::env::temp_dir();
+
+        // Local New hits NeedRefill without starting, then expires before retry.
+        let state = gmux_platform::unix::ipc::RequestState::with_deadline(
+            Instant::now() + Duration::from_secs(10),
+        );
+        let (reply, rx) = reply_channel();
+        let request = ControlRequest {
+            body: Request::decode(json!({"method":"new", "directory": directory})).unwrap(),
+            reply: Reply::local(reply),
+            cancellation: Cancellation::Local(state.clone()),
+        };
+        let StartOutcome::WaitingForIds(waiting) =
+            PendingControl::start(request, &mut daemon, &worker)
+        else {
+            panic!("Expected WaitingForIds at block boundary");
+        };
+        assert!(state.cancel_if_pending());
+        assert!(waiting.cancelled());
+        // Simulate refill finishing right before retry: begin() refuses to allocate or spawn.
+        assert!(daemon.ids.complete_refill(Ok(128)).is_ok());
+        assert!(matches!(
+            waiting.retry(&mut daemon, &worker),
+            StartOutcome::Complete
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(daemon.state.tabs.is_empty());
+        assert!(daemon.sessions.is_empty());
+        assert_eq!(daemon.revision, 0);
+        assert!(matches!(daemon.ids.allocate(1), AllocResult::Allocated(65)));
+
+        // Remote New preserves connection cancellation across NeedRefill and retry.
+        daemon.ids = IdAllocator::for_test(daemon.id, 128, 128);
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (reply, rx) = mpsc::sync_channel(1);
+        let request = ControlRequest::remote(
+            ExecutionRequest::New {
+                directory: Some(directory),
+                name: None,
+            },
+            Reply::remote(reply, gmux_platform::unix::ipc::Wake::new().unwrap()),
+            flag.clone(),
+        );
+        let StartOutcome::WaitingForIds(waiting) =
+            PendingControl::start(request, &mut daemon, &worker)
+        else {
+            panic!("Expected WaitingForIds for remote New");
+        };
+        assert!(!waiting.cancelled());
+        flag.store(true, std::sync::atomic::Ordering::Release);
+        assert!(waiting.cancelled());
+        assert!(daemon.ids.complete_refill(Ok(192)).is_ok());
+        assert!(matches!(
+            waiting.retry(&mut daemon, &worker),
+            StartOutcome::Complete
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(daemon.state.tabs.is_empty());
+        assert!(daemon.sessions.is_empty());
+        assert!(matches!(
+            daemon.ids.allocate(1),
+            AllocResult::Allocated(129)
+        ));
+    }
+
+    #[test]
+    fn new_emits_committed_started_ids_before_save_completion_and_not_when_waiting() {
+        let mut daemon = Daemon::empty_for_test();
+        let worker =
+            Worker::with_save(gmux_platform::unix::ipc::Wake::new().unwrap(), |_| Ok(None));
+        let directory = std::env::temp_dir();
+
+        // NeedRefill must not emit started IDs.
+        daemon.ids = IdAllocator::for_test(daemon.id, 64, 64);
+        let path = std::env::temp_dir().join(format!(
+            "gmux-cmd-started-{}.sock",
+            gmux_platform::unix::identity::daemon_id().unwrap()
+        ));
+        let server = gmux_platform::unix::ipc::Server::start_at(
+            path.clone(),
+            gmux_platform::unix::ipc::Wake::new().unwrap(),
+        )
+        .unwrap();
+        let state = gmux_platform::unix::ipc::RequestState::with_deadline(
+            Instant::now() + Duration::from_secs(10),
+        );
+        let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let line = gmux_platform::unix::ipc::encode_request_with_started(
+            &json!({"method":"_command","command":{"method":"new","directory":directory,"name":"Early"}}),
+            &state,
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut client, &line).unwrap();
+        let incoming = server
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        let req = ControlRequest::decode(incoming).unwrap();
+        let StartOutcome::WaitingForIds(waiting) = PendingControl::start(req, &mut daemon, &worker)
+        else {
+            panic!("Expected WaitingForIds");
+        };
+        assert!(daemon.ids.complete_refill(Ok(128)).is_ok());
+        let StartOutcome::Saving(pending) = waiting.retry(&mut daemon, &worker) else {
+            panic!("Expected Saving");
+        };
+        let mut reader = std::io::BufReader::new(&client);
+        let mut first_line = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut first_line).unwrap();
+        let started = gmux_protocol::json::parse(first_line.as_bytes()).unwrap();
+        assert_eq!(started["started"]["daemon"], json!(daemon.id));
+        assert_eq!(started["started"]["tab"], 65);
+        assert_eq!(started["started"]["pane"], 66);
+        assert_eq!(started["started"]["name"], "Early");
+        assert!(daemon.sessions.contains_key(&66));
+        assert_eq!(daemon.revision, 1);
+
+        // Clean up the pending save and spawned shell.
+        pending.complete(&mut daemon, &worker, Ok(None));
+        let mut second_line = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut second_line).unwrap();
+        let final_reply = gmux_protocol::json::parse(second_line.as_bytes()).unwrap();
+        assert_eq!(final_reply["result"]["tab"], 65);
+        assert_eq!(final_reply["result"]["pane"], 66);
+        daemon.close(66);
+    }
+
+    #[test]
+    fn split_records_committed_ids_without_emitting_started_tab_notice() {
+        let mut daemon = Daemon::empty_for_test();
+        let worker =
+            Worker::with_save(gmux_platform::unix::ipc::Wake::new().unwrap(), |_| Ok(None));
+        let directory = std::env::temp_dir();
+
+        // Create tab 1 / pane 2 first.
+        daemon.ids = IdAllocator::for_test(daemon.id, 0, 8);
+        let (tx, _rx) = gmux_platform::unix::ipc::reply_channel();
+        let new_req = ControlRequest::decode(gmux_platform::unix::ipc::Request {
+            body: json!({"method":"_command","command":{"method":"new","directory":directory}}),
+            reply: tx,
+            state: gmux_platform::unix::ipc::RequestState::with_deadline(
+                Instant::now() + Duration::from_secs(10),
+            ),
+        })
+        .unwrap();
+        let StartOutcome::Saving(new_pending) =
+            PendingControl::start(new_req, &mut daemon, &worker)
+        else {
+            panic!("Expected Saving for initial New");
+        };
+        new_pending.complete(&mut daemon, &worker, Ok(None));
+        assert_eq!(daemon.state.tabs[0].id, 1);
+        assert_eq!(daemon.state.tabs[0].layout.ids(), vec![2]);
+
+        // Split during NeedRefill must not record started IDs or emit a notice.
+        let path = std::env::temp_dir().join(format!(
+            "gmux-cmd-split-started-{}.sock",
+            gmux_platform::unix::identity::daemon_id().unwrap()
+        ));
+        let server = gmux_platform::unix::ipc::Server::start_at(
+            path.clone(),
+            gmux_platform::unix::ipc::Wake::new().unwrap(),
+        )
+        .unwrap();
+        let state = gmux_platform::unix::ipc::RequestState::with_deadline(
+            Instant::now() + Duration::from_secs(10),
+        );
+        let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        let line = gmux_platform::unix::ipc::encode_request(
+            &json!({"method":"_command","command":{"method":"split","pane":2,"down":false}}),
+            Some(&state),
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut client, &line).unwrap();
+        let incoming = server
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        let incoming_state = incoming.state.clone();
+        daemon.ids = IdAllocator::for_test(daemon.id, 8, 8);
+        let req = ControlRequest::decode(incoming).unwrap();
+        let StartOutcome::WaitingForIds(waiting) = PendingControl::start(req, &mut daemon, &worker)
+        else {
+            panic!("Expected WaitingForIds for Split");
+        };
+        assert_eq!(incoming_state.started_ids(), None);
+
+        // Non-opt-in Split records daemon/tab/new-pane IDs without an early wire line.
+        assert!(daemon.ids.complete_refill(Ok(16)).is_ok());
+        let StartOutcome::Saving(split_pending) = waiting.retry(&mut daemon, &worker) else {
+            panic!("Expected Saving for Split");
+        };
+        split_pending.complete(&mut daemon, &worker, Ok(None));
+
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = std::io::BufReader::new(&client);
+        let mut reply_line = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut reply_line).unwrap();
+        let reply = gmux_protocol::json::parse(reply_line.as_bytes()).unwrap();
+        assert!(reply.get("started").is_none(), "{reply}");
+        assert_eq!(reply["result"]["pane"], 9, "{reply}");
+        assert_eq!(
+            incoming_state.started_ids(),
+            Some(gmux_platform::unix::ipc::StartedIds {
+                daemon: daemon.id,
+                tab: 1,
+                pane: 9,
+            })
+        );
+
+        // Opt-in Split emits ID-only progress (no tab name) before the final reply.
+        let mut opt_client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        opt_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let opt_line = gmux_platform::unix::ipc::encode_request_with_started(
+            &json!({"method":"_command","command":{"method":"split","pane":2,"down":false}}),
+            &state,
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut opt_client, &opt_line).unwrap();
+        let incoming = server
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        let req = ControlRequest::decode(incoming).unwrap();
+        let StartOutcome::Saving(opt_pending) = PendingControl::start(req, &mut daemon, &worker)
+        else {
+            panic!("Expected Saving for opt-in Split");
+        };
+        let mut opt_reader = std::io::BufReader::new(&opt_client);
+        let mut first = String::new();
+        std::io::BufRead::read_line(&mut opt_reader, &mut first).unwrap();
+        let started = gmux_protocol::json::parse(first.as_bytes()).unwrap();
+        assert_eq!(started["started"]["daemon"], json!(daemon.id));
+        assert_eq!(started["started"]["tab"], 1);
+        assert_eq!(started["started"]["pane"], 10);
+        assert!(started["started"].get("name").is_none(), "{started}");
+        opt_pending.complete(&mut daemon, &worker, Ok(None));
+        let mut second = String::new();
+        std::io::BufRead::read_line(&mut opt_reader, &mut second).unwrap();
+        let final_reply = gmux_protocol::json::parse(second.as_bytes()).unwrap();
+        assert_eq!(final_reply["result"]["pane"], 10, "{final_reply}");
+
+        daemon.close(10);
+        daemon.close(9);
+        daemon.close(2);
+    }
+
+    #[test]
+    fn started_cancel_waiting_new_skips_spawn_and_replies_not_started_on_retry() {
+        let mut daemon = Daemon::empty_for_test();
+        daemon.ids = IdAllocator::for_test(daemon.id, 64, 64);
+        let worker =
+            Worker::with_save(gmux_platform::unix::ipc::Wake::new().unwrap(), |_| Ok(None));
+        let path = std::env::temp_dir().join(format!(
+            "gmux-cmd-rdhup-{}.sock",
+            gmux_platform::unix::identity::daemon_id().unwrap()
+        ));
+        let server = gmux_platform::unix::ipc::Server::start_at(
+            path.clone(),
+            gmux_platform::unix::ipc::Wake::new().unwrap(),
+        )
+        .unwrap();
+        let state = gmux_platform::unix::ipc::RequestState::with_deadline(
+            Instant::now() + Duration::from_secs(10),
+        );
+        let line = gmux_platform::unix::ipc::encode_request_with_started_cancel(
+            &json!({"method":"_command","command":{"method":"new","directory":std::env::temp_dir()}}),
+            &state,
+        )
+        .unwrap();
+        let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        std::io::Write::write_all(&mut client, &line).unwrap();
+        let incoming = server
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        let StartOutcome::WaitingForIds(waiting) = PendingControl::start(
+            ControlRequest::decode(incoming).unwrap(),
+            &mut daemon,
+            &worker,
+        ) else {
+            panic!("Expected WaitingForIds");
+        };
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(daemon.ids.complete_refill(Ok(128)).is_ok());
+        assert!(matches!(
+            waiting.retry(&mut daemon, &worker),
+            StartOutcome::Complete
+        ));
+        assert!(daemon.state.tabs.is_empty());
+        assert!(daemon.sessions.is_empty());
+        assert_eq!(daemon.revision, 0);
+        assert!(matches!(daemon.ids.allocate(1), AllocResult::Allocated(65)));
+        let mut reply_line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(&client), &mut reply_line)
+            .unwrap();
+        assert_eq!(
+            gmux_protocol::json::parse(reply_line.as_bytes()).unwrap()["outcome"],
+            "not_started"
+        );
     }
 }

@@ -134,7 +134,8 @@ pub struct Ui {
     id: u64,
     detaching: Cell<bool>,
     backend: Rc<crate::client::backend::Backend>,
-    pending: RefCell<HashMap<u64, BackendCallback>>,
+    pending: RefCell<HashMap<u64, PendingRequest>>,
+    pending_assigned: RefCell<HashMap<u64, crate::client::window::CommandId>>,
     controller: RefCell<crate::client::window::Controller>,
     command_callbacks: RefCell<HashMap<crate::client::window::CommandId, CommandCallback>>,
     presenting: Cell<bool>,
@@ -147,6 +148,11 @@ pub struct Ui {
 }
 type CommandCallback = Box<dyn FnOnce(&Rc<Ui>, anyhow::Result<CommandResult>)>;
 type BackendCallback = Box<dyn FnOnce(&Rc<Ui>, anyhow::Result<BackendReply>)>;
+struct PendingRequest {
+    started_command: Option<crate::client::window::CommandId>,
+    backend_assigned: bool,
+    callback: BackendCallback,
+}
 
 impl Drop for Ui {
     fn drop(&mut self) {
@@ -297,6 +303,9 @@ impl Windows {
         Ok(ui)
     }
     fn route(self: &Rc<Self>, request: gmux_platform::unix::ipc::Request) {
+        if request.state.is_expired() {
+            return;
+        }
         let window = request.body.get("window").cloned();
         let connection = request
             .body
@@ -323,12 +332,18 @@ impl Windows {
             return;
         }
         if matches!(body, Request::Public(PublicRequest::Windows)) {
+            if !request.state.begin() {
+                return;
+            }
             let windows = self.windows.borrow();
             let _ = request.reply.try_send(json!({"windows": windows.iter().map(|ui| {
                 let active = ui.active.get();
                 json!({"id":ui.id,"active":ui.window.is_active(),"active_tab":active.map(|r| r.id),"active_reference":active})
             }).collect::<Vec<_>>() }));
         } else if matches!(body, Request::Public(PublicRequest::NewWindow)) {
+            if !request.state.begin() {
+                return;
+            }
             let response = self
                 .create(None, None)
                 .map(|ui| json!({"window":ui.id}))
@@ -341,6 +356,9 @@ impl Windows {
             new_window,
         }) = body
         {
+            if !request.state.begin() {
+                return;
+            }
             let response = self
                 .launch(connection, directory, directory_base, new_window)
                 .map(|ui| json!({"window":ui.id}))
@@ -354,7 +372,7 @@ impl Windows {
                 self.active()
             };
             if let Some(ui) = ui {
-                ui.handle_control_on(body, request.reply, connection);
+                ui.handle_control_on(body, request.reply, connection, request.state);
             } else {
                 let _ = request
                     .reply

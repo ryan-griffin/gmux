@@ -240,11 +240,15 @@ with tempfile.TemporaryDirectory(prefix="gmux-execution-") as directory:
         assert reply_file.read_bytes().startswith(b"\x1b[") and reply_file.read_bytes().endswith(b"R")
 
         if args.native:
+            def connected_layout():
+                listed = rpc("list")
+                return listed if listed["tabs"] and listed["tabs"][0]["connected"] else None
+
             def start_app():
                 process = subprocess.Popen([str(cargo_binary("gmux-gtk"))], env=env, stdout=log, stderr=log)
                 wait_for(lambda: (temp / "socket.ui").exists() and rpc("status")["local_clients"])
                 wait_for(lambda: rpc("renderer-info")["gtk"])
-                listed = rpc("list")
+                listed = wait_for(connected_layout, message="GTK did not attach to the saved layout")
                 identity = rpc("_hello")["daemon"]
                 assert listed["daemon"] == identity
                 assert listed["tabs"][0]["reference"] == dict(daemon=identity, id=first["tab"])

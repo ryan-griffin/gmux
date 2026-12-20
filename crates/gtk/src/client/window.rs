@@ -6,7 +6,7 @@
 use super::{
     connections::{Assignment, Route},
     control::{Command, CommandOutput, CommandReply, CommandResult, TabCommand},
-    model::{DaemonId, DesktopTab, PaneRef, Session, TabFilter, TabRef, WorkspaceCatalog},
+    model::{DaemonId, DesktopTab, Layout, PaneRef, Session, TabFilter, TabRef, WorkspaceCatalog},
     request::RoutedRequest,
 };
 use std::collections::{HashMap, HashSet};
@@ -22,8 +22,18 @@ struct Pending {
     creating: Option<DaemonId>,
     phase: Phase,
 }
+enum AssignmentState {
+    Pending,
+    Finished(anyhow::Result<()>),
+}
 enum Phase {
     Executing(Option<Assignment>),
+    /// Execution committed on the daemon and its workspace assignment is running
+    /// independently of the delayed execution save reply.
+    ExecutingAndAssigning {
+        workspace: Option<u64>,
+        assignment: AssignmentState,
+    },
     Assigning(CommandResult),
     Applying,
 }
@@ -60,6 +70,13 @@ pub struct Controller {
     restore: Option<(TabRef, Option<TabRef>, TabFilter)>,
     closed: bool,
 }
+fn with_detail(error: anyhow::Error, detail: &str) -> anyhow::Error {
+    if let Some(timeout) = error.downcast_ref::<gmux_platform::unix::ipc::RequestTimeout>() {
+        return timeout.clone().with_detail(detail).into();
+    }
+    anyhow::anyhow!("{error}; {detail}")
+}
+
 impl Controller {
     pub fn new(revision: u64) -> Self {
         Self {
@@ -138,6 +155,71 @@ impl Controller {
         Ok((id, route.request))
     }
 
+    /// Start assigning the workspace once a local daemon commits a new tab,
+    /// without waiting for its execution save reply.
+    pub fn started(
+        &mut self,
+        id: CommandId,
+        started: gmux_client::ipc::StartedTab,
+    ) -> Option<Effect> {
+        let pending = self.pending.get_mut(&id)?;
+        if pending.creating != Some(started.daemon) {
+            return None;
+        }
+        let Phase::Executing(Some(Assignment::CreatedTab { workspace })) = pending.phase else {
+            return None;
+        };
+        let pane = PaneRef {
+            daemon: started.daemon,
+            id: started.pane,
+        };
+        let tab = DesktopTab {
+            reference: TabRef {
+                daemon: started.daemon,
+                id: started.tab,
+            },
+            workspace,
+            layout: Layout::Pane(pane),
+            active: pane,
+            name: started.name,
+        };
+        pending.phase = Phase::ExecutingAndAssigning {
+            workspace,
+            assignment: AssignmentState::Pending,
+        };
+        Some(Effect::Assign { id, tab })
+    }
+
+    /// Record completion of an early workspace assignment, finalizing the
+    /// command only once execution has also finished.
+    pub fn assigned(
+        &mut self,
+        id: CommandId,
+        reply: anyhow::Result<CommandReply>,
+        current: Selection,
+    ) -> Option<Effect> {
+        let pending = self.pending.get_mut(&id)?;
+        match &mut pending.phase {
+            Phase::ExecutingAndAssigning { assignment, .. } => {
+                *assignment = AssignmentState::Finished(reply.map(|_| ()));
+                None
+            }
+            Phase::Assigning(_) => self.reply(id, reply, current),
+            Phase::Executing(_) | Phase::Applying => None,
+        }
+    }
+
+    pub fn is_pending(&self, id: CommandId) -> bool {
+        self.pending.contains_key(&id)
+    }
+
+    pub fn created_workspace(&self, id: CommandId) -> Option<Option<u64>> {
+        match self.pending.get(&id)?.phase {
+            Phase::Executing(Some(Assignment::CreatedTab { workspace })) => Some(workspace),
+            _ => None,
+        }
+    }
+
     /// Both execution and assignment replies enter here, including dispatch failures.
     /// Unknown replies after teardown have no effects.
     pub fn reply(
@@ -176,10 +258,49 @@ impl Controller {
                 }
                 Ok(reply)
             }
+            (
+                Phase::ExecutingAndAssigning {
+                    workspace,
+                    assignment,
+                },
+                Ok(mut reply),
+            ) => {
+                if let CommandOutput::New {
+                    workspace: assigned,
+                    ..
+                } = &mut reply.result.output
+                {
+                    *assigned = workspace;
+                }
+                match assignment {
+                    AssignmentState::Pending => {
+                        pending.phase = Phase::Assigning(reply.result);
+                        return None;
+                    }
+                    AssignmentState::Finished(Ok(())) => Ok(reply),
+                    AssignmentState::Finished(Err(error)) => Err(match reply.result.warning {
+                        Some(warning) => with_detail(error, &warning),
+                        None => error,
+                    }),
+                }
+            }
+            (Phase::ExecutingAndAssigning { assignment, .. }, Err(error)) => {
+                Err(match assignment {
+                    AssignmentState::Finished(Err(assign_error)) => with_detail(
+                        error,
+                        &format!("could not assign workspace: {assign_error}"),
+                    ),
+                    AssignmentState::Pending | AssignmentState::Finished(Ok(())) => error,
+                })
+            }
             (Phase::Assigning(output), Ok(mut reply)) => {
                 reply.result = output;
                 Ok(reply)
             }
+            (Phase::Assigning(output), Err(error)) => Err(match output.warning {
+                Some(warning) => with_detail(error, &warning),
+                None => error,
+            }),
             (_, Err(error)) => Err(error),
             (Phase::Applying, _) => unreachable!(),
         };

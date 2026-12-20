@@ -58,7 +58,7 @@ impl Ui {
         body: impl Into<crate::client::request::Request>,
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<bool>) + 'static,
     ) {
-        self.request_reply(body, move |ui, result| {
+        self.request_reply(body, None, move |ui, result| {
             callback(
                 ui,
                 result.and_then(|reply| match reply {
@@ -74,7 +74,7 @@ impl Ui {
         body: ConfigurationRequest,
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<Value>) + 'static,
     ) {
-        self.request_reply(body, move |ui, result| {
+        self.request_reply(body, None, move |ui, result| {
             callback(
                 ui,
                 result.and_then(|reply| match reply {
@@ -87,6 +87,7 @@ impl Ui {
     pub(super) fn request_reply(
         self: &Rc<Self>,
         body: impl Into<crate::client::request::Request>,
+        state: Option<gmux_platform::unix::ipc::RequestState>,
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<BackendReply>) + 'static,
     ) {
         let routed = self.sessions.borrow().route_request(body);
@@ -97,16 +98,42 @@ impl Ui {
                 return;
             }
         };
-        self.submit_request(routed, callback);
+        self.submit_request(routed, state, callback);
     }
     fn submit_request(
         self: &Rc<Self>,
         request: RoutedRequest,
+        state: Option<gmux_platform::unix::ipc::RequestState>,
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<BackendReply>) + 'static,
     ) {
-        match self.backend.request(request) {
+        self.submit_request_with_started(request, state, None, callback);
+    }
+    fn submit_request_with_started(
+        self: &Rc<Self>,
+        request: RoutedRequest,
+        state: Option<gmux_platform::unix::ipc::RequestState>,
+        started_command: Option<CommandId>,
+        callback: impl FnOnce(&Rc<Self>, anyhow::Result<BackendReply>) + 'static,
+    ) {
+        let assign_workspace =
+            started_command.and_then(|command| self.controller.borrow().created_workspace(command));
+        let backend_assigned = assign_workspace.is_some();
+        match self
+            .backend
+            .request_with_assignment(request, state, assign_workspace)
+        {
             Ok(id) => {
-                self.pending.borrow_mut().insert(id, Box::new(callback));
+                if backend_assigned && let Some(command) = started_command {
+                    self.pending_assigned.borrow_mut().insert(id, command);
+                }
+                self.pending.borrow_mut().insert(
+                    id,
+                    PendingRequest {
+                        started_command,
+                        backend_assigned,
+                        callback: Box::new(callback),
+                    },
+                );
             }
             Err(error) => callback(self, Err(error)),
         }
@@ -124,14 +151,25 @@ impl Ui {
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<CommandResult>) + 'static,
     ) {
         let destination = self.sessions.borrow().default_daemon();
-        self.command_on(command, destination, callback);
+        self.command_on(command, destination, None, callback);
     }
     pub(super) fn command_on(
         self: &Rc<Self>,
         mut command: Command,
         destination: Option<model::DaemonId>,
+        state: Option<gmux_platform::unix::ipc::RequestState>,
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<CommandResult>) + 'static,
     ) {
+        if state
+            .as_ref()
+            .is_some_and(gmux_platform::unix::ipc::RequestState::is_expired)
+        {
+            callback(
+                self,
+                Err(gmux_platform::unix::ipc::RequestTimeout::not_started().into()),
+            );
+            return;
+        }
         let route = (|| {
             Controller::resolve(
                 &mut command,
@@ -164,64 +202,125 @@ impl Ui {
             }
             self.sessions.borrow().route_command(command, destination)
         })();
-        let submission = route.and_then(|route| self.controller.borrow_mut().begin(route));
+        let submission = route.and_then(|route| {
+            if state
+                .as_ref()
+                .is_some_and(gmux_platform::unix::ipc::RequestState::is_expired)
+            {
+                return Err(gmux_platform::unix::ipc::RequestTimeout::not_started().into());
+            }
+            self.controller.borrow_mut().begin(route)
+        });
         match submission {
             Ok((id, request)) => {
                 self.save_session();
                 self.command_callbacks
                     .borrow_mut()
                     .insert(id, Box::new(callback));
-                self.submit_command(id, request);
+                self.submit_command(id, request, state);
             }
             Err(error) => callback(self, Err(error)),
         }
     }
-    fn submit_command(self: &Rc<Self>, id: CommandId, request: RoutedRequest) {
-        self.submit_request(request, move |ui, result| {
-            let reply = result.and_then(|raw| {
-                let mut sessions = ui.sessions.borrow_mut();
-                let reply = sessions.project(raw)?;
-                sessions.validate_state(&reply)?;
-                Ok(reply)
-            });
+    fn submit_command(
+        self: &Rc<Self>,
+        id: CommandId,
+        request: RoutedRequest,
+        state: Option<gmux_platform::unix::ipc::RequestState>,
+    ) {
+        let started_command = request.is_local_new().then_some(id);
+        self.submit_request_with_started(request, state, started_command, move |ui, result| {
+            let reply = ui.project_reply(result);
             let effect = ui
                 .controller
                 .borrow_mut()
                 .reply(id, reply, Selection::capture(ui));
-            match effect {
-                Some(Effect::Assign { id, tab }) => {
-                    ui.submit_command(
-                        id,
-                        RoutedRequest::Organization(OrganizationRequest::Assign(tab)),
-                    );
-                }
-                Some(Effect::Finished {
-                    id,
-                    update,
-                    refresh_on_failure,
-                }) => {
-                    let result = update.and_then(|update| ui.apply_update(update));
-                    if let Ok(result) = &result
-                        && let Some(warning) = &result.warning
-                    {
-                        ui.message(warning);
-                    }
-                    // Execution can succeed before its presentation save fails.
-                    if refresh_on_failure && result.is_err() {
-                        let state = ui.sessions.borrow_mut().snapshot();
-                        if let Err(error) = ui.apply_shared(state) {
-                            ui.message(&error.to_string());
-                        }
-                    }
-                    ui.controller.borrow_mut().settled(id);
-                    let callback = ui.command_callbacks.borrow_mut().remove(&id);
-                    if let Some(callback) = callback {
-                        callback(ui, result);
-                    }
-                }
-                None => (),
-            }
+            ui.handle_effect(effect);
         });
+    }
+    pub(super) fn apply_assigned(
+        self: &Rc<Self>,
+        id: CommandId,
+        result: anyhow::Result<BackendReply>,
+    ) {
+        let reply = self.project_reply(result);
+        if !self.controller.borrow().is_pending(id) {
+            // Execution already finished or timed out; still surface the
+            // late organization update or failure.
+            match reply {
+                Ok(state) => {
+                    if let Err(error) = self.apply_shared(state) {
+                        self.message(&error.to_string());
+                    }
+                }
+                Err(error) => self.message(&error.to_string()),
+            }
+            return;
+        }
+        let effect = self
+            .controller
+            .borrow_mut()
+            .assigned(id, reply, Selection::capture(self));
+        self.handle_effect(effect);
+    }
+    pub(super) fn submit_assign(self: &Rc<Self>, id: CommandId, tab: model::DesktopTab) {
+        let callback = move |ui: &Rc<Ui>, result| {
+            ui.apply_assigned(id, result);
+        };
+        match self.backend.assign(tab) {
+            Ok(request_id) => {
+                self.pending.borrow_mut().insert(
+                    request_id,
+                    PendingRequest {
+                        started_command: None,
+                        backend_assigned: false,
+                        callback: Box::new(callback),
+                    },
+                );
+            }
+            Err(error) => callback(self, Err(error)),
+        }
+    }
+    fn project_reply(&self, result: anyhow::Result<BackendReply>) -> anyhow::Result<CommandReply> {
+        result.and_then(|raw| {
+            let mut sessions = self.sessions.borrow_mut();
+            let reply = sessions.project(raw)?;
+            sessions.validate_state(&reply)?;
+            Ok(reply)
+        })
+    }
+    fn handle_effect(self: &Rc<Self>, effect: Option<Effect>) {
+        match effect {
+            Some(Effect::Assign { id, tab }) => {
+                // Execution already succeeded on the daemon; finish its workspace assignment.
+                self.submit_assign(id, tab);
+            }
+            Some(Effect::Finished {
+                id,
+                update,
+                refresh_on_failure,
+            }) => {
+                let result = update.and_then(|update| self.apply_update(update));
+                if let Ok(result) = &result
+                    && let Some(warning) = &result.warning
+                {
+                    self.message(warning);
+                }
+                // Execution can succeed before its presentation save fails.
+                if refresh_on_failure && result.is_err() {
+                    let state = self.sessions.borrow_mut().snapshot();
+                    if let Err(error) = self.apply_shared(state) {
+                        self.message(&error.to_string());
+                    }
+                }
+                self.controller.borrow_mut().settled(id);
+                let callback = self.command_callbacks.borrow_mut().remove(&id);
+                if let Some(callback) = callback {
+                    callback(self, result);
+                }
+            }
+            None => (),
+        }
     }
 
     pub(super) fn apply_shared(self: &Rc<Self>, reply: CommandReply) -> anyhow::Result<()> {

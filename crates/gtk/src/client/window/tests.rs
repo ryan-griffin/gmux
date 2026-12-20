@@ -544,6 +544,170 @@ fn exits_remain_until_every_completed_update_is_applied() {
 }
 
 #[test]
+fn started_creation_assigns_workspace_before_timeout_and_preserves_warnings() {
+    let local = vec![saved(1, 1)];
+    let current = || selection(&local, Some(tab(1, 1)));
+    let started_for = |d, t, p| gmux_client::ipc::StartedTab {
+        daemon: daemon(d),
+        tab: t,
+        pane: p,
+        name: "Delayed".into(),
+    };
+
+    // Wrong daemon is ignored.
+    let mut c = Controller::new(0);
+    let id = begin(&mut c, 1, true);
+    assert!(c.started(id, started_for(2, 3, 4)).is_none());
+
+    // Early assignment succeeds, then execution times out at the normal deadline.
+    let assigned_tab = assign(c.started(id, started_for(1, 3, 4)));
+    assert_eq!(assigned_tab.reference, tab(1, 3));
+    assert_eq!(assigned_tab.active, pane(1, 4));
+    assert_eq!(assigned_tab.workspace, Some(7));
+    assert_eq!(assigned_tab.name, "Delayed");
+    assert!(c.assigned(id, Ok(done(1, vec![])), current()).is_none());
+    assert!(matches!(
+        c.reply(
+            id,
+            Err(gmux_platform::unix::ipc::RequestTimeout::started(Some(
+                gmux_platform::unix::ipc::StartedIds {
+                    daemon: daemon(1),
+                    tab: 3,
+                    pane: 4,
+                },
+            ))
+            .into()),
+            current()
+        ),
+        Some(Effect::Finished {
+            update: Err(error),
+            refresh_on_failure: true,
+            ..
+        }) if error
+            .downcast_ref::<gmux_platform::unix::ipc::RequestTimeout>()
+            .is_some_and(|t| t.outcome == gmux_platform::unix::ipc::TimeoutOutcome::Started
+                && t.started == Some(gmux_platform::unix::ipc::StartedIds {
+                    daemon: daemon(1),
+                    tab: 3,
+                    pane: 4,
+                }))
+    ));
+    c.settled(id);
+    assert!(c.creating.is_empty());
+
+    // Assignment finishes before execution succeeds with a warning.
+    let id = begin(&mut c, 1, true);
+    assign(c.started(id, started_for(1, 5, 6)));
+    assert!(c.assigned(id, Ok(done(2, vec![])), current()).is_none());
+    let mut incoming = created(3, vec![saved(1, 1), saved(1, 5)], 1, 5);
+    incoming.result.warning = Some("Execution save failed".into());
+    let update = complete(&mut c, id, Ok(incoming), current());
+    assert_eq!(
+        update.result.warning.as_deref(),
+        Some("Execution save failed")
+    );
+    assert!(matches!(
+        update.result.output,
+        CommandOutput::New {
+            workspace: Some(7),
+            ..
+        }
+    ));
+
+    // Execution finishes with a warning before early assignment completes.
+    let id = begin(&mut c, 1, true);
+    assign(c.started(id, started_for(1, 7, 8)));
+    let mut incoming = created(4, vec![saved(1, 1), saved(1, 7)], 1, 7);
+    incoming.result.warning = Some("Save warning".into());
+    assert!(c.reply(id, Ok(incoming), current()).is_none());
+    let update = finish(c.assigned(id, Ok(done(5, vec![])), current()));
+    c.settled(id);
+    assert_eq!(update.result.warning.as_deref(), Some("Save warning"));
+    assert!(matches!(
+        update.result.output,
+        CommandOutput::New {
+            workspace: Some(7),
+            ..
+        }
+    ));
+
+    // Assignment error preserves execution warning in both completion orders.
+    let id = begin(&mut c, 1, true);
+    assign(c.started(id, started_for(1, 9, 10)));
+    assert!(
+        c.assigned(id, Err(anyhow::anyhow!("Workspace removed")), current())
+            .is_none()
+    );
+    let mut incoming = created(6, vec![saved(1, 1), saved(1, 9)], 1, 9);
+    incoming.result.warning = Some("Disk warning".into());
+    let Some(Effect::Finished {
+        update: Err(error),
+        refresh_on_failure: true,
+        ..
+    }) = c.reply(id, Ok(incoming), current())
+    else {
+        panic!("Expected combined failure");
+    };
+    assert!(error.to_string().contains("Workspace removed"));
+    assert!(error.to_string().contains("Disk warning"));
+    c.settled(id);
+
+    let id = begin(&mut c, 1, true);
+    assign(c.started(id, started_for(1, 11, 12)));
+    let mut incoming = created(7, vec![saved(1, 1), saved(1, 11)], 1, 11);
+    incoming.result.warning = Some("Disk warning".into());
+    assert!(c.reply(id, Ok(incoming), current()).is_none());
+    let Some(Effect::Finished {
+        update: Err(error),
+        refresh_on_failure: true,
+        ..
+    }) = c.assigned(id, Err(anyhow::anyhow!("Workspace removed")), current())
+    else {
+        panic!("Expected combined failure");
+    };
+    assert!(error.to_string().contains("Workspace removed"));
+    assert!(error.to_string().contains("Disk warning"));
+    c.settled(id);
+
+    // Timeout combined with assignment failure preserves outcome and committed IDs.
+    let id = begin(&mut c, 1, true);
+    assign(c.started(id, started_for(1, 13, 14)));
+    assert!(
+        c.assigned(id, Err(anyhow::anyhow!("Workspace removed")), current())
+            .is_none()
+    );
+    let Some(Effect::Finished {
+        update: Err(error),
+        refresh_on_failure: true,
+        ..
+    }) = c.reply(
+        id,
+        Err(gmux_platform::unix::ipc::RequestTimeout::started(Some(
+            gmux_platform::unix::ipc::StartedIds {
+                daemon: daemon(1),
+                tab: 13,
+                pane: 14,
+            },
+        ))
+        .into()),
+        current(),
+    )
+    else {
+        panic!("Expected timeout with assignment failure");
+    };
+    let timeout = error
+        .downcast_ref::<gmux_platform::unix::ipc::RequestTimeout>()
+        .unwrap();
+    assert_eq!(
+        timeout.outcome,
+        gmux_platform::unix::ipc::TimeoutOutcome::Started
+    );
+    assert_eq!(timeout.started.unwrap().tab, 13);
+    assert!(timeout.message.contains("Workspace removed"));
+    c.settled(id);
+}
+
+#[test]
 #[ignore = "implicit target resolution measurement; run alone with --nocapture"]
 fn measure_implicit_target_resolution() {
     let tabs: Vec<_> = (0..512).map(|i| saved(1, i * 2 + 1)).collect();

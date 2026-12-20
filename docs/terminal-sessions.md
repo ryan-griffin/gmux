@@ -178,9 +178,9 @@ Execution restores only from `execution.json`. Desktop records cannot create
 shells or alter pane topology. Presentation and workspace changes write desktop
 state without rewriting execution or history references. The daemon never loads
 or writes client profiles. Invalid client preferences or organization do not
-prevent a headless daemon from running. GTK sends creation assignments after the
-execution command reply and preserves any execution save warning. A client
-presentation save cannot make unsaved execution durable. Missing presentation
+prevent a headless daemon from running. GTK sends local new-tab assignments once the daemon commits the tab (without
+waiting for its execution save) and remote assignments after the execution
+reply, preserving any execution save warning. A client presentation save cannot make unsaved execution durable. Missing presentation
 uses default split proportions and leaves a tab unassigned.
 
 Daemon identity survives restarts and address changes. A daemon never reuses

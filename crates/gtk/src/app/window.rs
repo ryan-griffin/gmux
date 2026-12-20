@@ -311,6 +311,7 @@ impl Ui {
                 None,
             )),
             pending: RefCell::new(HashMap::new()),
+            pending_assigned: RefCell::new(HashMap::new()),
             controller: RefCell::new(crate::client::window::Controller::new(initial.revision)),
             command_callbacks: RefCell::new(HashMap::new()),
             presenting: Cell::new(false),
@@ -591,12 +592,39 @@ impl Ui {
         budget: &mut gmux_platform::work::Budget,
     ) {
         let ui = self;
-        let replies = ui.backend.replies();
-        let received_replies = !replies.is_empty();
-        for (id, result) in replies {
-            let callback = ui.pending.borrow_mut().remove(&id);
-            if let Some(callback) = callback {
-                callback(ui, result);
+        let events = ui.backend.events();
+        let received_replies =
+            !events.started.is_empty() || !events.assigned.is_empty() || !events.replies.is_empty();
+        for (id, started) in events.started {
+            let (command, backend_assigned) = ui
+                .pending
+                .borrow_mut()
+                .get_mut(&id)
+                .map(|entry| (entry.started_command.take(), entry.backend_assigned))
+                .unwrap_or((None, false));
+            if let Some(command) = command {
+                let effect = ui.controller.borrow_mut().started(command, started);
+                if !backend_assigned
+                    && let Some(crate::client::window::Effect::Assign { id, tab }) = effect
+                {
+                    ui.submit_assign(id, tab);
+                }
+            }
+        }
+        for (id, result) in events.assigned {
+            let command = ui.pending_assigned.borrow_mut().remove(&id);
+            if let Some(command) = command {
+                ui.apply_assigned(command, result);
+            }
+        }
+        for (id, result) in events.replies {
+            let entry = ui.pending.borrow_mut().remove(&id);
+            if let Some(entry) = entry {
+                let drop_assigned = entry.backend_assigned && entry.started_command.is_some();
+                (entry.callback)(ui, result);
+                if drop_assigned {
+                    ui.pending_assigned.borrow_mut().remove(&id);
+                }
             } else if let Err(error) = result {
                 ui.message(&error.to_string());
             }
@@ -883,6 +911,7 @@ impl Ui {
                     workspace: Some(self.selected_workspace()),
                 },
                 launch.destination,
+                None,
                 |ui, result| {
                     if let Err(error) = result {
                         ui.message(&error.to_string());
@@ -895,12 +924,12 @@ impl Ui {
     pub(super) fn handle_control_on(
         self: &Rc<Self>,
         request: Request,
-        reply: std::sync::mpsc::SyncSender<Value>,
+        reply: gmux_platform::unix::ipc::ReplySender,
         connection: Option<String>,
+        state: gmux_platform::unix::ipc::RequestState,
     ) {
         let ui = self;
         if matches!(request, Request::Public(PublicRequest::Quit)) {
-            ui.save_session();
             let local_connected = {
                 let sessions = ui.sessions.borrow();
                 sessions
@@ -908,23 +937,35 @@ impl Ui {
                     .is_some_and(|id| sessions.connected(id))
             };
             if local_connected {
-                ui.request_stop(move |ui, result| {
+                if state.is_expired() {
+                    return;
+                }
+                ui.save_session();
+                ui.request_stop(Some(state), move |ui, result| {
                     let result = result.and_then(|value| Ok(serde_json::to_value(value)?));
                     let success = result.is_ok();
-                    let _ = reply.try_send(
-                        result.unwrap_or_else(|error| json!({"error":error.to_string()})),
-                    );
+                    let _ =
+                        reply.try_send(result.unwrap_or_else(|error| {
+                            gmux_platform::unix::ipc::error_response(&error)
+                        }));
                     if success {
                         ui.app.quit();
                     }
                 });
             } else {
+                if !state.begin() {
+                    return;
+                }
+                ui.save_session();
                 let _ = reply.try_send(json!({"ok":true}));
                 ui.app.quit();
             }
             return;
         }
         if matches!(request, Request::Internal(InternalRequest::State)) {
+            if !state.begin() {
+                return;
+            }
             let snapshot = ui.sessions.borrow_mut().snapshot();
             let _ = reply.try_send(serde_json::to_value(snapshot).unwrap());
             return;
@@ -957,10 +998,11 @@ impl Ui {
             None
         };
         if let Some(command) = action_command {
-            ui.command(command, move |_, result| {
+            let destination = ui.sessions.borrow().default_daemon();
+            ui.command_on(command, destination, Some(state), move |_, result| {
                 let response = result
                     .map(|_| json!({"ok":true}))
-                    .unwrap_or_else(|e| json!({"error":e.to_string()}));
+                    .unwrap_or_else(|e| gmux_platform::unix::ipc::error_response(&e));
                 let _ = reply.try_send(response);
             });
             return;
@@ -977,8 +1019,11 @@ impl Ui {
                     return;
                 }
             };
+            if state.is_expired() {
+                return;
+            }
             ui.save_session();
-            ui.request_reply(body, move |ui, result| {
+            ui.request_reply(body, Some(state), move |ui, result| {
                 let result = result.and_then(|raw| {
                     if !matches!(
                         raw,
@@ -997,7 +1042,9 @@ impl Ui {
                     ui.apply_shared(state)?;
                     Ok(response)
                 });
-                let _ = reply.try_send(result.unwrap_or_else(|e| json!({"error":e.to_string()})));
+                let _ = reply.try_send(
+                    result.unwrap_or_else(|e| gmux_platform::unix::ipc::error_response(&e)),
+                );
             });
             return;
         }
@@ -1016,10 +1063,10 @@ impl Ui {
                     return;
                 }
             };
-            ui.command_on(command, destination, move |_, result| {
+            ui.command_on(command, destination, Some(state), move |_, result| {
                 let response = result
                     .map(|result| result.into_external_value(destination))
-                    .unwrap_or_else(|e| json!({"error":e.to_string()}));
+                    .unwrap_or_else(|e| gmux_platform::unix::ipc::error_response(&e));
                 let _ = reply.try_send(response);
             });
             return;
@@ -1048,6 +1095,9 @@ impl Ui {
                 }
             };
             if let PaneRequest::Links { .. } = body {
+                if !state.begin() {
+                    return;
+                }
                 let _ = reply.try_send(pane.links());
                 return;
             }
@@ -1058,22 +1108,36 @@ impl Ui {
                 && end.is_none()
                 && ui.sessions.borrow().is_visible(pane.id)
             {
+                if state.is_expired() {
+                    return;
+                }
                 if !*ansi {
+                    if !state.begin() {
+                        return;
+                    }
                     let _ = reply.try_send(json!({"text":pane.text()}));
                     return;
                 }
                 let frame = pane.session.borrow().snapshot().frame;
                 if frame.rows == 0 {
+                    if !state.begin() {
+                        return;
+                    }
                     let _ = reply.try_send(json!({"text":""}));
                     return;
                 }
                 *start = Some(frame.scrollback.offset as u32);
                 *end = Some((frame.scrollback.offset + u64::from(frame.rows) - 1) as u32);
             }
-            ui.request_reply(body, move |_, result| {
+            ui.request_reply(body, Some(state), move |_, result| {
                 let result = result.and_then(BackendReply::into_value);
-                let _ = reply.try_send(result.unwrap_or_else(|e| json!({"error":e.to_string()})));
+                let _ = reply.try_send(
+                    result.unwrap_or_else(|e| gmux_platform::unix::ipc::error_response(&e)),
+                );
             });
+            return;
+        }
+        if !state.begin() {
             return;
         }
         let response = match request {

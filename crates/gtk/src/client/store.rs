@@ -123,6 +123,10 @@ impl Store {
     pub fn revision(&self) -> u64 {
         self.shared.lock().unwrap().revision
     }
+    #[cfg(test)]
+    pub(super) fn is_editing(&self) -> bool {
+        self.editing.try_lock().is_err()
+    }
     fn edit(
         &self,
         publish: bool,
@@ -331,40 +335,88 @@ impl Store {
         Ok(explicit.or_else(|| configured.cloned()))
     }
 
-    /// Execute typed work. Organization requests never reach a daemon socket.
-    pub async fn call_cancellable(
+    /// Execute typed work while preserving any local Unix IPC request deadline.
+    pub async fn call_cancellable_with_started(
         self: &Arc<Self>,
         endpoint: ipc::Endpoint,
         local: Option<DaemonId>,
         request: RoutedRequest,
-        cancellation: &gmux_platform::unix::ipc::Cancellation,
+        context: &gmux_platform::unix::ipc::RequestContext,
+        on_started: Option<Box<dyn FnOnce(ipc::StartedTab) + Send>>,
     ) -> anyhow::Result<BackendReply> {
+        let needs_started_ids = request.needs_started_ids();
         match request {
             RoutedRequest::Organization(request) => {
+                // Organization edits flush on shutdown even after backend cancellation;
+                // only an expired local .ui deadline skips them.
+                if context
+                    .state
+                    .as_ref()
+                    .is_some_and(gmux_platform::unix::ipc::RequestState::is_expired)
+                {
+                    return Err(gmux_platform::unix::ipc::RequestTimeout::not_started().into());
+                }
                 let store = self.clone();
-                gmux_client::runtime::blocking(move || store.call_organization(request, local))
-                    .await
+                let state = context.state.clone();
+                gmux_client::runtime::blocking(move || {
+                    if state.as_ref().is_some_and(|s| !s.begin()) {
+                        return Err(gmux_platform::unix::ipc::RequestTimeout::not_started().into());
+                    }
+                    store.call_organization(request, local)
+                })
+                .await
             }
             RoutedRequest::Execution { target, request } => {
+                context.check()?;
+                let local_target = match target {
+                    super::request::Target::Local(daemon) => Some(daemon),
+                    super::request::Target::Remote { .. } => None,
+                };
                 let endpoint = target.into_endpoint(endpoint);
+                let forwarded = if local_target.is_some() {
+                    context.clone()
+                } else {
+                    context.begin()?;
+                    context.without_state()
+                };
                 if matches!(
                     request,
                     execution::Request::Internal(execution::InternalRequest::Hello)
                 ) {
                     return endpoint
-                        .call_async(json!({"method":"_hello"}), Some(cancellation))
+                        .call_async(json!({"method":"_hello"}), &forwarded)
                         .await
                         .map(BackendReply::Value);
                 }
-                endpoint
-                    .request_async(request, Some(cancellation))
-                    .await
-                    .map(BackendReply::Execution)
+                if let (Some(expected), Some(on_started)) = (local_target, on_started) {
+                    endpoint
+                        .request_with_started_async(request, &forwarded, move |started| {
+                            if started.daemon == expected {
+                                on_started(started);
+                            } else {
+                                eprintln!(
+                                    "Ignoring started tab from unexpected daemon {}",
+                                    started.daemon
+                                );
+                            }
+                        })
+                        .await
+                        .map(BackendReply::Execution)
+                } else if needs_started_ids && forwarded.state.is_some() {
+                    endpoint
+                        .request_with_started_ids_async(request, &forwarded)
+                        .await
+                        .map(BackendReply::Execution)
+                } else {
+                    endpoint
+                        .request_async(request, &forwarded)
+                        .await
+                        .map(BackendReply::Execution)
+                }
             }
             RoutedRequest::Configuration(request) => {
-                match gmux_client::connections::request_async(request, Some(cancellation.clone()))
-                    .await?
-                {
+                context.check()?;
+                match gmux_client::connections::request_async(request, context.clone()).await? {
                     gmux_client::connections::Reply::Execution(reply) => {
                         Ok(BackendReply::Execution(reply))
                     }

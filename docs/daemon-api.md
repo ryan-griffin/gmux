@@ -61,6 +61,18 @@ Local layout replies contain their result IDs and the daemon identity:
 {"tab":1,"pane":2,"daemon":"..."}
 ```
 
+Local Unix requests carry an absolute start deadline. On timeout or expiry,
+error replies include an `outcome` field:
+
+- `"not_started"`: definitively expired, queued full, or timed out connecting
+  before sending/starting; safe to retry.
+- `"started"`: started on the daemon before timing out (with `daemon`, `tab`,
+  and `pane` included for committed creations); check state before retrying.
+- `"unknown"`: may have been accepted or started across a disconnect, write/read
+  timeout, or forwarding race; check state before retrying.
+
+Direct TCP control connections keep their existing error contract.
+
 Use `status` to discover the daemon identity and protocol version. IDs are
 scoped to a persistent daemon identity and are never reused by that daemon.
 Restarting preserves the daemon identity and skips unused IDs from the

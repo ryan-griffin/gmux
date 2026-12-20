@@ -91,7 +91,7 @@ impl Ui {
     }
     pub(super) fn stop_daemon(self: &Rc<Self>) {
         self.save_session();
-        self.request_stop(|ui, result| match result {
+        self.request_stop(None, |ui, result| match result {
             Ok(reply) => {
                 if let Some(warning) = reply.warning {
                     eprintln!("{warning}");
@@ -113,6 +113,7 @@ impl Ui {
     pub(super) fn close_window(&self) {
         self.controller.borrow_mut().close();
         self.pending.borrow_mut().clear();
+        self.pending_assigned.borrow_mut().clear();
         self.command_callbacks.borrow_mut().clear();
         if let Some(source) = self.update_source.borrow_mut().take() {
             source.remove();
