@@ -257,8 +257,9 @@ cargo run --locked --release -p gmux-daemon --example execution-benchmark
 The benchmark clones 0, 1, 8, and 32 four-pane tabs, with and without saved
 checkpoint references. It reports allocation calls, requested bytes, construction
 and destruction latency, wire size, and retained source/decoded packet estimates.
-Each case uses 10,000 iterations. Snapshot allocations depend only on topology;
-checkpoint filenames and the durable ID counter stay in the daemon record.
+Each case uses 10,000 iterations. Snapshot allocations depend only on topology.
+The daemon stores checkpoint filenames in `execution.json` and ID reservations
+in `daemon-id.json`.
 Latency excludes serialization, transport I/O, and client reconciliation.
 
 ## Native prerequisites

@@ -6,8 +6,6 @@ use std::collections::HashMap;
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SavedExecution {
-    /// IDs are never reused, including after deletion and restart.
-    pub(crate) last_id: u64,
     /// Pane IDs mapped to committed checkpoint filenames.
     pub(crate) scrollback: HashMap<u64, String>,
     pub(crate) tabs: Vec<ExecutionTab>,

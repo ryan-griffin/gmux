@@ -32,9 +32,11 @@ pub fn run() -> anyhow::Result<()> {
     let (dispatch, incoming) = network::Dispatch::new(wake.clone(), server.admission.clone());
     daemon.remote_access = remote_access::RemoteAccess::start(daemon.id, dispatch, remote_config);
     let mut persistence = Worker::new(wake.clone());
+    let mut id_worker = IdWorker::new(daemon.ids.path().to_owned(), daemon.id, wake.clone());
     // Optional cache cleanup must not rewrite execution.json during startup.
     persistence.submit(Save::Prune, SaveMode::Explicit)?;
     let mut saving: Option<PendingControl> = None;
+    let mut waiting_ids: Option<WaitingControl> = None;
     let mut controls = VecDeque::new();
     let mut control_pending = false;
     let mut remote_turn = false;
@@ -149,7 +151,7 @@ pub fn run() -> anyhow::Result<()> {
                 .values()
                 .any(TerminalSession::needs_output_poll)
                 .then_some(now),
-            (saving.is_none() && !controls.is_empty()).then_some(now),
+            (saving.is_none() && waiting_ids.is_none() && !controls.is_empty()).then_some(now),
             // Socket readiness cannot report commands already read into userspace.
             daemon
                 .frontends
@@ -253,6 +255,42 @@ pub fn run() -> anyhow::Result<()> {
                 }
             }
         }
+        if daemon.quitting
+            && let Some(waiting) = waiting_ids.take()
+            && !waiting.cancelled()
+        {
+            waiting.fail(&daemon, "Daemon is shutting down".into());
+        }
+        for (requested, result) in id_worker.results() {
+            match daemon.ids.complete_refill(requested, result) {
+                Ok(()) => {
+                    if let Some(waiting) = waiting_ids.take() {
+                        if waiting.cancelled() {
+                            continue;
+                        }
+                        apply_start_outcome(
+                            waiting.retry(&mut daemon, &persistence),
+                            &mut daemon,
+                            &id_worker,
+                            &mut saving,
+                            &mut waiting_ids,
+                        );
+                    }
+                }
+                Err(error) => {
+                    if !daemon.ids.has_in_flight()
+                        && let Some(waiting) = waiting_ids.take()
+                    {
+                        if !waiting.cancelled() {
+                            waiting
+                                .fail(&daemon, format!("Could not durably reserve IDs: {error}"));
+                        }
+                    } else {
+                        eprintln!("Could not prefetch ID reservation: {error}");
+                    }
+                }
+            }
+        }
         let now = Instant::now();
         if child_event || reaper_deadline.is_some_and(|at| now >= at) {
             daemon.reapers.reap(now);
@@ -318,14 +356,23 @@ pub fn run() -> anyhow::Result<()> {
         drop(input_cost);
         let control_cost = profile::scope(profile::Stage::Control, 1);
         // Revoked or timed-out remote requests release their payloads even
-        // while a preceding durable save is still pending.
+        // while a preceding durable save or ID refill is still pending.
         controls.retain(|request: &ControlRequest| !request.cancelled());
+        if waiting_ids.as_ref().is_some_and(WaitingControl::cancelled) {
+            waiting_ids = None;
+        }
         let mut control_budget = gmux_platform::work::Budget::new(Duration::from_millis(2), 32);
-        while saving.is_none() && control_budget.take() {
+        while saving.is_none() && waiting_ids.is_none() && control_budget.take() {
             let Some(request) = controls.pop_front() else {
                 break;
             };
-            saving = PendingControl::start(request, &mut daemon, &persistence);
+            apply_start_outcome(
+                PendingControl::start(request, &mut daemon, &persistence),
+                &mut daemon,
+                &id_worker,
+                &mut saving,
+                &mut waiting_ids,
+            );
         }
         loop {
             if !control_budget.take() {
@@ -377,13 +424,19 @@ pub fn run() -> anyhow::Result<()> {
                 control_pending = false;
                 break;
             };
-            if saving.is_some() && request.body.mutates_state() && !daemon.quitting {
+            if (saving.is_some() || waiting_ids.is_some() || !controls.is_empty())
+                && request.body.mutates_state()
+                && !daemon.quitting
+            {
                 controls.push_back(request);
             } else {
-                let pending = PendingControl::start(request, &mut daemon, &persistence);
-                if pending.is_some() {
-                    saving = pending;
-                }
+                apply_start_outcome(
+                    PendingControl::start(request, &mut daemon, &persistence),
+                    &mut daemon,
+                    &id_worker,
+                    &mut saving,
+                    &mut waiting_ids,
+                );
             }
         }
         drop(control_cost);
@@ -550,6 +603,7 @@ pub fn run() -> anyhow::Result<()> {
         }
     }
     persistence.finish();
+    id_worker.finish();
     for (id, result) in persistence.results() {
         if shutdown.as_ref().is_some_and(|pending| pending.id == id) {
             let Progress::Complete(completion) =
@@ -576,6 +630,28 @@ pub fn run() -> anyhow::Result<()> {
     }
     profile::finish();
     Ok(())
+}
+
+fn apply_start_outcome(
+    outcome: StartOutcome,
+    daemon: &mut Daemon,
+    id_worker: &IdWorker,
+    saving: &mut Option<PendingControl>,
+    waiting_ids: &mut Option<WaitingControl>,
+) {
+    match outcome {
+        StartOutcome::Complete => {}
+        StartOutcome::Saving(pending) => *saving = Some(pending),
+        StartOutcome::WaitingForIds(waiting) => {
+            match daemon.ids.request_refill(waiting.count(), id_worker) {
+                Ok(()) => *waiting_ids = Some(waiting),
+                Err(error) => {
+                    waiting.fail(daemon, format!("Could not durably reserve IDs: {error}"))
+                }
+            }
+        }
+    }
+    daemon.ids.maybe_prefetch(id_worker);
 }
 
 fn save_exits(daemon: &mut Daemon, persistence: &Worker, exited: impl Iterator<Item = u64>) {

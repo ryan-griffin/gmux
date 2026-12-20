@@ -343,12 +343,10 @@ fn configure(
             )?;
             // An optional existing identity detects self without consulting a running
             // local server. Remote-only clients never allocate a local identity.
-            if let Ok(Some(local)) = storage::load::<Option<DaemonId>>("daemon-id.json") {
-                anyhow::ensure!(
-                    local != client.daemon,
-                    "This address belongs to the local connection"
-                );
-            }
+            check_not_local(
+                client.daemon,
+                &storage::config_dir().join(storage::DAEMON_IDENTITY_FILE),
+            )?;
             if let Some(c) = cancellation {
                 c.check()?;
             }
@@ -579,10 +577,86 @@ fn set_remote_access(
     Ok(())
 }
 
+fn check_not_local(remote: DaemonId, identity_path: &std::path::Path) -> anyhow::Result<()> {
+    if let Some(local) = storage::load_daemon_identity_at(identity_path)? {
+        anyhow::ensure!(
+            local.daemon != remote,
+            "This address belongs to the local connection"
+        );
+    }
+    Ok(())
+}
+
 /// Watch atomic catalog changes across CLI and graphical clients without polling the disk.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn self_detection_handles_missing_valid_and_non_regular_identity_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "gmux-client-id-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(storage::DAEMON_IDENTITY_FILE);
+        let local = gmux_platform::unix::identity::daemon_id().unwrap();
+        let remote = gmux_platform::unix::identity::daemon_id().unwrap();
+
+        // Missing identity allows remote-only clients.
+        check_not_local(remote, &path).unwrap();
+
+        // Valid regular file distinguishes local self from remote daemons.
+        let valid = serde_json::to_vec(&storage::DaemonIdentity {
+            daemon: local,
+            reserved_through: 64,
+        })
+        .unwrap();
+        std::fs::write(&path, &valid).unwrap();
+        assert!(check_not_local(local, &path).is_err());
+        check_not_local(remote, &path).unwrap();
+
+        // Corrupt, null, and out-of-range files fail without modifying the file.
+        for invalid in [
+            "null".to_owned(),
+            "{broken".to_owned(),
+            format!("{{\"daemon\":\"{local}\"}}"),
+            format!(
+                "{{\"daemon\":\"{local}\",\"reserved_through\":{}}}",
+                u64::MAX
+            ),
+            format!("{{\"daemon\":\"{local}\",\"reserved_through\":1,\"extra\":true}}"),
+        ] {
+            std::fs::write(&path, &invalid).unwrap();
+            assert!(check_not_local(remote, &path).is_err(), "{invalid}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        }
+
+        // Valid and broken symlinks fail without following them.
+        let target = dir.join("target.json");
+        std::fs::write(&target, &valid).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(check_not_local(remote, &path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing.json"), &path).unwrap();
+        assert!(check_not_local(remote, &path).is_err());
+        std::fs::remove_file(&path).unwrap();
+
+        // Directory and FIFO fail immediately without blocking.
+        std::fs::create_dir(&path).unwrap();
+        assert!(check_not_local(remote, &path).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        assert!(check_not_local(remote, &path).is_err());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn saved_remote_addresses_include_ports_and_preserve_hostnames() {

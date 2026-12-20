@@ -63,8 +63,9 @@ Local layout replies contain their result IDs and the daemon identity:
 
 Use `status` to discover the daemon identity and protocol version. IDs are
 scoped to a persistent daemon identity and are never reused by that daemon.
-A process restart preserves identity; a new installation at the same address
-may have a different identity.
+Restarting preserves the daemon identity and skips unused IDs from the
+previous reservation. A new installation at the same address may have a
+different identity.
 
 The `.stream` companion socket carries a persistent terminal connection. Send
 `attach` with the discovered version and identity before other commands.
@@ -145,8 +146,8 @@ the daemon's identity, `hostname`, revision, and pane metadata. Layout mutations
 over TCP return the same snapshot with `result` containing the operation's
 output. `execution` is an `ExecutionSnapshot` with a single `tabs` array.
 Each tab contains `id`, `created_at`, `name`, `custom_name`, `layout`, and
-`directories`. Checkpoint filenames and ID allocation counters belong only to
-the daemon's saved execution file. Stream state packets use the same reply shape.
+`directories`. The daemon keeps checkpoint filenames and ID reservations
+private. Stream state packets use the same reply shape.
 The Rust control helper unwraps those results for CLI-style requests.
 GTK's separate client API uses `session` for its assembled window view.
 

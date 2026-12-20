@@ -306,7 +306,7 @@ with tempfile.TemporaryDirectory(prefix="gmux-execution-") as directory:
         # Stopping the backend preserves the layout, then starts fresh shells.
         session_path = temp / "config/gmux/execution.json"
         saved = json.loads(session_path.read_text())
-        identity = json.loads((temp / "config/gmux/daemon-id.json").read_text())
+        identity = json.loads((temp / "config/gmux/daemon-id.json").read_text())["daemon"]
         saved["tabs"].append(dict(id=999997, created_at=1, name="Restored", custom_name=True,
             layout={"Pane":999998}, directories={"999998":str(root)}))
         saved_bytes = json.dumps(saved).encode()

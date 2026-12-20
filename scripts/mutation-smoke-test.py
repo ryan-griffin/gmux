@@ -96,9 +96,11 @@ with AppFixture(prefix="gmux-mutations-", shell_script=shell) as fixture, \
                     assert not first_reply["result"].get("warning")
                     assert not second_reply["result"].get("warning")
         saved = json.loads(execution.read_text())
+        ids = json.loads((fixture.config / "daemon-id.json").read_text())
         assert [t["id"] for t in saved["tabs"]] == [tab]
         assert saved["tabs"][0]["name"] == "Second"
-        assert saved["last_id"] >= third
+        assert "last_id" not in saved
+        assert ids["reserved_through"] >= third
 
     with scenario("execution save failures warn while live topology and revisions remain authoritative"):
         saved = execution.read_bytes()
