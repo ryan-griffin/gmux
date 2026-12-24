@@ -81,13 +81,15 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
 
     with scenario("new tabs appear and select together while other windows receive execution updates"):
         lock_path = fixture.config / "clients/gtk/.state.json.lock"
+        # Creating a tab in a workspace waits for its assignment to be saved.
+        workspace = fixture.rpc("workspace-add", name="Creations")["workspace"]
         with lock_path.open("w") as lock, ThreadPoolExecutor(max_workers=1) as pool:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                pending = pool.submit(fixture.rpc, "new", window=first, name="Atomic insertion")
+                pending = pool.submit(fixture.rpc, "new", window=first, name="Atomic insertion", workspace=workspace)
                 observed = wait_for(lambda: next((t for t in state(second)["tabs"]
                                                  if t["name"] == "Atomic insertion"), None))
-                assert not pending.done(), "Creation did not wait for its presentation save"
+                assert not pending.done(), "Creation did not wait for its workspace assignment"
                 assert_stays(lambda: [t["id"] for t in state(first)["tabs"]] == [tab]
                              and state(first)["active_tab"] == tab, .2,
                              message="The new tab moved the old selection before it could be selected")
@@ -105,11 +107,11 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
         with lock_path.open("w") as desktop, execution_lock.open("w") as execution, ThreadPoolExecutor(max_workers=2) as pool:
             fcntl.flock(desktop, fcntl.LOCK_EX)
             try:
-                earlier = pool.submit(fixture.rpc, "new", window=first, name="Earlier creation")
+                earlier = pool.submit(fixture.rpc, "new", window=first, name="Earlier creation", workspace=workspace)
                 wait_for(lambda: any(t["name"] == "Earlier creation" for t in state(second)["tabs"]))
                 fcntl.flock(execution, fcntl.LOCK_EX)
                 try:
-                    latest = pool.submit(fixture.rpc, "new", window=first, name="Latest creation")
+                    latest = pool.submit(fixture.rpc, "new", window=first, name="Latest creation", workspace=workspace)
                     # The daemon has accepted the second command, but its reply
                     # cannot complete until this execution save is released.
                     wait_for(lambda: any(t["name"] == "Latest creation"
@@ -139,7 +141,7 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
         with lock_path.open("w") as lock, ThreadPoolExecutor(max_workers=1) as pool:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                pending = pool.submit(fixture.rpc, "new", window=first, name="Keep my selection")
+                pending = pool.submit(fixture.rpc, "new", window=first, name="Keep my selection", workspace=workspace)
                 wait_for(lambda: any(t["name"] == "Keep my selection" for t in state(second)["tabs"]))
                 assert not pending.done()
                 fixture.rpc("focus", window=first, pane=pane)
@@ -157,7 +159,8 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
         with lock_path.open("w") as lock, ThreadPoolExecutor(max_workers=1) as pool:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                pending = pool.submit(fixture.rpc, "new", window=first, name="Unsaved insertion", check=False)
+                pending = pool.submit(fixture.rpc, "new", window=first, name="Unsaved insertion",
+                                      workspace=workspace, check=False)
                 observed = wait_for(lambda: next((t for t in state(second)["tabs"]
                                                  if t["name"] == "Unsaved insertion"), None))
                 desktop_path.write_text("invalid JSON")
@@ -170,10 +173,12 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
                 desktop_path.write_bytes(saved)
         fixture.rpc("close-tab", window=first, tab=observed["id"])
         wait_for(lambda: len(state(second)["tabs"]) == 1)
+        fixture.rpc("workspace-remove", workspace=workspace)
 
     with scenario("each window copies its own selection with both GTK MIME representations"), WaylandInput() as native:
         temporary = fixture.rpc("new", window=first, name="Clipboard selections")
         selected_pane = temporary["pane"]
+        wait_for(lambda: len(state(second)["tabs"]) == 2)
         for window in [first, second]:
             fixture.rpc("focus", window=window, pane=selected_pane)
         probe = ProgressProbe(fixture, selected_pane)

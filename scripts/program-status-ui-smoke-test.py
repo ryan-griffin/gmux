@@ -165,7 +165,7 @@ with (artifacts / "program-status-ui.log").open("w") as log, AccessibilityFixtur
     with scenario("an exited GTK pane retains its result and closes after shared acknowledgement"):
         dead = fixture.rpc("new", window=first, name="Exited result", directory=str(fixture.path))["pane"]
         command = "exec python3 -c " + shlex.quote("import os; os.write(1, b'\\x1b]7501;state=done:msg=RG9uZQ==\\x07')")
-        fixture.rpc("send", pane=dead, text=command, enter=True)
+        fixture.rpc("send", window=first, pane=dead, text=command, enter=True)
         wait_for(lambda: (m := fixture.rpc("metadata", pane=dead)["meta"])["exited"] and m["program_status"])
         wait_for(lambda: any(p["id"] == dead and p["exited"] and p["program_status"]
                             for t in state(first)["tabs"] for p in t["panes"]))

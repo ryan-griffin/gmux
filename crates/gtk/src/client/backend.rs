@@ -2,7 +2,7 @@
 use super::{
     Store,
     control::BackendReply,
-    model::{DaemonId, DesktopState},
+    model::{DaemonId, DesktopState, ObservedTabs},
     request::RoutedRequest,
 };
 use gmux_client::ipc;
@@ -172,11 +172,15 @@ impl Backend {
         self.outstanding.set(self.outstanding.get() + 1);
         Ok(id)
     }
-    pub fn save_desktop(&self, desktop: DesktopState, revision: u64) -> anyhow::Result<()> {
+    pub fn save_desktop(
+        &self,
+        desktop: DesktopState,
+        observed: ObservedTabs,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(!self.closed.get(), "Request worker is closed");
         let store = self.store.clone();
         self.organization.client.update_with("desktop", move || {
-            store.save_desktop(desktop, revision)?;
+            store.save_desktop(desktop, &observed)?;
             Ok(BackendReply::Value(serde_json::json!({"ok":true})))
         })
     }

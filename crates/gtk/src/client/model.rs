@@ -295,7 +295,6 @@ impl WorkspaceCatalog {
 #[serde(deny_unknown_fields)]
 pub struct DesktopTab {
     pub reference: TabRef,
-    pub workspace: Option<u64>,
     pub layout: Layout,
     pub active: PaneRef,
     pub name: String,
@@ -310,12 +309,29 @@ pub struct DesktopState {
     pub height: i32,
     pub maximized: bool,
 }
+/// The workspace of each assigned tab. Saved layouts do not affect membership.
+pub type Assignments = HashMap<TabRef, u64>;
+
+/// Tabs a client has seen on each connected daemon.
+pub type ObservedTabs = HashMap<DaemonId, ObservedDaemon>;
+pub struct ObservedDaemon {
+    pub greatest_id: u64,
+    pub live: HashSet<u64>,
+}
+/// Daemons never reuse IDs, so a missing tab is closed once a greater ID was seen.
+/// A newer tab, or one on an unavailable daemon, may still be open.
+pub fn confirmed_closed(observed: &ObservedTabs, tab: TabRef) -> bool {
+    observed
+        .get(&tab.daemon)
+        .is_some_and(|daemon| tab.id <= daemon.greatest_id && !daemon.live.contains(&tab.id))
+}
 impl TabState {
     /// Saved presentation can decorate execution, but cannot create panes or change topology.
     pub fn from_execution(
         daemon: DaemonId,
         tab: &ExecutionTab,
         saved: Option<&DesktopTab>,
+        workspace: Option<u64>,
     ) -> Self {
         let mut layout = Layout::from_execution(daemon, &tab.layout);
         if let Some(saved) = saved {
@@ -333,7 +349,7 @@ impl TabState {
                 saved.map_or_else(|| tab.name.clone(), |saved| saved.name.clone())
             },
             custom_name: tab.custom_name,
-            workspace: saved.and_then(|saved| saved.workspace),
+            workspace,
             layout,
             directories: tab
                 .directories
@@ -370,6 +386,24 @@ pub fn validate_layout(tab: TabRef, layout: &Layout) -> anyhow::Result<()> {
         "Layout contains panes from another daemon"
     );
     gmux_protocol::model::validate_ids(tab.id, ids.into_iter().map(|pane| pane.id).collect())
+}
+
+/// JSON object keys cannot hold qualified tab references.
+pub mod assignments {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        assignments: &Assignments,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(assignments)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Assignments, D::Error> {
+        Ok(Vec::<(TabRef, u64)>::deserialize(deserializer)?
+            .into_iter()
+            .collect())
+    }
 }
 
 mod directories {

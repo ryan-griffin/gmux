@@ -60,7 +60,6 @@ fn reply(revision: u64, tabs: Vec<TabState>, output: CommandOutput) -> CommandRe
             ..Session::default()
         },
         catalog: WorkspaceCatalog::default(),
-        desktop: None,
     }
 }
 fn done(revision: u64, tabs: Vec<TabState>) -> CommandReply {
@@ -95,7 +94,7 @@ fn begin(c: &mut Controller, host: u8, create: bool) -> CommandId {
                 },
             }),
         },
-        assign: create.then_some(Assignment::CreatedTab { workspace: Some(7) }),
+        workspace: create.then_some(7),
     })
     .unwrap()
     .0
@@ -113,13 +112,13 @@ fn complete(
 }
 fn finish(effect: Option<Effect>) -> Update {
     match effect {
-        Some(Effect::Finished { update, .. }) => update.unwrap(),
+        Some(Effect::Finished { update, .. }) => (*update).unwrap(),
         _ => panic!("Expected completion"),
     }
 }
-fn assign(effect: Option<Effect>) -> DesktopTab {
+fn assign(effect: Option<Effect>) -> (TabRef, u64) {
     match effect {
-        Some(Effect::Assign { tab, .. }) => tab,
+        Some(Effect::Assign { tab, workspace, .. }) => (tab, workspace),
         _ => panic!("Expected assignment"),
     }
 }
@@ -146,8 +145,8 @@ fn stream_announcements_wait_for_assignment_and_only_the_latest_creation_reveals
         );
         let a = assign(c.reply(earlier, Ok(created(2, tabs.clone(), 1, 3)), current()));
         let b = assign(c.reply(newer, Ok(created(3, tabs.clone(), 2, 3)), current()));
-        assert_eq!((a.reference, a.workspace), (tab(1, 3), Some(7)));
-        assert_eq!((b.reference, b.workspace), (tab(2, 3), Some(7)));
+        assert_eq!(a, (tab(1, 3), 7));
+        assert_eq!(b, (tab(2, 3), 7));
         let (first, second) = if newest_first {
             (newer, earlier)
         } else {
@@ -393,12 +392,8 @@ fn window_close_discards_both_phases_and_ignores_late_events() {
     assert!(c.shared(done(3, vec![]), current()).is_none());
     assert!(
         c.begin(Route {
-            request: RoutedRequest::Organization(
-                super::super::request::OrganizationRequest::Command(Command::WorkspaceRemove {
-                    workspace: 7
-                })
-            ),
-            assign: None
+            request: RoutedRequest::Organization(Command::WorkspaceRemove { workspace: 7 }),
+            workspace: None
         })
         .is_err()
     );
@@ -488,7 +483,7 @@ fn split_completion_respects_stream_revisions_and_later_pane_navigation() {
                         }),
                     }),
                 },
-                assign: None,
+                workspace: None,
             })
             .unwrap()
             .0;
@@ -510,6 +505,29 @@ fn split_completion_respects_stream_revisions_and_later_pane_navigation() {
         assert!(update.state.is_none());
         assert_eq!(update.reveal, !navigated);
     }
+}
+
+#[test]
+fn creating_an_unassigned_tab_finishes_without_an_organization_save() {
+    let mut c = Controller::new(0);
+    let (id, _) = c
+        .begin(Route {
+            request: RoutedRequest::Execution {
+                target: Target::Local(daemon(1)),
+                request: execution::Request::Internal(execution::InternalRequest::Command {
+                    command: execution::Command::New {
+                        directory: None,
+                        name: None,
+                    },
+                }),
+            },
+            workspace: None,
+        })
+        .unwrap();
+    let reply = created(1, vec![saved(1, 3)], 1, 3);
+    let update = complete(&mut c, id, Ok(reply), selection(&[], None));
+    assert!(update.reveal);
+    assert_eq!(update.state.unwrap().0.tabs.len(), 1);
 }
 
 #[test]

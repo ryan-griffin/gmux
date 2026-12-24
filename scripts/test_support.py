@@ -43,8 +43,7 @@ def rpc(socket_path, method, /, *, timeout=21, check=True, client=True, env=None
         return reply
     client_methods = {"new", "split", "close", "close-tab", "rename", "reset-name", "list", "read", "links", "send",
         "workspace-add", "workspace-edit", "workspace-remove", "move", "focus", "filter", "windows", "new-window",
-        "detach", "renderer-info", "search-tabs", "screenshot", "resize", "action", "_state", "_command",
-        "_desktop-save", "_desktop-tab"}
+        "detach", "renderer-info", "search-tabs", "screenshot", "resize", "action", "_state", "_command"}
     ui = Path(str(socket_path) + ".ui")
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(timeout)

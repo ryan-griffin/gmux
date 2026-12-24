@@ -1,8 +1,5 @@
 use super::*;
-use crate::client::{
-    control::Command,
-    request::{OrganizationRequest, Target},
-};
+use crate::client::{control::Command, request::Target};
 use control::{InternalRequest as Internal, PublicRequest as Public, Request as Execution};
 use gmux_protocol::{control, model::MachineKind};
 use serde_json::json;
@@ -91,12 +88,12 @@ fn rename(name: &str) -> Execution {
     })
 }
 fn workspace(name: &str) -> RoutedRequest {
-    RoutedRequest::Organization(OrganizationRequest::Command(Command::WorkspaceAdd {
+    RoutedRequest::Organization(Command::WorkspaceAdd {
         name: name.into(),
         directory: None,
         directories: Default::default(),
         tab: None,
-    }))
+    })
 }
 fn collect(backend: &Backend, count: usize) -> Vec<(u64, anyhow::Result<BackendReply>)> {
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -305,7 +302,7 @@ fn stalled_remote_does_not_block_other_connections_or_organization_and_preserves
                 width: 1234,
                 ..Default::default()
             },
-            f.store.revision(),
+            ObservedTabs::new(),
         )
         .unwrap();
     let replies = collect(&backend, 3);
@@ -383,7 +380,7 @@ fn removing_a_connection_cancels_its_requests_and_shutdown_flushes_the_latest_sa
                 width: 1300,
                 ..Default::default()
             },
-            f.store.revision(),
+            ObservedTabs::new(),
         )
         .unwrap();
     backend
@@ -392,7 +389,7 @@ fn removing_a_connection_cancels_its_requests_and_shutdown_flushes_the_latest_sa
                 width: 1400,
                 ..Default::default()
             },
-            f.store.revision(),
+            ObservedTabs::new(),
         )
         .unwrap();
     let before = Instant::now();

@@ -2,7 +2,7 @@
 use super::{
     control::{BackendReply, Command, CommandOutput},
     model::*,
-    request::{OrganizationRequest, RoutedRequest},
+    request::RoutedRequest,
 };
 use gmux_client::ipc;
 use gmux_platform::unix::storage;
@@ -20,6 +20,8 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
     pub catalog: WorkspaceCatalog,
+    #[serde(with = "assignments")]
+    pub assignments: Assignments,
     pub desktop: DesktopState,
 }
 impl Snapshot {
@@ -29,16 +31,14 @@ impl Snapshot {
         result: execution::CommandResult,
     ) -> super::control::CommandResult {
         let output = match result.output {
-            execution::CommandOutput::New { tab, pane } => CommandOutput::New {
-                tab: TabRef { daemon, id: tab },
-                pane: PaneRef { daemon, id: pane },
-                workspace: self
-                    .desktop
-                    .tabs
-                    .iter()
-                    .find(|t| t.reference == TabRef { daemon, id: tab })
-                    .and_then(|t| t.workspace),
-            },
+            execution::CommandOutput::New { tab, pane } => {
+                let tab = TabRef { daemon, id: tab };
+                CommandOutput::New {
+                    tab,
+                    pane: PaneRef { daemon, id: pane },
+                    workspace: self.assignments.get(&tab).copied(),
+                }
+            }
             execution::CommandOutput::Split { pane } => CommandOutput::Split {
                 pane: PaneRef { daemon, id: pane },
             },
@@ -53,9 +53,7 @@ impl Snapshot {
     fn normalize(&mut self) {
         self.catalog.retain_valid();
         let workspaces: HashSet<_> = self.catalog.workspaces.iter().map(|w| w.id).collect();
-        for tab in &mut self.desktop.tabs {
-            tab.workspace = tab.workspace.filter(|id| workspaces.contains(id));
-        }
+        self.assignments.retain(|_, id| workspaces.contains(id));
         if let TabFilter::Workspace(id) = self.desktop.filter
             && !workspaces.contains(&id)
         {
@@ -126,16 +124,15 @@ impl Store {
     fn edit(
         &self,
         publish: bool,
-        operation: impl FnOnce(&mut Snapshot, u64) -> anyhow::Result<CommandOutput>,
+        operation: impl FnOnce(&mut Snapshot) -> anyhow::Result<CommandOutput>,
     ) -> anyhow::Result<CommandOutput> {
         let _editing = self.editing.lock().unwrap();
-        let revision = self.revision();
         std::fs::create_dir_all(self.path.parent().unwrap())?;
         // Reload under the writer lock so another client process cannot lose a catalog edit.
         let (next, output) = storage::with_lock_at(&self.path, || {
             let mut next: Snapshot = storage::load_at(&self.path)?;
             next.normalize();
-            let output = operation(&mut next, revision)?;
+            let output = operation(&mut next)?;
             storage::save_locked_at(&self.path, &next)?;
             Ok((next, output))
         })?;
@@ -149,59 +146,36 @@ impl Store {
         }
         Ok(output)
     }
-    pub fn save_desktop(&self, mut desktop: DesktopState, revision: u64) -> anyhow::Result<()> {
-        self.edit(false, |state, current| {
-            let previous = &state.desktop;
-            let assignments: HashMap<_, _> = previous
+    /// Save the tabs a window shows. Keep records it does not show until their
+    /// tabs are confirmed closed; another window or daemon may still need them.
+    pub fn save_desktop(
+        &self,
+        mut desktop: DesktopState,
+        observed: &ObservedTabs,
+    ) -> anyhow::Result<()> {
+        let mut references = HashSet::new();
+        for saved in &desktop.tabs {
+            anyhow::ensure!(references.insert(saved.reference), "Duplicate desktop tab");
+            validate_tab(saved)?;
+        }
+        self.edit(false, |state| {
+            desktop
                 .tabs
-                .iter()
-                .map(|tab| (tab.reference, tab.workspace))
-                .collect();
-            let mut references = HashSet::new();
-            for saved in &mut desktop.tabs {
-                anyhow::ensure!(references.insert(saved.reference), "Duplicate desktop tab");
-                validate_tab(saved)?;
-                if let Some(&workspace) = assignments.get(&saved.reference) {
-                    saved.workspace = workspace;
-                }
-                saved.workspace = saved
-                    .workspace
-                    .filter(|id| state.catalog.workspaces.iter().any(|w| w.id == *id));
-            }
-            if revision < current {
-                desktop.tabs.extend(
-                    previous
-                        .tabs
-                        .iter()
-                        .filter(|t| !references.contains(&t.reference))
-                        .cloned(),
+                .extend(
+                    std::mem::take(&mut state.desktop.tabs)
+                        .into_iter()
+                        .filter(|tab| {
+                            !references.contains(&tab.reference)
+                                && !confirmed_closed(observed, tab.reference)
+                        }),
                 );
-            }
             state.desktop = desktop;
+            state
+                .assignments
+                .retain(|&tab, _| !confirmed_closed(observed, tab));
             Ok(CommandOutput::Done { ok: true })
         })?;
         Ok(())
-    }
-    pub fn assign(&self, tab: DesktopTab) -> anyhow::Result<CommandOutput> {
-        validate_tab(&tab)?;
-        self.edit(true, |state, _| {
-            anyhow::ensure!(
-                tab.workspace
-                    .is_none_or(|id| state.catalog.workspaces.iter().any(|w| w.id == id)),
-                "Workspace does not exist"
-            );
-            if let Some(saved) = state
-                .desktop
-                .tabs
-                .iter_mut()
-                .find(|t| t.reference == tab.reference)
-            {
-                saved.workspace = tab.workspace;
-            } else {
-                state.desktop.tabs.insert(0, tab);
-            }
-            Ok(CommandOutput::Done { ok: true })
-        })
     }
     #[cfg(test)]
     pub fn command(&self, local: DaemonId, command: Command) -> anyhow::Result<CommandOutput> {
@@ -212,7 +186,7 @@ impl Store {
         local: Option<DaemonId>,
         command: Command,
     ) -> anyhow::Result<CommandOutput> {
-        self.edit(true, |state, _| match command {
+        self.edit(true, |state| match command {
             Command::WorkspaceAdd {
                 name,
                 directory,
@@ -231,26 +205,14 @@ impl Store {
                 }
                 validate_directories(local, &mut directories)?;
                 let name = state.catalog.validate_name(&name, None)?;
-                if let Some(target) = tab {
-                    anyhow::ensure!(
-                        state.desktop.tabs.iter().any(|t| t.reference == target),
-                        "The tab has been closed"
-                    );
-                }
                 let workspace = state.catalog.reserve_id()?;
                 state.catalog.workspaces.push(WorkspaceDefinition {
                     id: workspace,
                     name,
                     directories,
                 });
-                if let Some(target) = tab {
-                    state
-                        .desktop
-                        .tabs
-                        .iter_mut()
-                        .find(|t| t.reference == target)
-                        .unwrap()
-                        .workspace = Some(workspace);
+                if let Some(tab) = tab {
+                    state.assignments.insert(tab, workspace);
                 }
                 Ok(CommandOutput::Workspace { workspace })
             }
@@ -295,13 +257,24 @@ impl Store {
                     "Workspace {workspace} does not exist"
                 );
                 state.catalog.workspaces.retain(|w| w.id != workspace);
-                for tab in &mut state.desktop.tabs {
-                    if tab.workspace == Some(workspace) {
-                        tab.workspace = None;
-                    }
-                }
+                state.assignments.retain(|_, id| *id != workspace);
                 if state.desktop.filter == TabFilter::Workspace(workspace) {
                     state.desktop.filter = TabFilter::All;
+                }
+                Ok(CommandOutput::Done { ok: true })
+            }
+            Command::Move {
+                tab: Some(tab),
+                workspace,
+            } => {
+                if let Some(workspace) = workspace {
+                    anyhow::ensure!(
+                        state.catalog.workspaces.iter().any(|w| w.id == workspace),
+                        "Workspace does not exist"
+                    );
+                    state.assignments.insert(tab, workspace);
+                } else {
+                    state.assignments.remove(&tab);
                 }
                 Ok(CommandOutput::Done { ok: true })
             }
@@ -340,7 +313,7 @@ impl Store {
         context: &gmux_platform::unix::ipc::RequestContext,
     ) -> anyhow::Result<BackendReply> {
         match request {
-            RoutedRequest::Organization(request) => {
+            RoutedRequest::Organization(command) => {
                 let store = self.clone();
                 let state = context.state.clone();
                 gmux_client::runtime::blocking(move || {
@@ -349,7 +322,9 @@ impl Store {
                     {
                         return Err(gmux_platform::unix::ipc::RequestTimeout::not_started().into());
                     }
-                    store.call_organization(request, local)
+                    Ok(BackendReply::Organization {
+                        result: store.command_at(local, command)?.into(),
+                    })
                 })
                 .await
             }
@@ -380,24 +355,6 @@ impl Store {
                 }
             }
         }
-    }
-
-    fn call_organization(
-        &self,
-        request: OrganizationRequest,
-        local: Option<DaemonId>,
-    ) -> anyhow::Result<BackendReply> {
-        let output = match request {
-            OrganizationRequest::Save { desktop, revision } => {
-                self.save_desktop(desktop, revision)?;
-                return Ok(BackendReply::Value(json!({"ok":true})));
-            }
-            OrganizationRequest::Assign(tab) => self.assign(tab)?,
-            OrganizationRequest::Command(command) => self.command_at(local, command)?,
-        };
-        Ok(BackendReply::Organization {
-            result: output.into(),
-        })
     }
 }
 fn validate_tab(tab: &DesktopTab) -> anyhow::Result<()> {
@@ -479,10 +436,20 @@ mod tests {
             };
             workspace
         }
-        fn tab(&self, daemon: DaemonId, workspace: Option<u64>) -> DesktopTab {
+        fn assign(&self, tab: TabRef, workspace: Option<u64>) {
+            self.store
+                .command(
+                    self.local,
+                    Command::Move {
+                        tab: Some(tab),
+                        workspace,
+                    },
+                )
+                .unwrap();
+        }
+        fn tab(&self, daemon: DaemonId) -> DesktopTab {
             DesktopTab {
                 reference: TabRef { daemon, id: 1 },
-                workspace,
                 layout: Layout::Pane(PaneRef { daemon, id: 2 }),
                 active: PaneRef { daemon, id: 2 },
                 name: "shell".into(),
@@ -498,7 +465,7 @@ mod tests {
     #[test]
     fn desktop_saves_reject_layouts_with_foreign_panes_even_when_numeric_ids_match() {
         let f = Fixture::new();
-        let mut tab = f.tab(f.local, None);
+        let mut tab = f.tab(f.local);
         tab.layout = Layout::Split {
             vertical: false,
             first: Box::new(Layout::Pane(tab.active)),
@@ -508,55 +475,128 @@ mod tests {
             })),
             ratio: 0.5,
         };
-        assert!(f.store.assign(tab.clone()).is_err());
         let desktop = DesktopState {
             tabs: vec![tab],
             ..DesktopState::default()
         };
-        assert!(f.store.save_desktop(desktop, 0).is_err());
+        assert!(f.store.save_desktop(desktop, &ObservedTabs::new()).is_err());
         assert!(f.store.snapshot().0.desktop.tabs.is_empty());
     }
 
     #[test]
-    fn delayed_window_saves_preserve_new_assignments_and_unavailable_hosts() {
+    fn window_saves_drop_only_tabs_confirmed_closed_and_never_change_assignments() {
         let f = Fixture::new();
         let workspace = f.workspace("Project");
-        f.store.assign(f.tab(f.local, None)).unwrap();
-        let (snapshot, revision) = f.store.snapshot();
-        let mut delayed = snapshot.desktop.clone();
-        f.store.assign(f.tab(f.remote, Some(workspace))).unwrap();
-        f.store.assign(f.tab(f.local, Some(workspace))).unwrap();
-        delayed.width = 1200;
-        f.store.save_desktop(delayed, revision).unwrap();
-        let (saved, _) = f.store.snapshot();
-        let saved = &saved.desktop;
+        let desktop = |tabs| DesktopState {
+            tabs,
+            width: 1200,
+            ..DesktopState::default()
+        };
+        let reference = |daemon, id| TabRef { daemon, id };
+        let (local, remote) = (f.tab(f.local), f.tab(f.remote));
+        f.store
+            .save_desktop(desktop(vec![remote.clone()]), &ObservedTabs::new())
+            .unwrap();
+        // The tab's daemon is unavailable, or a window has not shown the tab yet.
+        let unavailable = remote.reference;
+        let ahead = reference(f.local, 9);
+        for tab in [unavailable, ahead, local.reference] {
+            f.assign(tab, Some(workspace));
+        }
+        let observed = |live: &[u64]| {
+            ObservedTabs::from([(
+                f.local,
+                ObservedDaemon {
+                    greatest_id: 8,
+                    live: live.iter().copied().collect(),
+                },
+            )])
+        };
+        let references = |state: &Snapshot| -> HashSet<_> {
+            state.desktop.tabs.iter().map(|tab| tab.reference).collect()
+        };
+
+        f.store
+            .save_desktop(desktop(vec![local.clone()]), &observed(&[1]))
+            .unwrap();
+        // Another window that does not show either tab saves later.
+        f.store
+            .save_desktop(desktop(vec![]), &observed(&[1]))
+            .unwrap();
+        let reopened = Store::at(f.store.path.clone()).unwrap().snapshot().0;
+        assert_eq!(reopened.desktop.width, 1200);
         assert_eq!(
-            saved
-                .tabs
-                .iter()
-                .map(|t| t.reference.daemon)
-                .collect::<HashSet<_>>(),
-            HashSet::from([f.remote, f.local])
+            references(&reopened),
+            HashSet::from([local.reference, unavailable])
         );
-        assert!(saved.tabs.iter().all(|t| t.workspace == Some(workspace)));
-        assert_eq!(saved.width, 1200);
+        let expected = HashMap::from([
+            (unavailable, workspace),
+            (ahead, workspace),
+            (local.reference, workspace),
+        ]);
+        assert_eq!(reopened.assignments, expected);
+
+        f.store
+            .save_desktop(desktop(vec![]), &observed(&[]))
+            .unwrap();
+        let closed = f.store.snapshot().0;
+        assert_eq!(references(&closed), HashSet::from([unavailable]));
+        assert_eq!(
+            closed.assignments,
+            HashMap::from([(unavailable, workspace), (ahead, workspace)])
+        );
+
+        f.assign(ahead, None);
+        assert!(!f.store.snapshot().0.assignments.contains_key(&ahead));
         f.store
             .command(f.local, Command::WorkspaceRemove { workspace })
             .unwrap();
-        let reopened = Store::at(f.store.path.clone()).unwrap();
-        let (snapshot, _) = reopened.snapshot();
-        let catalog = &snapshot.catalog;
-        let desktop = &snapshot.desktop;
-        assert!(catalog.workspaces.is_empty());
-        assert!(desktop.tabs.iter().all(|t| t.workspace.is_none()));
+        let removed = f.store.snapshot().0;
+        assert!(removed.catalog.workspaces.is_empty() && removed.assignments.is_empty());
         assert!(f.workspace("Replacement") > workspace);
+    }
+
+    #[test]
+    fn adding_a_workspace_for_a_tab_assigns_it_in_the_same_edit() {
+        let f = Fixture::new();
+        let tab = f.tab(f.remote).reference;
+        let revision = f.store.revision();
+        let CommandOutput::Workspace { workspace } = f
+            .store
+            .command(
+                f.local,
+                Command::WorkspaceAdd {
+                    name: "Project".into(),
+                    directory: None,
+                    directories: BTreeMap::new(),
+                    tab: Some(tab),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("Expected workspace")
+        };
+        assert_eq!(
+            f.store.snapshot().0.assignments,
+            HashMap::from([(tab, workspace)])
+        );
+        assert_eq!(f.store.revision(), revision + 1);
     }
 
     #[test]
     fn loading_stale_client_assignments_repairs_the_view_without_rewriting_the_file() {
         let f = Fixture::new();
         let workspace = f.workspace("Deleted externally");
-        f.store.assign(f.tab(f.remote, Some(workspace))).unwrap();
+        f.store
+            .save_desktop(
+                DesktopState {
+                    tabs: vec![f.tab(f.remote)],
+                    ..DesktopState::default()
+                },
+                &ObservedTabs::new(),
+            )
+            .unwrap();
+        f.assign(f.tab(f.remote).reference, Some(workspace));
         let mut saved: Snapshot = storage::load_at(&f.store.path).unwrap();
         saved.catalog.workspaces.clear();
         saved.desktop.filter = TabFilter::Workspace(workspace);
@@ -566,7 +606,7 @@ mod tests {
         let (snapshot, _) = reopened.snapshot();
         let desktop = &snapshot.desktop;
         assert!(desktop.filter == TabFilter::All);
-        assert!(desktop.tabs[0].workspace.is_none());
+        assert!(snapshot.assignments.is_empty());
         assert_eq!(desktop.tabs[0].reference.daemon, f.remote);
         assert_eq!(std::fs::read(&f.store.path).unwrap(), bytes);
     }
@@ -725,7 +765,7 @@ mod tests {
         // Presentation defaults are private to a window and cannot cause idle save loops.
         let revision = f.store.revision();
         f.store
-            .save_desktop(DesktopState::default(), revision)
+            .save_desktop(DesktopState::default(), &ObservedTabs::new())
             .unwrap();
         assert_eq!(f.store.revision(), revision);
     }

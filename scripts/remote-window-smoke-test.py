@@ -646,16 +646,12 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         local = a.rpc("new", name="Workspace local")
         assert local["daemon"] == identities[0] and local["workspace"] == workspace
         assert tab(identities[0], local["tab"])["panes"][0]["directory"] == str(a.path)
-        delayed = a.rpc("_state")
         a.rpc("filter", value="all")
         added = a.rpc("new", connection="server", name="Workspace remote")
         a.rpc("move", workspace=workspace)
         a.rpc("filter", workspace=workspace)
         assert added["daemon"] == identities[1] and added .get("workspace") is None
         assert tab(identities[1], added["tab"])["workspace"] == workspace
-        a.rpc("_desktop-save", desktop=delayed["desktop"], revision=0)
-        persisted = next(t for t in a.rpc("_state")["desktop"]["tabs"] if t["reference"] == dict(daemon=identities[1], id=added["tab"]))
-        assert persisted["workspace"] == workspace, "A delayed window save removed a newer assignment"
         assert next(t for t in b.rpc("_state")["execution"]["tabs"] if t["id"] == added["tab"]).get("workspace") is None
         assert "catalog" not in b.rpc("_state")
         a.rpc("filter", value="all")
