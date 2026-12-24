@@ -27,10 +27,6 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         AppFixture(dict(desktop_notifications=False), env={"GTK_A11Y": "atspi"}) as local, \
         AppFixture() as server, AppFixture() as secured, AccessibilityFixture(), WaylandInput() as native, \
         tempfile.TemporaryDirectory(prefix="gmux-token-", dir=artifacts) as token_directory:
-    for fixture in (local, server, secured):
-        home = fixture.path / "home"
-        home.mkdir()
-        fixture.env["HOME"] = str(home)
     token = secured.path / "token"
     token.write_text("a" * 64 + "\n")
     server.rpc("connection-edit", connection="local", remote_access=dict(

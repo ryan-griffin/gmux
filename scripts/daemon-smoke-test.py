@@ -244,6 +244,7 @@ with tempfile.TemporaryDirectory(prefix="gmux-execution-") as directory:
                 process = subprocess.Popen([str(cargo_binary("gmux-gtk"))], env=env, stdout=log, stderr=log)
                 wait_for(lambda: (temp / "socket.ui").exists() and rpc("status")["local_clients"])
                 wait_for(lambda: rpc("renderer-info")["gtk"])
+                wait_for(lambda: rpc("list")["tabs"])
                 listed = rpc("list")
                 identity = rpc("_hello")["daemon"]
                 assert listed["daemon"] == identity

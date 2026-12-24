@@ -44,9 +44,7 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
         (artifacts / "remote-only-window-smoke.log").open("w") as log, \
         AppFixture(dict(desktop_notifications=False), env={"GTK_A11Y": "none"}) as receiver, \
         AppFixture() as server, AppFixture() as other:
-    remote_home = server.path / "home"
-    (remote_home / "project").mkdir(parents=True)
-    server.env["HOME"] = str(remote_home)
+    (server.home / "project").mkdir()
     server_process,other_process=(start(fixture,log) for fixture in (server,other))
     original = server.rpc("new", name="Server")
     second = other.rpc("new", name="Other")
@@ -111,7 +109,7 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
     for relative in ("relative", os.fsdecode(b"relative-\xff")):
         assert "absolute" in command(receiver, "new", "--directory", relative, check=False)
     created = command(receiver, "new", "--directory", "~/project")
-    assert next(tab for tab in server.rpc("list")["tabs"] if tab["id"] == created["tab"])["panes"][0]["directory"] == str(remote_home / "project")
+    assert next(tab for tab in server.rpc("list")["tabs"] if tab["id"] == created["tab"])["panes"][0]["directory"] == str(server.home / "project")
     command(receiver, "close-tab", "--connection", "server", "--tab", created["tab"])
     wait_for(lambda: len(receiver.rpc("list")["tabs"]) == 2)
     with scenario("launch options select existing and new windows without a local daemon"):
@@ -149,7 +147,7 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
             assert receiver.rpc("list", window=first)["daemon"] == second["daemon"]
             assert receiver.rpc("list", window=another)["daemon"] == original["daemon"]
             created = wait_for(lambda: next((t for t in server.rpc("list")["tabs"] if t["id"] != original["tab"]), None))
-            assert created["panes"][0]["directory"] == str(remote_home / "project")
+            assert created["panes"][0]["directory"] == str(server.home / "project")
             command(receiver, "close-tab", "--connection", "server", "--tab", created["id"])
             receiver.rpc("detach", window=another)
             wait_for(lambda: len(receiver.rpc("windows")["windows"]) == 1)
@@ -232,7 +230,7 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
     wait_for(lambda:len(receiver.rpc("list")["tabs"])==3)
     assert receiver.rpc("list")["workspaces"][0]["directories"] == definition["directories"]
     created=next(t for t in server.rpc("list")["tabs"] if t["id"]!=original["tab"])
-    assert created["panes"][0]["directory"]==str(remote_home/"project")
+    assert created["panes"][0]["directory"]==str(server.home/"project")
     command(receiver,"close-tab","--connection","renamed","--tab",created["id"])
     wait_for(lambda:len(receiver.rpc("list")["tabs"])==2)
     with scenario("removing an offline connection frees pending directory launch slots"):
