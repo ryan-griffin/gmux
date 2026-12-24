@@ -1,0 +1,59 @@
+Redraw every row when the default foreground or background changes.
+
+Upstream base: 0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec (vt-1.0.0)
+
+--- a/src/terminal/render.zig
++++ b/src/terminal/render.zig
+@@ -996,7 +996,29 @@
+         // The index of top.pin in row_data.
+         const first: usize = above_req - top.above;
+
++        const previous_colors = .{ self.colors.background, self.colors.foreground };
++        bg_fg: {
++            // Background/foreground can be unset initially which would
++            // depend on "default" background/foreground. The expected use
++            // case of Terminal is that the caller set their own configured
++            // defaults on load so this doesn't happen.
++            const bg = t.colors.background.get() orelse break :bg_fg;
++            const fg = t.colors.foreground.get() orelse break :bg_fg;
++            if (t.modes.get(.reverse_colors)) {
++                self.colors.background = fg;
++                self.colors.foreground = bg;
++            } else {
++                self.colors.background = bg;
++                self.colors.foreground = fg;
++            }
++        }
++
+         const redraw = redraw: {
++            // Cells without their own colors are drawn with the defaults.
++            // OSC 10/11 and reverse video change them without touching rows.
++            if (!self.colors.background.eql(previous_colors[0]) or
++                !self.colors.foreground.eql(previous_colors[1])) break :redraw true;
++
+             // If our screen key changed, we need to do a full rebuild
+             // because our render state is viewport-specific.
+             if (t.screens.active_key != self.screen) break :redraw true;
+@@ -1069,22 +1091,6 @@
+         // forces a redraw, so checking redraw is sufficient.
+         if (redraw) self.colors.palette = t.colors.palette.current;
+
+-        bg_fg: {
+-            // Background/foreground can be unset initially which would
+-            // depend on "default" background/foreground. The expected use
+-            // case of Terminal is that the caller set their own configured
+-            // defaults on load so this doesn't happen.
+-            const bg = t.colors.background.get() orelse break :bg_fg;
+-            const fg = t.colors.foreground.get() orelse break :bg_fg;
+-            if (t.modes.get(.reverse_colors)) {
+-                self.colors.background = fg;
+-                self.colors.foreground = bg;
+-            } else {
+-                self.colors.background = bg;
+-                self.colors.foreground = fg;
+-            }
+-        }
+-
+         // Ensure our row length is exactly our height plus requested
+         // overscan, freeing or allocating data as necessary. In
+         // most cases we'll have a perfectly matching size.

@@ -4623,6 +4623,29 @@ mod tests {
     }
 
     #[test]
+    fn default_color_and_reverse_video_changes_update_displayed_cells() {
+        let mut engine = Engine::new().unwrap();
+        let theme = Theme::adwaita(true);
+        engine.write(b"text");
+        engine.snapshot().unwrap();
+        for (change, foreground, background) in [
+            ("\x1b]10;#abcdef\x07", [0xab, 0xcd, 0xef], theme.background),
+            ("\x1b]110\x07", theme.foreground, theme.background),
+            ("\x1b]11;#123456\x07", theme.foreground, [0x12, 0x34, 0x56]),
+            ("\x1b]111\x07", theme.foreground, theme.background),
+            ("\x1b[?5h", theme.background, theme.foreground),
+            ("\x1b[?5l", theme.foreground, theme.background),
+        ] {
+            engine.write(change.as_bytes());
+            engine.snapshot().unwrap();
+            assert_eq!(engine.frame.background, background, "{change:?}");
+            for cell in [&engine.cells[0], engine.cells.last().unwrap()] {
+                assert_eq!((cell.fg, cell.bg), (foreground, background), "{change:?}");
+            }
+        }
+    }
+
+    #[test]
     fn full_reset_restores_the_latest_configured_palette() {
         // Ghostty #14480: RIS must discard OSC 4 overrides, including the
         // extended palette, while retaining the application's defaults.

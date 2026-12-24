@@ -45,6 +45,9 @@ clipped placement footprints and projects them for each viewport. The
 set the pane visibility used by Ghostty's DEC 2033 reports. The
 [zero-width patch](../scripts/patches/ghostty-zero-width-dirty.patch) redraws
 a row when a combining mark joins a cell that was already displayed.
+The
+[default-color patch](../scripts/patches/ghostty-default-colors-dirty.patch)
+redraws every row when the default colors or reverse video change.
 An external
 `GHOSTTY_PREFIX` must provide this exact revision with the integration patches.
 Ghostty implementation types stay inside the C bridge; Rust and frontend clients
