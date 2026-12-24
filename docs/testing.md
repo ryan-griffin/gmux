@@ -14,6 +14,7 @@ bundled integration patches applied:
 - The [Kitty geometry patch](../scripts/patches/ghostty-kitty-geometry.patch) preserves clipped footprints and supports per-viewport placement.
 - The [zero-width patch](../scripts/patches/ghostty-zero-width-dirty.patch) redraws rows whose cells gain combining marks.
 - The [default-color patch](../scripts/patches/ghostty-default-colors-dirty.patch) redraws the viewport when default colors or reverse video change.
+- The [column-mode patch](../scripts/patches/ghostty-column-mode.patch) keeps DECCOLM from changing the grid width.
 
 The bootstrap uses the architecture's baseline CPU target so cached libraries
 remain portable between machines. Ghostty's SIMD dispatch remains enabled.

@@ -1,0 +1,37 @@
+Keep the grid's width when a program sets DECCOLM.
+
+Upstream base: 0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec (vt-1.0.0)
+
+--- a/src/terminal/Terminal.zig
++++ b/src/terminal/Terminal.zig
+@@ -4837,6 +4837,7 @@
+ /// with the window. This will fix the grid at either 80 or 132 columns.
+ /// The rows will continue to be variable.
+ pub fn deccolm(self: *Terminal, alloc: Allocator, mode: DeccolmMode) !void {
++    _ = alloc;
+     // If DEC mode 40 isn't enabled, then this is ignored. We also make
+     // sure that we don't have deccolm set because we want to fully ignore
+     // set mode.
+@@ -4848,14 +4849,14 @@
+     // Enable it
+     self.modes.set(.@"132_column", mode == .@"132_cols");
+ 
+-    // Resize to the requested size
+-    try self.resize(alloc, .{
+-        .cols = switch (mode) {
+-            .@"132_cols" => 132,
+-            .@"80_cols" => 80,
+-        },
+-        .rows = self.rows,
+-    });
++    // The embedder sizes the grid to match its PTY. A resize it granted later
++    // could reflow history into the erased screen, so do not request one.
++    self.scrolling_region = .{
++        .top = 0,
++        .bottom = self.rows - 1,
++        .left = 0,
++        .right = self.cols - 1,
++    };
+ 
+     // Erase our display and move our cursor.
+     self.eraseDisplay(.complete, false);

@@ -47,6 +47,7 @@ When a program requests a grid size with `CSI 8 ; rows ; cols t`, the daemon
 forwards the request to the size owner. GTK can apply it to an unsplit tab in a
 freely resizable window. With no size owner, the daemon resizes the pane's PTY
 and grid directly. A zero dimension keeps its current size.
+DECCOLM clears the screen and resets the margins without changing the pane's width.
 Presentation saves provide defaults for new windows without replacing shared
 layout topology or other live windows' choices.
 
