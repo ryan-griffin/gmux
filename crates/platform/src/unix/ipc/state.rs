@@ -1,4 +1,7 @@
-use super::{Cancellation, outcome::CommittedCreation};
+use super::{
+    Cancellation,
+    outcome::{CommittedCreation, RequestTimeout, receipt_line},
+};
 use std::{
     os::fd::AsRawFd,
     os::unix::net::UnixStream,
@@ -41,8 +44,15 @@ struct RequestStateInner {
     phase: AtomicU8,
     deadline: Instant,
     started: OnceLock<CommittedCreation>,
+    /// Wakes tasks waiting in [`RequestState::created`].
+    recorded: event_listener::Event,
     warning: OnceLock<String>,
-    peer: Option<Weak<UnixStream>>,
+    peer: Option<Peer>,
+}
+pub(super) struct Peer {
+    pub stream: Weak<UnixStream>,
+    /// Send a creation receipt ahead of the final reply.
+    pub receipts: bool,
 }
 
 impl RequestState {
@@ -52,22 +62,21 @@ impl RequestState {
     }
 
     pub fn with_deadline(deadline: Instant) -> Self {
-        Self(Arc::new(RequestStateInner {
-            phase: AtomicU8::new(REQUEST_PENDING),
-            deadline,
-            started: OnceLock::new(),
-            warning: OnceLock::new(),
-            peer: None,
-        }))
+        Self::new(deadline, None)
     }
 
-    pub(super) fn with_peer(deadline: Instant, peer: Weak<UnixStream>) -> Self {
+    pub(super) fn with_peer(deadline: Instant, peer: Peer) -> Self {
+        Self::new(deadline, Some(peer))
+    }
+
+    fn new(deadline: Instant, peer: Option<Peer>) -> Self {
         Self(Arc::new(RequestStateInner {
             phase: AtomicU8::new(REQUEST_PENDING),
             deadline,
             started: OnceLock::new(),
+            recorded: event_listener::Event::new(),
             warning: OnceLock::new(),
-            peer: Some(peer),
+            peer,
         }))
     }
 
@@ -77,10 +86,10 @@ impl RequestState {
 
     /// Return `true` if the peer fully disconnected (normal `SHUT_WR` remains valid).
     pub fn peer_disconnected(&self) -> bool {
-        let Some(weak) = &self.0.peer else {
+        let Some(peer) = &self.0.peer else {
             return false;
         };
-        let Some(stream) = weak.upgrade() else {
+        let Some(stream) = peer.stream.upgrade() else {
             return true;
         };
         let mut pfd = libc::pollfd {
@@ -176,8 +185,17 @@ impl RequestState {
     /// Keep the acknowledgement's warning in case the final reply arrives too late.
     pub fn mark_forwarded_started(&self, warning: Option<&str>) {
         if let Some(warning) = warning {
-            let _ = self.0.warning.set(warning.to_owned());
+            self.record_warning(warning);
         }
+        self.start_forwarded();
+    }
+
+    /// Keep a warning for a caller that is answered before the final reply arrives.
+    pub fn record_warning(&self, warning: &str) {
+        let _ = self.0.warning.set(warning.to_owned());
+    }
+
+    fn start_forwarded(&self) {
         let _ = self.0.phase.compare_exchange(
             REQUEST_FORWARDED,
             REQUEST_STARTED,
@@ -186,9 +204,41 @@ impl RequestState {
         );
     }
 
-    /// Record committed tab/pane IDs learned before completion or timeout.
+    /// Record a live creation and pass its receipt to the caller. The daemon calls
+    /// this when it commits; a forwarder calls it when the daemon's receipt arrives.
     pub fn record_started(&self, ids: CommittedCreation) {
-        let _ = self.0.started.set(ids);
+        if self.0.started.set(ids).is_err() {
+            return;
+        }
+        self.start_forwarded();
+        if let Some(peer) = &self.0.peer
+            && peer.receipts
+            && let Some(stream) = peer.stream.upgrade()
+        {
+            // The first bytes on this socket always fit its send buffer, so this
+            // neither blocks the daemon's owner thread nor writes a partial line.
+            let line = receipt_line(ids);
+            unsafe {
+                libc::send(
+                    stream.as_raw_fd(),
+                    line.as_ptr().cast(),
+                    line.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                );
+            }
+        }
+        self.0.recorded.notify(usize::MAX);
+    }
+
+    /// Wait until the requested creation is live. Never finishes for other requests.
+    pub async fn created(&self) -> CommittedCreation {
+        loop {
+            let recorded = self.0.recorded.listen();
+            if let Some(ids) = self.started_ids() {
+                return ids;
+            }
+            recorded.await;
+        }
     }
 
     pub fn started_ids(&self) -> Option<CommittedCreation> {
@@ -209,6 +259,24 @@ impl RequestState {
 
     pub(super) fn remaining(&self) -> Duration {
         self.0.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// Expire a request that was not sent or started. Returns `true` if it never will be,
+    /// including when it had already expired.
+    pub fn withdraw(&self) -> bool {
+        self.cancel_if_pending() || self.is_expired_phase()
+    }
+
+    /// Stop waiting for this request and report what is known about it.
+    pub fn abandon(&self) -> RequestTimeout {
+        if self.withdraw() {
+            return RequestTimeout::not_started_with("Request canceled");
+        }
+        let created = self.started_ids();
+        if created.is_none() && self.is_started() {
+            return RequestTimeout::started(None);
+        }
+        RequestTimeout::disconnected(created, "the client stopped waiting for its reply")
     }
 
     /// Return `true` if cancellation won the race with the handler and forwarder.

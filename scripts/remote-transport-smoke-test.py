@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check direct dispatch, pipelined ordering, cancellation, and shared admission."""
 from contextlib import ExitStack, closing
+import fcntl
 import json
 from pathlib import Path
 import socket
@@ -20,10 +21,10 @@ with AppFixture(prefix='gmux-direct-transport-') as fixture:
     identity = fixture.rpc('_hello')['daemon']
     host, port = address.rsplit(':', 1)
 
-    def connect(channel='control', suffix=b''):
+    def connect(channel='control', suffix=b'', **options):
         peer = socket.create_connection((host, int(port)), 3)
         peer.settimeout(3)
-        peer.sendall((json.dumps(dict(version=PROTOCOL_VERSION, channel=channel, daemon=identity))+'\n').encode()+suffix)
+        peer.sendall((json.dumps(dict(version=PROTOCOL_VERSION, channel=channel, daemon=identity, **options))+'\n').encode()+suffix)
         reader = peer.makefile('rb')
         assert json.loads(reader.readline())['daemon'] == identity
         return peer, reader
@@ -54,6 +55,20 @@ with AppFixture(prefix='gmux-direct-transport-') as fixture:
         finally:
             for path in paths:
                 Path(str(path)+'.hidden').rename(path)
+
+    with scenario('creation receipts arrive before a blocked save'):
+        with (fixture.config / '.execution.json.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            peer, reader = connect(suffix=b'{"method":"new"}\n{"method":"state"}\n', receipts=True)
+            receipt = json.loads(reader.readline())['receipt']
+            assert receipt['daemon'] == identity
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            created, state = json.loads(reader.readline()), json.loads(reader.readline())
+        assert {key: created['result'][key] for key in ('tab', 'pane')} == {key: receipt[key] for key in ('tab', 'pane')}
+        assert state['revision'] == created['revision']
+        reader.close()
+        peer.close()
+        fixture.rpc('close', pane=receipt['pane'])
 
     with scenario('pipelined stream commands survive handshake read-ahead and write half-close'):
         count = 73  # Cross several eight-command owner visits.

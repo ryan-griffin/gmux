@@ -1,6 +1,8 @@
 //! Outgoing authenticated TCP connections on the shared client executor.
 use crate::{io, runtime};
-use gmux_platform::unix::ipc::Cancellation;
+use gmux_platform::unix::ipc::{
+    Cancellation, CommittedCreation, RequestState, RequestTimeout, parse_receipt,
+};
 use gmux_protocol::network::*;
 use gmux_protocol::{
     control::{ExecutionReply, ExecutionRequest},
@@ -126,6 +128,7 @@ async fn authenticate(
         stream,
         &Handshake {
             version: transport::VERSION,
+            receipts: matches!(channel, Channel::Control),
             channel,
             token: credentials.token.clone(),
             daemon: expected,
@@ -240,7 +243,9 @@ async fn call_async(
 ) -> anyhow::Result<ExecutionReply> {
     let deadline = Instant::now() + CONTROL_TIMEOUT;
     let mut client = Client::connect_async(address, credentials, expected, deadline).await?;
-    client.call_async(request, deadline, deadline).await
+    client
+        .call_async(request, deadline, &RequestState::with_deadline(deadline))
+        .await
 }
 
 pub struct Client {
@@ -303,22 +308,34 @@ impl Client {
         request: &ExecutionRequest,
         deadline: Instant,
     ) -> anyhow::Result<ExecutionReply> {
-        runtime::block_on(self.call_async(request, deadline, deadline))
+        runtime::block_on(self.call_async(
+            request,
+            deadline,
+            &RequestState::with_deadline(deadline),
+        ))
     }
-    /// Finish sending before `send_deadline`, then wait for the reply until `deadline`.
+    /// Finish sending before the state's deadline, then wait for the reply until
+    /// `deadline`, for at most `TIMEOUT` overall. A creation's receipt is recorded in
+    /// `state` as soon as it arrives, and identifies the creation if its reply is lost.
     pub(crate) async fn call_async(
         &mut self,
         request: &ExecutionRequest,
-        send_deadline: Instant,
         deadline: Instant,
+        state: &RequestState,
     ) -> anyhow::Result<ExecutionReply> {
         runtime::deadline(deadline.min(Instant::now() + TIMEOUT), async {
             runtime::deadline(
-                send_deadline,
+                state.deadline(),
                 io::write_json(self.reader.get_mut(), request),
             )
             .await?;
-            let bytes = io::read_json_bytes(&mut self.reader, MAX_REPLY).await?;
+            let bytes = loop {
+                let bytes = io::read_json_bytes(&mut self.reader, MAX_REPLY).await?;
+                match parse_receipt(&bytes)? {
+                    Some(created) => state.record_started(created),
+                    None => break bytes,
+                }
+            };
             let reply = request.decode_reply_from(&bytes, Some(self.daemon))?;
             if matches!(request, ExecutionRequest::Stop) {
                 let mut trailing = [0; 1];
@@ -330,8 +347,28 @@ impl Client {
             Ok(reply)
         })
         .await
+        .map_err(|error| match state.started_ids() {
+            Some(created) => lost_reply(error, Some(created)),
+            None => error,
+        })
     }
 }
+
+/// Report what is known about a request that lost its TCP reply.
+pub(crate) fn lost_reply(
+    error: anyhow::Error,
+    created: Option<CommittedCreation>,
+) -> anyhow::Error {
+    let timeout = error.downcast_ref::<std::io::Error>().and_then(|io| {
+        if io.kind() == std::io::ErrorKind::TimedOut {
+            Some(RequestTimeout::timed_out(created))
+        } else {
+            RequestTimeout::from_disconnect(io, created)
+        }
+    });
+    timeout.map_or(error, Into::into)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,8 +4,9 @@ mod state;
 pub use deadline::encode_request;
 pub use outcome::{
     CommittedCreation, RequestTimeout, TimeoutOutcome, decode_response, error_response,
-    parse_response,
+    parse_receipt, parse_response, receipt_line,
 };
+use state::Peer;
 pub use state::{RequestContext, RequestState};
 
 use serde_json::Value;
@@ -370,15 +371,17 @@ fn write_all_with_deadline(
     Ok(())
 }
 
-/// Read one newline-terminated reply of at most `limit` bytes from a nonblocking Unix stream.
-/// Any bytes received after the terminating newline in the same read are discarded.
-fn read_line_with_deadline(
+/// Read a creation's optional receipt and the final newline-terminated reply of at most
+/// `limit` bytes from a nonblocking Unix stream. A receipt identifies the creation in any
+/// later timeout or disconnect. Bytes after the final reply are discarded.
+fn read_reply_with_deadline(
     stream: &mut UnixStream,
     limit: usize,
     deadline: Instant,
     cancellation: Option<&Cancellation>,
 ) -> anyhow::Result<Vec<u8>> {
     use std::io::Read;
+    let mut created = None;
     let mut response = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -386,7 +389,7 @@ fn read_line_with_deadline(
             c.check()?;
         }
         if Instant::now() >= deadline {
-            return Err(RequestTimeout::unknown().into());
+            return Err(RequestTimeout::timed_out(created).into());
         }
         let avail = (limit.saturating_add(1) - response.len()).min(buf.len());
         match stream.read(&mut buf[..avail]) {
@@ -399,13 +402,19 @@ fn read_line_with_deadline(
                 } else {
                     "the connection closed before completing the reply"
                 };
-                return Err(RequestTimeout::disconnected(None, detail).into());
+                return Err(RequestTimeout::disconnected(created, detail).into());
             }
             Ok(read) => {
-                let chunk = &buf[..read];
-                if let Some(end) = chunk.iter().position(|&b| b == b'\n') {
+                let mut chunk = &buf[..read];
+                while let Some(end) = chunk.iter().position(|&b| b == b'\n') {
                     response.extend_from_slice(&chunk[..=end]);
-                    break;
+                    anyhow::ensure!(response.len() <= limit, "Invalid or oversized reply");
+                    let Some(ids) = parse_receipt(&response)? else {
+                        return Ok(response);
+                    };
+                    created = Some(ids);
+                    response.clear();
+                    chunk = &chunk[end + 1..];
                 }
                 response.extend_from_slice(chunk);
                 anyhow::ensure!(response.len() <= limit, "Invalid or oversized reply");
@@ -417,23 +426,18 @@ fn read_line_with_deadline(
                     libc::POLLIN,
                     deadline,
                     cancellation,
-                    RequestTimeout::unknown,
+                    || RequestTimeout::timed_out(created),
                 )?;
             }
             Err(error) => {
                 if let Some(c) = cancellation {
                     c.check()?;
                 }
-                return Err(RequestTimeout::from_disconnect(&error, None)
+                return Err(RequestTimeout::from_disconnect(&error, created)
                     .map_or_else(|| anyhow::Error::from(error), Into::into));
             }
         }
     }
-    anyhow::ensure!(
-        response.len() <= limit && response.last() == Some(&b'\n'),
-        "Invalid or oversized reply"
-    );
-    Ok(response)
 }
 
 pub struct SocketCleanup {
@@ -653,7 +657,11 @@ impl Server {
                                 let (reply, response) = mpsc::sync_channel(1);
                                 let state = RequestState::with_peer(
                                     start_deadline,
-                                    Arc::downgrade(&stream),
+                                    Peer {
+                                        stream: Arc::downgrade(&stream),
+                                        // Clients that send a deadline also read receipts.
+                                        receipts: deadline::has_deadline(&line),
+                                    },
                                 );
                                 if state.is_disconnected_or_expired() {
                                     RequestTimeout::not_started().to_json()
@@ -826,7 +834,7 @@ fn call_on(
         let bytes = encode_request(&request, Some(start_deadline))?;
         write_all_with_deadline(&mut stream, &bytes, write_deadline, cancellation)?;
         let response =
-            read_line_with_deadline(&mut stream, MAX_REPLY_BYTES, read_deadline, cancellation)?;
+            read_reply_with_deadline(&mut stream, MAX_REPLY_BYTES, read_deadline, cancellation)?;
         parse_response(&response)
     })();
     if let Some(cancellation) = cancellation {
@@ -1147,7 +1155,7 @@ mod tests {
             peer.write_all(b"lo\n").unwrap();
         });
         assert_eq!(
-            read_line_with_deadline(
+            read_reply_with_deadline(
                 &mut client,
                 64,
                 Instant::now() + Duration::from_secs(2),
@@ -1173,7 +1181,7 @@ mod tests {
                 }
             }
         });
-        let err = read_line_with_deadline(&mut client, 64, deadline, None).unwrap_err();
+        let err = read_reply_with_deadline(&mut client, 64, deadline, None).unwrap_err();
         drop(client);
         assert_eq!(
             err.downcast_ref::<RequestTimeout>().unwrap().outcome,
@@ -1188,7 +1196,7 @@ mod tests {
         client.set_nonblocking(true).unwrap();
         peer.write_all(&exact).unwrap();
         assert_eq!(
-            read_line_with_deadline(
+            read_reply_with_deadline(
                 &mut client,
                 1024,
                 Instant::now() + Duration::from_secs(1),
@@ -1204,7 +1212,7 @@ mod tests {
             let (mut client, mut peer) = UnixStream::pair().unwrap();
             client.set_nonblocking(true).unwrap();
             peer.write_all(&oversized).unwrap();
-            let err = read_line_with_deadline(
+            let err = read_reply_with_deadline(
                 &mut client,
                 1024,
                 Instant::now() + Duration::from_secs(1),
@@ -1228,7 +1236,7 @@ mod tests {
                 peer.write_all(bytes).unwrap();
             }
             drop(peer);
-            let err = read_line_with_deadline(
+            let err = read_reply_with_deadline(
                 &mut client,
                 1024,
                 Instant::now() + Duration::from_secs(1),
@@ -1239,6 +1247,55 @@ mod tests {
             assert_eq!(timeout.outcome, TimeoutOutcome::Unknown);
             assert!(timeout.message.contains(detail));
             assert!(timeout.message.contains("check state before retrying"));
+        }
+    }
+
+    #[test]
+    fn receipts_reach_only_clients_that_send_deadlines_and_identify_lost_replies() {
+        let path = std::env::temp_dir().join(format!(
+            "gmux-receipt-{}.sock",
+            crate::unix::identity::daemon_id().unwrap()
+        ));
+        let server = Server::start_at(path.clone(), Wake::new().unwrap()).unwrap();
+        let ids = CommittedCreation {
+            daemon: crate::unix::identity::daemon_id().unwrap(),
+            tab: 3,
+            pane: 4,
+        };
+        let request = serde_json::json!({"method": "new"});
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for (deadline, expected) in [(None, 1), (Some(deadline), 2)] {
+            let mut stream = test_connect(&path);
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .write_all(&encode_request(&request, deadline).unwrap())
+                .unwrap();
+            let pending = server
+                .receiver
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            assert!(pending.state.begin());
+            pending.state.record_started(ids);
+            pending.reply.send(serde_json::json!({"tab": 3})).unwrap();
+            let lines: Vec<_> = BufReader::new(stream).lines().map(Result::unwrap).collect();
+            assert_eq!(lines.len(), expected, "{lines:?}");
+            assert_eq!(lines.last().unwrap(), r#"{"tab":3}"#);
+        }
+
+        // The daemon commits the tab, then stops responding.
+        let (mut client, mut daemon) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        daemon.write_all(&receipt_line(ids)).unwrap();
+        for closed in [false, true] {
+            if closed {
+                daemon.write_all(&receipt_line(ids)).unwrap();
+                daemon.shutdown(std::net::Shutdown::Both).unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_millis(30);
+            let error = read_reply_with_deadline(&mut client, 1024, deadline, None).unwrap_err();
+            let error = error.downcast_ref::<RequestTimeout>().unwrap();
+            assert_eq!(error.outcome, TimeoutOutcome::Started);
+            assert_eq!(error.created, Some(ids));
         }
     }
 
@@ -1459,7 +1516,10 @@ mod tests {
             pane: 8,
         };
         forwarded.record_started(ids);
-        let reply = wait_for_reply(&rx, &forwarded, far_completion, &wake);
+        // The receipt lets the caller wait for the reply until the completion cap.
+        let completion = Instant::now() + Duration::from_millis(30);
+        let reply = wait_for_reply(&rx, &forwarded, completion, &wake);
+        assert!(Instant::now() >= completion);
         assert_eq!(reply["outcome"], "started");
         assert_eq!(reply["daemon"], serde_json::json!(ids.daemon));
         assert_eq!(reply["tab"], 7);
@@ -1483,24 +1543,27 @@ mod tests {
         assert!(pending.is_expired_phase());
     }
 
+    fn peer_of(server: &Arc<UnixStream>) -> Peer {
+        Peer {
+            stream: Arc::downgrade(server),
+            receipts: false,
+        }
+    }
+
     #[test]
     fn peer_close_cancels_unclaimed_request_while_allowing_shut_wr() {
         let (server, peer) = UnixStream::pair().unwrap();
         let server = Arc::new(server);
-        let state = RequestState::with_peer(
-            Instant::now() + Duration::from_secs(1),
-            Arc::downgrade(&server),
-        );
+        let state =
+            RequestState::with_peer(Instant::now() + Duration::from_secs(1), peer_of(&server));
         peer.shutdown(std::net::Shutdown::Write).unwrap();
         assert!(!state.peer_disconnected());
         assert!(state.begin());
 
         let (server, peer) = UnixStream::pair().unwrap();
         let server = Arc::new(server);
-        let state = RequestState::with_peer(
-            Instant::now() + Duration::from_secs(1),
-            Arc::downgrade(&server),
-        );
+        let state =
+            RequestState::with_peer(Instant::now() + Duration::from_secs(1), peer_of(&server));
         drop(peer);
         assert!(state.peer_disconnected());
         assert!(!state.begin());
@@ -1508,10 +1571,8 @@ mod tests {
 
         let (server, _peer) = UnixStream::pair().unwrap();
         let server = Arc::new(server);
-        let state = RequestState::with_peer(
-            Instant::now() + Duration::from_secs(1),
-            Arc::downgrade(&server),
-        );
+        let state =
+            RequestState::with_peer(Instant::now() + Duration::from_secs(1), peer_of(&server));
         drop(server);
         assert!(state.peer_disconnected());
         assert!(!state.begin());

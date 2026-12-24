@@ -1,7 +1,7 @@
 //! Bounded async Unix control-socket transport.
 use gmux_platform::unix::ipc::{
     MAX_REPLY_BYTES, REQUEST_TIMEOUT, RESPONSE_TIMEOUT, RequestState, RequestTimeout,
-    connect_unix_attempt, encode_request,
+    connect_unix_attempt, encode_request, parse_receipt,
 };
 use std::{
     path::Path,
@@ -78,39 +78,54 @@ async fn write_request(
     }
 }
 
-async fn read_reply_line(
+/// Read the final reply, recording a creation's receipt in `state` as soon as it arrives.
+async fn read_reply(
     stream: &mut tokio::net::UnixStream,
     limit: usize,
     read_deadline: Instant,
+    state: &RequestState,
 ) -> anyhow::Result<Vec<u8>> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-    let reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream);
     let mut bytes = Vec::new();
-    let result = tokio::time::timeout_at(
-        read_deadline.into(),
-        reader.take(limit as u64 + 1).read_until(b'\n', &mut bytes),
-    )
-    .await;
-    match result {
-        Err(_) => Err(RequestTimeout::unknown().into()),
-        Ok(Ok(0)) => Err(RequestTimeout::disconnected(
-            None,
-            "the connection closed before receiving a reply",
+    loop {
+        let result = tokio::time::timeout_at(
+            read_deadline.into(),
+            (&mut reader)
+                .take(limit as u64 + 1)
+                .read_until(b'\n', &mut bytes),
         )
-        .into()),
-        Ok(Ok(_)) => {
-            anyhow::ensure!(bytes.len() <= limit, "Invalid or oversized reply");
-            if bytes.last() != Some(&b'\n') {
+        .await;
+        let created = state.started_ids();
+        match result {
+            Err(_) => return Err(RequestTimeout::timed_out(created).into()),
+            Ok(Ok(0)) => {
                 return Err(RequestTimeout::disconnected(
-                    None,
-                    "the connection closed before completing the reply",
+                    created,
+                    "the connection closed before receiving a reply",
                 )
                 .into());
             }
-            Ok(bytes)
+            Ok(Ok(_)) => {
+                anyhow::ensure!(bytes.len() <= limit, "Invalid or oversized reply");
+                if bytes.last() != Some(&b'\n') {
+                    return Err(RequestTimeout::disconnected(
+                        created,
+                        "the connection closed before completing the reply",
+                    )
+                    .into());
+                }
+                match parse_receipt(&bytes)? {
+                    Some(created) => state.record_started(created),
+                    None => return Ok(bytes),
+                }
+                bytes.clear();
+            }
+            Ok(Err(error)) => {
+                return Err(RequestTimeout::from_disconnect(&error, created)
+                    .map_or_else(|| anyhow::Error::from(error), Into::into));
+            }
         }
-        Ok(Err(error)) => Err(RequestTimeout::from_disconnect(&error, None)
-            .map_or_else(|| anyhow::Error::from(error), Into::into)),
     }
 }
 
@@ -154,7 +169,7 @@ pub(super) async fn exchange_bytes_with_state(
         return Err(RequestTimeout::not_started().into());
     }
     write_request(&mut stream, &bytes, write_deadline).await?;
-    read_reply_line(&mut stream, MAX_REPLY_BYTES, read_deadline)
+    read_reply(&mut stream, MAX_REPLY_BYTES, read_deadline, state)
         .await
         .map(Some)
 }
@@ -163,7 +178,7 @@ pub(super) async fn exchange_bytes_with_state(
 mod tests {
     use super::*;
     use crate::runtime;
-    use gmux_platform::unix::ipc::{Server, TimeoutOutcome, Wake};
+    use gmux_platform::unix::ipc::{CommittedCreation, Server, TimeoutOutcome, Wake, receipt_line};
     use std::{
         io::{BufRead, BufReader, Write},
         os::{
@@ -491,9 +506,14 @@ mod tests {
             let (mut client, mut peer) = async_pair();
             peer.write_all(&exact).unwrap();
             assert_eq!(
-                read_reply_line(&mut client, 64, Instant::now() + Duration::from_secs(1))
-                    .await
-                    .unwrap(),
+                read_reply(
+                    &mut client,
+                    64,
+                    Instant::now() + Duration::from_secs(1),
+                    &RequestState::originating()
+                )
+                .await
+                .unwrap(),
                 exact
             );
 
@@ -502,10 +522,15 @@ mod tests {
             let (mut client, mut peer) = async_pair();
             peer.write_all(&over).unwrap();
             assert_eq!(
-                read_reply_line(&mut client, 64, Instant::now() + Duration::from_secs(1))
-                    .await
-                    .unwrap_err()
-                    .to_string(),
+                read_reply(
+                    &mut client,
+                    64,
+                    Instant::now() + Duration::from_secs(1),
+                    &RequestState::originating()
+                )
+                .await
+                .unwrap_err()
+                .to_string(),
                 "Invalid or oversized reply"
             );
 
@@ -513,25 +538,61 @@ mod tests {
             peer.write_all(b"{\"partial\":").unwrap();
             drop(peer);
             assert_eq!(
-                read_reply_line(&mut client, 64, Instant::now() + Duration::from_secs(1))
-                    .await
-                    .unwrap_err()
-                    .downcast_ref::<RequestTimeout>()
-                    .unwrap()
-                    .outcome,
+                read_reply(
+                    &mut client,
+                    64,
+                    Instant::now() + Duration::from_secs(1),
+                    &RequestState::originating()
+                )
+                .await
+                .unwrap_err()
+                .downcast_ref::<RequestTimeout>()
+                .unwrap()
+                .outcome,
                 TimeoutOutcome::Unknown
             );
 
             let (mut client, _peer) = async_pair();
             assert_eq!(
-                read_reply_line(&mut client, 64, Instant::now() + Duration::from_millis(60))
-                    .await
-                    .unwrap_err()
-                    .downcast_ref::<RequestTimeout>()
-                    .unwrap()
-                    .outcome,
+                read_reply(
+                    &mut client,
+                    64,
+                    Instant::now() + Duration::from_millis(60),
+                    &RequestState::originating()
+                )
+                .await
+                .unwrap_err()
+                .downcast_ref::<RequestTimeout>()
+                .unwrap()
+                .outcome,
                 TimeoutOutcome::Unknown
             );
+
+            // A receipt identifies the creation when its final reply never arrives.
+            let ids = CommittedCreation {
+                daemon: gmux_protocol::model::DaemonId::from_bytes([1; 16]),
+                tab: 3,
+                pane: 4,
+            };
+            for (reply, closed) in [("", false), ("{\"partial\":", true), ("{}\n", true)] {
+                let state = RequestState::originating();
+                let (mut client, mut peer) = async_pair();
+                peer.write_all(&receipt_line(ids)).unwrap();
+                peer.write_all(reply.as_bytes()).unwrap();
+                let peer = (!closed).then_some(peer);
+                let deadline = Instant::now() + Duration::from_millis(60);
+                let result = read_reply(&mut client, 256, deadline, &state).await;
+                assert_eq!(state.started_ids(), Some(ids));
+                if reply.ends_with('\n') {
+                    assert_eq!(result.unwrap(), reply.as_bytes());
+                } else {
+                    let error = result.unwrap_err();
+                    let error = error.downcast_ref::<RequestTimeout>().unwrap();
+                    assert_eq!(error.outcome, TimeoutOutcome::Started);
+                    assert_eq!(error.created, Some(ids));
+                }
+                drop(peer);
+            }
         });
     }
 }

@@ -2,7 +2,8 @@
 mod unix;
 use crate::{io, runtime};
 use gmux_platform::unix::ipc::{
-    Cancellation, RequestContext, RequestTimeout, Wake, companion_path, socket_path,
+    Cancellation, CommittedCreation, RequestContext, RequestState, RequestTimeout, Wake,
+    companion_path, socket_path,
 };
 use gmux_protocol::control::{ExecutionReply, ExecutionRequest, StopReply};
 use serde_json::Value;
@@ -202,12 +203,14 @@ impl Endpoint {
                 let deadline = Instant::now() + gmux_protocol::network::CONTROL_TIMEOUT;
                 let mut client =
                     connect_tcp(address, credentials, *daemon, deadline, context).await?;
+                let state = context
+                    .state
+                    .clone()
+                    .unwrap_or_else(|| RequestState::with_deadline(deadline));
+                let reply = client.call_async(request, deadline, &state).await;
                 match &context.state {
-                    Some(state) => client
-                        .call_async(request, state.deadline(), deadline)
-                        .await
-                        .map_err(forwarded_tcp_error),
-                    None => client.call_async(request, deadline, deadline).await,
+                    Some(_) => reply.map_err(|error| crate::network::lost_reply(error, None)),
+                    None => reply,
                 }
             }
             Self::Saved { name, daemon } => {
@@ -266,11 +269,62 @@ impl Endpoint {
         request: gmux_protocol::control::Request,
         context: &RequestContext,
     ) -> anyhow::Result<ExecutionReply> {
-        runtime::cancellable(
-            context.cancellation.as_ref(),
-            self.execute_control_request_inner(request, context),
-        )
-        .await
+        let reply = self.execute_control_request_inner(request, context);
+        match &context.state {
+            Some(state) => reply_or_abandon(context.cancellation.as_ref(), state, reply).await,
+            None => runtime::cancellable(context.cancellation.as_ref(), reply).await,
+        }
+    }
+    /// Create a tab or pane and run `on_created` as soon as it is live.
+    /// Its result does not wait for the daemon's save, and is returned even when the
+    /// reply never arrives. Canceling a request that was already sent waits briefly for
+    /// its receipt, because the daemon may still create the tab.
+    pub async fn create_async<F: Future>(
+        &self,
+        request: gmux_protocol::control::Request,
+        context: &RequestContext,
+        on_created: impl FnOnce(CommittedCreation) -> F,
+    ) -> anyhow::Result<(anyhow::Result<ExecutionReply>, F::Output)> {
+        let state = context
+            .state
+            .clone()
+            .unwrap_or_else(RequestState::originating);
+        // Polling the exchange can send the request at once.
+        if let Some(cancellation) = &context.cancellation
+            && cancellation.check().is_err()
+        {
+            return Err(state.abandon().into());
+        }
+        let exchange = RequestContext {
+            cancellation: None,
+            state: Some(state.clone()),
+        };
+        let mut reply = std::pin::pin!(self.execute_control_request_inner(request, &exchange));
+        let abandoned = async {
+            match &context.cancellation {
+                Some(cancellation) => cancellation.cancelled().await,
+                None => std::future::pending().await,
+            }
+            if !state.withdraw() {
+                tokio::time::sleep(gmux_protocol::network::TIMEOUT).await;
+            }
+        };
+        let early = tokio::select! {
+            biased;
+            reply = &mut reply => Some(reply),
+            _ = state.created() => None,
+            _ = abandoned => return Err(state.abandon().into()),
+        };
+        let Some(created) = state.started_ids() else {
+            early.expect("Nothing was created without a reply")?;
+            anyhow::bail!("The daemon did not identify what it created");
+        };
+        let result = on_created(created).await;
+        let reply = match early {
+            Some(reply) => reply,
+            None => reply_or_abandon(context.cancellation.as_ref(), &state, reply).await,
+        };
+        Ok((reply, result))
     }
     async fn execute_control_request_inner(
         &self,
@@ -479,6 +533,22 @@ fn command_outcome(
     }
 }
 
+/// Wait for a reply until canceled, then report whether the request may have run.
+async fn reply_or_abandon<T>(
+    cancellation: Option<&Cancellation>,
+    state: &RequestState,
+    reply: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let Some(cancellation) = cancellation else {
+        return reply.await;
+    };
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(state.abandon().into()),
+        reply = reply => reply,
+    }
+}
+
 /// Connect for a TCP request. One that GTK forwards for a local caller can still
 /// expire or be canceled until the connection is ready to send it.
 async fn connect_tcp(
@@ -503,18 +573,6 @@ async fn connect_tcp(
         return Err(RequestTimeout::not_started().into());
     }
     Ok(client)
-}
-
-/// Report an uncertain outcome when a forwarded request loses its TCP reply.
-fn forwarded_tcp_error(error: anyhow::Error) -> anyhow::Error {
-    let timeout = error.downcast_ref::<std::io::Error>().and_then(|io| {
-        if io.kind() == std::io::ErrorKind::TimedOut {
-            Some(RequestTimeout::unknown())
-        } else {
-            RequestTimeout::from_disconnect(io, None)
-        }
-    });
-    timeout.map_or(error, Into::into)
 }
 
 #[derive(serde::Serialize)]

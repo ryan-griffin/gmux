@@ -78,11 +78,6 @@ pub struct Connections {
     frame_interval: Duration,
     status_changed: bool,
 }
-pub struct Route {
-    pub request: RoutedRequest,
-    /// Workspace to assign after creating a tab.
-    pub workspace: Option<u64>,
-}
 impl Connections {
     pub fn new(
         wake: gmux_platform::unix::ipc::Wake,
@@ -455,6 +450,10 @@ impl Connections {
             .origins
             .get_mut(&daemon)
             .ok_or_else(|| anyhow::anyhow!("Unknown daemon"))?;
+        // A new tab absent from this topology has already closed.
+        if let CommandOutput::New { pane, .. } = &result.output {
+            origin.observed_id = origin.observed_id.max(pane.id);
+        }
         if reply.revision >= origin.revision {
             origin.machine.machine_kind = reply.machine_kind;
             origin.home_directory = Some(reply.home_directory);
@@ -872,6 +871,7 @@ impl Connections {
                 RoutedRequest::Execution {
                     target: self.target(daemon)?,
                     request,
+                    workspace: None,
                 }
             }
         })
@@ -955,7 +955,7 @@ impl Connections {
         &self,
         mut command: Command,
         destination: Option<DaemonId>,
-    ) -> anyhow::Result<Route> {
+    ) -> anyhow::Result<RoutedRequest> {
         let mut daemon = destination;
         command.resolve_directory(daemon.is_some() && daemon == self.local)?;
         let mut assigned = None;
@@ -999,6 +999,7 @@ impl Connections {
                 request: execution::Request::Internal(execution::InternalRequest::Command {
                     command: command.map_ids(&mut |pane| Ok(pane.id), &mut |tab| Ok(tab.id))?,
                 }),
+                workspace: assigned,
             },
             Err(command) => RoutedRequest::Organization(command),
         };
@@ -1008,10 +1009,7 @@ impl Connections {
                 "Connection is disconnected or connecting. Wait for reconnection or check Manage Connections before creating a tab or pane"
             );
         }
-        Ok(Route {
-            request,
-            workspace: assigned,
-        })
+        Ok(request)
     }
 }
 

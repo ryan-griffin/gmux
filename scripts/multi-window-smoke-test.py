@@ -109,15 +109,16 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
             try:
                 earlier = pool.submit(fixture.rpc, "new", window=first, name="Earlier creation", workspace=workspace)
                 wait_for(lambda: any(t["name"] == "Earlier creation" for t in state(second)["tabs"]))
+                wait_for(lambda: "Earlier creation" in (fixture.config / "execution.json").read_text())
                 fcntl.flock(execution, fcntl.LOCK_EX)
                 try:
                     latest = pool.submit(fixture.rpc, "new", window=first, name="Latest creation", workspace=workspace)
+                    fcntl.flock(desktop, fcntl.LOCK_UN)
+                    first_created = earlier.result(timeout=12)
                     # The daemon has accepted the second command, but its reply
                     # cannot complete until this execution save is released.
                     wait_for(lambda: any(t["name"] == "Latest creation"
                                          for t in fixture.rpc("list", client=False)["tabs"]))
-                    fcntl.flock(desktop, fcntl.LOCK_UN)
-                    first_created = earlier.result(timeout=12)
                     assert not latest.done(), "The latest creation did not wait for its execution save"
                     assert_stays(lambda: [t["id"] for t in state(first)["tabs"]] == [tab]
                                  and state(first)["active_tab"] == tab, .2,
@@ -153,21 +154,23 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
         fixture.rpc("close-tab", window=first, tab=created["tab"])
         wait_for(lambda: len(state(second)["tabs"]) == 1)
 
-    with scenario("a failed presentation save releases a successfully created execution"):
+    with scenario("a failed workspace save still reports the created tab"):
         desktop_path = fixture.config / "clients/gtk/state.json"
         saved = desktop_path.read_bytes()
         with lock_path.open("w") as lock, ThreadPoolExecutor(max_workers=1) as pool:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
                 pending = pool.submit(fixture.rpc, "new", window=first, name="Unsaved insertion",
-                                      workspace=workspace, check=False)
+                                      workspace=workspace)
                 observed = wait_for(lambda: next((t for t in state(second)["tabs"]
                                                  if t["name"] == "Unsaved insertion"), None))
                 desktop_path.write_text("invalid JSON")
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
             try:
-                assert "error" in pending.result(timeout=12)
+                created = pending.result(timeout=12)
+                assert created["tab"] == observed["id"] and created["workspace"] is None, created
+                assert "Could not add the tab to its workspace" in created["warning"], created
                 wait_for(lambda: any(t["id"] == observed["id"] for t in state(first)["tabs"]))
             finally:
                 desktop_path.write_bytes(saved)
@@ -329,6 +332,23 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
             fixture.rpc("workspace-remove", workspace=identifier)
         for window in (first, second):
             wait_for(lambda: len(state(window)["tabs"]) == 2)
+
+    with scenario("closing a window keeps the workspace of the tab it is creating"):
+        workspace = fixture.rpc("workspace-add", name="Closing")["workspace"]
+        closing = fixture.rpc("new-window")["window"]
+        wait_for(lambda: fixture.rpc("status")["local_clients"] == 3)
+        with (fixture.config / ".execution.json.lock").open("a") as lock, ThreadPoolExecutor(max_workers=1) as pool:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            pending = pool.submit(fixture.rpc, "new", window=closing, name="Closing", workspace=workspace, check=False)
+            wait_for(lambda: any(t["name"] == "Closing" for t in fixture.rpc("list", client=False)["tabs"]))
+            fixture.rpc("detach", window=closing)
+            # The daemon's save is still blocked, but the caller and workspace know the tab.
+            created = pending.result(timeout=2)
+            assert created["outcome"] == "started", created
+            wait_for(lambda: any(t["id"] == created["tab"] and t["workspace"] == workspace
+                                 for t in state(second)["tabs"]))
+        fixture.rpc("close-tab", window=second, tab=created["tab"])
+        fixture.rpc("workspace-remove", workspace=workspace)
 
     with scenario("closing a window with a blocked state save keeps other windows responsive"):
         closing = fixture.rpc("new-window")["window"]

@@ -339,12 +339,12 @@ to CLI/RPC boundaries. Configuration replies and status diagnostics remain dynam
 
 `client/window.rs` owns window command coordination without GTK dependencies.
 Its event methods accept routed commands, projected replies, shared snapshots,
-navigation, pane exits, selection restoration, and closure. It returns assignment
-requests and completed presentation updates. Pending commands retain their phase,
-qualified creation destination, and focus serial, without copying the window's
-tabs. Explicit navigation and newer creations invalidate older reveals. Per-daemon
-creation counts defer stream-announced rows until assignment finishes; observed
-exits cover every outstanding reply, including panes not yet attached.
+navigation, pane exits, selection restoration, and closure. It returns completed
+presentation updates. Pending commands retain their qualified creation destination
+and focus serial, without copying the window's tabs. Explicit navigation and newer
+creations invalidate older reveals. Per-daemon creation counts defer
+stream-announced rows until the command finishes; observed exits cover every
+outstanding reply, including panes not yet attached.
 
 `Connections` remains the execution and organization authority. It rejects stale
 per-daemon execution and metadata before projecting replies. The controller checks
@@ -358,15 +358,19 @@ interleaving tests run without constructing widgets.
 
 Request workers return daemon execution replies or GTK organization results.
 The GTK adapter projects each reply through `Connections`, passes it to the
-controller, and executes assignment effects through the existing backend queues.
+controller, and applies the resulting update. A creation carries its workspace to
+the worker, which assigns the tab when its receipt arrives and returns one result.
 Native actions and CLI/socket layout commands enter the same controller.
 Configuration and diagnostic callbacks remain in the adapter; callbacks and
 controller pending state are discarded on closure. Remote connection edits use
 the selected daemon's queue and carry its pinned identity; removal uses the
 configuration queue so it can cancel a stalled edit.
 Closing a window cancels execution requests and leaves its pending organization
-saves with the application. Finished workers are reclaimed without blocking GTK;
-application exit waits for remaining saves.
+saves with the application. A creation already sent to a daemon waits up to
+`network::TIMEOUT` for its receipt, so the tab or pane is still created and a new
+tab still joins its workspace.
+Finished workers are reclaimed without blocking GTK; application exit waits for
+remaining saves.
 
 A burst of stream snapshots produces one combined GTK view per poll. Cached
 execution survives disconnection until a new snapshot confirms what changed.

@@ -70,6 +70,8 @@ pub enum RoutedRequest {
     Execution {
         target: Target,
         request: execution::Request,
+        /// Workspace for the tab that `request` creates.
+        workspace: Option<u64>,
     },
     Organization(Command),
     Configuration(connections::ConfigurationRequest),

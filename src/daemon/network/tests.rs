@@ -92,6 +92,7 @@ fn handoff_preserves_pipelined_attach_binary_prefix_and_remote_attribution() {
         channel: Channel::Stream,
         daemon: Some(id),
         token: None,
+        receipts: false,
     })
     .unwrap();
     bytes.push(b'\n');
@@ -242,7 +243,7 @@ fn partial_control_messages_and_nonreading_replies_have_absolute_deadlines() {
         id: 0,
     });
     let (dispatch, _incoming) = dispatch();
-    let mut control = Control::new(connection, b"{".to_vec());
+    let mut control = Control::new(connection, b"{".to_vec(), false);
     let wake = gmux_platform::unix::ipc::Wake::new().unwrap();
     control.service(&dispatch, &wake).unwrap();
     let deadline = control.deadline.unwrap();

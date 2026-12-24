@@ -4,7 +4,7 @@ use super::*;
 use crate::client::{
     control::{FocusTarget, focus_target},
     request::RoutedRequest,
-    window::{CommandId, Controller, Effect, Selection, TabSelection, Update},
+    window::{CommandId, Controller, Selection, TabSelection, Update},
 };
 
 impl Selection {
@@ -143,7 +143,7 @@ impl Ui {
             )?;
             self.sessions.borrow().route_command(command, destination)
         })();
-        let submission = route.and_then(|route| self.controller.borrow_mut().begin(route));
+        let submission = route.and_then(|request| self.controller.borrow_mut().begin(request));
         match submission {
             Ok((id, request)) => {
                 self.save_session();
@@ -168,46 +168,30 @@ impl Ui {
                 sessions.validate_state(&reply)?;
                 Ok(reply)
             });
-            let effect = ui
+            let finished = ui
                 .controller
                 .borrow_mut()
                 .reply(id, reply, Selection::capture(ui));
-            match effect {
-                Some(Effect::Assign { id, tab, workspace }) => {
-                    ui.submit_command(
-                        id,
-                        RoutedRequest::Organization(Command::Move {
-                            tab: Some(tab),
-                            workspace: Some(workspace),
-                        }),
-                        None,
-                    );
+            let Some(finished) = finished else {
+                return;
+            };
+            let result = finished.update.and_then(|update| ui.apply_update(update));
+            if let Ok(result) = &result
+                && let Some(warning) = &result.warning
+            {
+                ui.message(warning);
+            }
+            // Execution can succeed before its reply is lost or fails to apply.
+            if finished.refresh_on_failure && result.is_err() {
+                let state = ui.sessions.borrow_mut().snapshot();
+                if let Err(error) = ui.apply_shared(state) {
+                    ui.message(&error.to_string());
                 }
-                Some(Effect::Finished {
-                    id,
-                    update,
-                    refresh_on_failure,
-                }) => {
-                    let result = update.and_then(|update| ui.apply_update(update));
-                    if let Ok(result) = &result
-                        && let Some(warning) = &result.warning
-                    {
-                        ui.message(warning);
-                    }
-                    // Execution can succeed before its presentation save fails.
-                    if refresh_on_failure && result.is_err() {
-                        let state = ui.sessions.borrow_mut().snapshot();
-                        if let Err(error) = ui.apply_shared(state) {
-                            ui.message(&error.to_string());
-                        }
-                    }
-                    ui.controller.borrow_mut().settled(id);
-                    let callback = ui.command_callbacks.borrow_mut().remove(&id);
-                    if let Some(callback) = callback {
-                        callback(ui, result);
-                    }
-                }
-                None => (),
+            }
+            ui.controller.borrow_mut().settled(id);
+            let callback = ui.command_callbacks.borrow_mut().remove(&id);
+            if let Some(callback) = callback {
+                callback(ui, result);
             }
         });
     }

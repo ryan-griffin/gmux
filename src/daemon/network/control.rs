@@ -1,4 +1,5 @@
 //! One bounded, nonblocking reactor for authenticated control sockets.
+use super::super::commands::RemoteReceipt;
 use super::*;
 
 const READ_CHUNK: usize = 16 * 1024;
@@ -78,12 +79,16 @@ pub(super) struct Control {
     output: Vec<u8>,
     offset: usize,
     pending: Option<mpsc::Receiver<serde_json::Value>>,
+    /// The client asked for creation receipts in its handshake.
+    receipts: bool,
+    /// The pending request's receipt until it is queued for output.
+    receipt: Option<RemoteReceipt>,
     slot: Option<gmux_platform::unix::ipc::ControlSlot>,
     pub(super) deadline: Option<Instant>,
     eof: bool,
 }
 impl Control {
-    pub(super) fn new(connection: Arc<Connection>, input: Vec<u8>) -> Self {
+    pub(super) fn new(connection: Arc<Connection>, input: Vec<u8>, receipts: bool) -> Self {
         let deadline = (!input.is_empty()).then(|| Instant::now() + TIMEOUT);
         Self {
             connection,
@@ -91,6 +96,8 @@ impl Control {
             output: Vec::new(),
             offset: 0,
             pending: None,
+            receipts,
+            receipt: None,
             slot: None,
             deadline,
             eof: false,
@@ -120,10 +127,15 @@ impl Control {
         }
     }
     pub(super) fn reply(&mut self, value: serde_json::Value) -> anyhow::Result<()> {
-        self.output = serde_json::to_vec(&value)?;
-        anyhow::ensure!(self.output.len() <= MAX_REPLY, "Remote reply is too large");
+        let value = serde_json::to_vec(&value)?;
+        anyhow::ensure!(value.len() <= MAX_REPLY, "Remote reply is too large");
+        // An unsent receipt stays ahead of the reply.
+        if self.output.is_empty() {
+            self.output = value;
+        } else {
+            self.output.extend_from_slice(&value);
+        }
         self.output.push(b'\n');
-        self.offset = 0;
         self.deadline = Some(Instant::now() + TIMEOUT);
         Ok(())
     }
@@ -138,12 +150,20 @@ impl Control {
             "Remote request timed out"
         );
         if let Some(pending) = &self.pending {
-            match pending.try_recv() {
+            // Read the reply first: a receipt recorded before it is then visible too.
+            let reply = pending.try_recv();
+            if let Some(created) = self.receipt.as_ref().and_then(RemoteReceipt::get) {
+                self.receipt = None;
+                self.output = gmux_platform::unix::ipc::receipt_line(created);
+            }
+            match reply {
                 Ok(value) => {
                     self.pending = None;
+                    self.receipt = None;
                     self.reply(value)?;
                 }
-                Err(mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(mpsc::TryRecvError::Empty) if self.output.is_empty() => return Ok(()),
+                Err(mpsc::TryRecvError::Empty) => (),
                 Err(error) => return Err(error.into()),
             }
         }
@@ -166,6 +186,10 @@ impl Control {
                 return Ok(());
             }
             self.output = Vec::new();
+            self.offset = 0;
+            if self.pending.is_some() {
+                return Ok(());
+            }
             self.slot = None;
             self.deadline = (!self.input.is_empty()).then(|| Instant::now() + TIMEOUT);
         }
@@ -209,16 +233,19 @@ impl Control {
                     };
                     self.slot = Some(slot);
                     let (reply, result) = mpsc::sync_channel(1);
+                    let receipt = self.receipts.then(|| RemoteReceipt::new(wake.clone()));
                     let request = super::super::commands::ControlRequest::remote(
                         request,
                         super::super::commands::Reply::remote(reply, wake.clone()),
                         self.connection.cancelled.clone(),
+                        receipt.clone(),
                     );
                     if let Err(error) = dispatch.send(Incoming::Control(request)) {
                         self.slot = None;
                         self.reply(json!({"error":error.to_string()}))?;
                     } else {
                         self.pending = Some(result);
+                        self.receipt = receipt;
                         self.deadline = Some(Instant::now() + CONTROL_TIMEOUT + TIMEOUT + TIMEOUT);
                     }
                 }
@@ -282,7 +309,7 @@ mod tests {
             Default::default(),
         );
         let wake = gmux_platform::unix::ipc::Wake::new().unwrap();
-        let mut control = Control::new(connection, input);
+        let mut control = Control::new(connection, input, false);
         control.service(&dispatch, &wake).unwrap();
         let Incoming::Control(request) = incoming.try_recv().unwrap() else {
             panic!("Expected control request")

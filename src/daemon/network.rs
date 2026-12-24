@@ -300,7 +300,7 @@ fn serve(
     let setup = match hello.channel {
         Channel::Control => {
             let prefix = reader.buffer().to_vec();
-            Setup::Control(Control::new(connection.clone(), prefix))
+            Setup::Control(Control::new(connection.clone(), prefix, hello.receipts))
         }
         Channel::Stream => {
             reader.get_mut().deadline = Some(Instant::now() + TIMEOUT);

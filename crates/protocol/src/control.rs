@@ -284,6 +284,22 @@ pub enum Request<P = u64, T = u64> {
     Internal(InternalRequest<P, T>),
     Public(PublicRequest<P>),
 }
+impl<P, T> Request<P, T> {
+    /// Whether a daemon reports a live tab or pane before replying.
+    pub fn is_creation(&self) -> bool {
+        matches!(
+            self,
+            Self::Layout(Command::New { .. } | Command::Tab(TabCommand::Split { .. }))
+                | Self::Internal(InternalRequest::Command {
+                    command: Command::New { .. } | Command::Tab(TabCommand::Split { .. })
+                })
+                | Self::Execution(ExecutionRequest::New { .. } | ExecutionRequest::Split { .. })
+                | Self::Internal(InternalRequest::Execution {
+                    request: ExecutionRequest::New { .. } | ExecutionRequest::Split { .. }
+                })
+        )
+    }
+}
 impl Request {
     /// Normalize control requests, resolving and validating pane targets through
     /// the destination's policy. The boolean selects a public command result

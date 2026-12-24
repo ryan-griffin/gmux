@@ -491,21 +491,34 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
 
         workspace = a.rpc("workspace-add", name="Disconnected")["workspace"]
         daemon_names = lambda: [item["name"] for item in a.rpc("_state", client=False)["execution"]["tabs"]]
+        def assigned(daemon, workspace):
+            saved = json.loads((a.config / "clients/gtk/state.json").read_text())["assignments"]
+            return any(tab["daemon"] == daemon and target == workspace for tab, target in saved)
         with (a.config / ".execution.json.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             with request(method="new", name="Created", workspace=workspace):
                 wait_for(lambda: "Created" in daemon_names())
+                wait_for(lambda: assigned(identities[0], workspace))
             # The blocked save still occupies GTK's local queue.
             with request(method="new", name="Queued", workspace=workspace,
                          _gmux_deadline_ns=time.monotonic_ns() + 200_000_000) as expired:
                 assert json.loads(expired.makefile("rb").readline())["outcome"] == "not_started"
             with request(method="new", name="Queued", workspace=workspace):
                 pass
-        wait_for(lambda: any(item["name"] == "Created" and item["workspace"] == workspace for item in view()["tabs"]))
         # A later local command proves that GTK has passed both queued requests.
-        created = next(item["id"] for item in view()["tabs"] if item["name"] == "Created")
+        created = wait_for(lambda: next((item["id"] for item in view()["tabs"] if item["name"] == "Created"), None))
         a.rpc("close-tab", tab=created, connection="local")
         assert "Queued" not in daemon_names()
+        # A remote daemon also reports its tab before saving it.
+        with (b.config / ".execution.json.lock").open("a") as lock, ThreadPoolExecutor(max_workers=1) as pool:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            pending = pool.submit(command, a, "new", "--connection", "server", "--name", "Remote", "--workspace", workspace)
+            wait_for(lambda: assigned(identities[1], workspace))
+            assert not pending.done(), "The command replied before its save completed"
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            created = pending.result(timeout=5)["tab"]
+        command(a, "close-tab", "--tab", created, "--connection", "server")
+        wait_for(lambda: len(view()["tabs"]) == 3)
         a.rpc("workspace-remove", workspace=workspace)
 
     with scenario("local and remote tabs show the owning active pane's branch and share subscriptions between windows"):
