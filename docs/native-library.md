@@ -42,13 +42,13 @@ visible images and reports changed frames. The
 [Kitty geometry patch](../scripts/patches/ghostty-kitty-geometry.patch) preserves
 clipped placement footprints and projects them for each viewport. The
 [visibility patch](../scripts/patches/ghostty-visibility.patch) lets the daemon
-set the pane visibility used by Ghostty's DEC 2033 reports. The
-[zero-width patch](../scripts/patches/ghostty-zero-width-dirty.patch) redraws
-a row when a combining mark joins a cell that was already displayed.
-The
-[default-color patch](../scripts/patches/ghostty-default-colors-dirty.patch)
-redraws every row when the default colors or reverse video change.
-An external
+set the pane visibility used by Ghostty's DEC 2033 reports. The [zero-width
+patch](../scripts/patches/ghostty-zero-width-dirty.patch) redraws a row when a
+combining mark joins a cell that was already displayed. The [default-color
+patch](../scripts/patches/ghostty-default-colors-dirty.patch) redraws every row
+when the default colors or reverse video change. The [column-mode
+patch](../scripts/patches/ghostty-column-mode.patch) keeps the pane's width when
+a program sets DECCOLM, since the size owner controls the grid. An external
 `GHOSTTY_PREFIX` must provide this exact revision with the integration patches.
 Ghostty implementation types stay inside the C bridge; Rust and frontend clients
 use Gmux's declarations.

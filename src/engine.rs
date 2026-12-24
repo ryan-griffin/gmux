@@ -3586,6 +3586,24 @@ mod tests {
     }
 
     #[test]
+    fn column_mode_clears_the_screen_without_changing_the_owned_grid() {
+        let mut engine = Engine::new().unwrap();
+        engine.resize(12, 4, 8, 16).unwrap();
+        for mode in ["\x1b[?40h\x1b[?3h", "\x1b[?3l"] {
+            engine.write(format!("\x1b[2;3rold{mode}new").as_bytes());
+            assert_eq!(engine.take_resize_request(), None);
+            assert_eq!(engine.text().unwrap(), "new");
+            assert_eq!((engine.frame.cols, engine.frame.rows), (12, 4));
+            engine.write(b"\x1b[4H\n");
+            assert_eq!(
+                engine.text().unwrap(),
+                "",
+                "{mode:?} must reset the margins"
+            );
+        }
+    }
+
+    #[test]
     fn same_grid_resize_updates_size_reports_and_releases_synchronized_output() {
         // Ghostty #14482: unchanged rows/columns still have resize effects.
         let mut engine = Engine::new().unwrap();
