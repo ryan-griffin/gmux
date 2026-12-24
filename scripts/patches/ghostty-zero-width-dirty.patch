@@ -1,0 +1,14 @@
+Redraw a row when a zero-width character joins an existing cell.
+
+Upstream base: 0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec (vt-1.0.0)
+
+--- a/src/terminal/Terminal.zig
++++ b/src/terminal/Terminal.zig
+@@ -2180,6 +2180,7 @@
+             if (!emoji) return;
+         }
+
++        self.screens.active.cursorMarkDirty();
+         try self.screens.active.appendGrapheme(prev, c);
+         return;
+     }

@@ -12,6 +12,7 @@ bundled integration patches applied:
 - The [Kitty limits patch](../scripts/patches/ghostty-kitty-limits.patch) bounds transfers and storage.
 - The [Kitty animation patch](../scripts/patches/ghostty-kitty-animation.patch) limits animation ticks to visible images.
 - The [Kitty geometry patch](../scripts/patches/ghostty-kitty-geometry.patch) preserves clipped footprints and supports per-viewport placement.
+- The [zero-width patch](../scripts/patches/ghostty-zero-width-dirty.patch) redraws rows whose cells gain combining marks.
 
 The bootstrap uses the architecture's baseline CPU target so cached libraries
 remain portable between machines. Ghostty's SIMD dispatch remains enabled.

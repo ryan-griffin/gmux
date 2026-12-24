@@ -3538,6 +3538,16 @@ mod tests {
     }
 
     #[test]
+    fn combining_marks_appear_when_they_arrive_after_their_base() {
+        let mut engine = Engine::new().unwrap();
+        engine.write(b"cafe");
+        engine.snapshot().unwrap();
+        engine.write("\u{301}".as_bytes());
+        engine.snapshot().unwrap();
+        assert_eq!(engine.cells[3].text(), "e\u{301}");
+    }
+
+    #[test]
     fn narrowing_without_reflow_clears_split_wide_characters_before_editing() {
         // Ghostty #14509: a clipped wide head used to retain a missing tail,
         // so editing the last column could write past the row's cells.
