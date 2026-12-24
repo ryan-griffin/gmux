@@ -254,6 +254,7 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
 
     with scenario("clearing an inactive custom name uses each window's active pane title"):
         split = fixture.rpc("split", window=first, pane=other["pane"])
+        wait_for(lambda: len(next(t for t in state(second)["tabs"] if t["id"] == other["tab"])["panes"]) == 2)
         titles = {other["pane"]: "Background first", split["pane"]: "Background second"}
         for identifier, title in titles.items():
             fixture.rpc("send", pane=identifier, text=f"printf '\\033]2;{title}\\007'", paste=True, enter=True)

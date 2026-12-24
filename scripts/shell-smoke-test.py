@@ -25,8 +25,7 @@ def directory_reporting_security():
         assert executable, f"Install {shell} to run the shell integration suite"
         for locale in ("C", "C.UTF-8"):
             with AppFixture(prefix=f"gmux-{shell}-cwd-") as f:
-                home = f.path / "home"
-                home.mkdir()
+                home = f.home
                 for name in (r"back\a\e]52;c;SGVsbG8=\a",
                              "raw\x07\x1b]52;c;SGVsbG8=\x07\r\n\t\x7f", "ordinary space 界"):
                     directory = home / name
@@ -46,7 +45,7 @@ def directory_reporting_security():
                                    f"HOST={shlex.quote(host)}; _ghostty_report_pwd")
                         flags = ["-fic"]
                         prefix = b""
-                    env = dict(f.env, HOME=str(home), ZDOTDIR=str(home), ENV="",
+                    env = dict(f.env, ZDOTDIR=str(home), ENV="",
                                LC_ALL=locale, TERM="dumb", GHOSTTY_SHELL_FEATURES="")
                     result = subprocess.run([executable, *flags, command], cwd=directory,
                                             env=env, capture_output=True, start_new_session=True,
@@ -80,13 +79,12 @@ def shell_fixture(shell, array=False, no_history=False, relative_resources=False
     executable = shutil.which(shell)
     assert executable, f"Install {shell} to run the shell integration suite"
     with AppFixture(prefix=f"gmux-{shell}-") as f:
-        home = f.path / "home"
-        home.mkdir()
+        home = f.home
         startup = f.path / "startup"
         hooks = f.path / "hooks"
         q = shlex.quote
         original_env = "" if array else "original-env"
-        f.env.update(SHELL=executable, HOME=str(home), ENV=original_env,
+        f.env.update(SHELL=executable, ENV=original_env,
                      ZDOTDIR=str(home), GMUX_RESOURCES_DIR="data" if relative_resources else str(root / "data"))
         f.env.pop("HISTFILE", None)
         if shell == "bash":

@@ -1250,6 +1250,8 @@ mod tests {
     fn start(id: u64, directory: &Path, script: &str) -> TerminalSession {
         let mut command = CommandBuilder::new("/bin/sh");
         command.args(["-c", script]);
+        // Scripts can start an interactive Bash, which saves its history on exit.
+        command.env("HISTFILE", "");
         TerminalSession::spawn_command(
             id,
             directory.to_path_buf(),

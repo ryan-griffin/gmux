@@ -328,11 +328,14 @@ class AppFixture:
         self.settings_path = self.config / "clients/gtk/settings.json"
         self.settings_path.parent.mkdir(parents=True)
         self.set_settings(settings or {})
+        # Shells read startup files and save history here, never in the real home.
+        self.home = self.path / "home"
+        self.home.mkdir()
         shell = self.path / "shell"
         shell.write_text(shell_script or "#!/bin/sh\nexport PS1=''\nstty -echo\nexec /bin/bash --noprofile --norc -i\n")
         shell.chmod(0o700)
         self.env = dict(os.environ, GMUX_SOCKET=str(self.path / "socket"),
-                        XDG_CONFIG_HOME=str(self.path / "config"), SHELL=str(shell),
+                        HOME=str(self.home), XDG_CONFIG_HOME=str(self.path / "config"), SHELL=str(shell),
                         HISTFILE=str(self.path / "bash_history"))
         self.env.update(env or {})
         self.processes = []
