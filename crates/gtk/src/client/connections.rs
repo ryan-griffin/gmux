@@ -1,11 +1,11 @@
 //! Client-local streams, qualified identities, and command routing across daemons.
-use super::request::{self, Request as WorkerRequest, RoutedRequest, Target};
+use super::request::{Request as WorkerRequest, RoutedRequest, Target};
 use super::{
     Snapshot, Store, Subscription,
     control::{BackendReply, Command, CommandOutput, CommandReply, CommandResult, TabCommand},
     model::{
-        DaemonId, DesktopState, DesktopTab, ExecutionSnapshot, Machine, MachineKind, PaneRef,
-        Session, TabRef, TabState,
+        DaemonId, DesktopState, DesktopTab, ExecutionSnapshot, Machine, MachineKind,
+        ObservedDaemon, ObservedTabs, PaneRef, Session, TabRef, TabState, confirmed_closed,
     },
 };
 use gmux_client::{ipc, remote::SessionHandle};
@@ -80,24 +80,8 @@ pub struct Connections {
 }
 pub struct Route {
     pub request: RoutedRequest,
-    pub assign: Option<Assignment>,
-}
-pub enum Assignment {
-    CreatedTab { workspace: Option<u64> },
-    CreatedWorkspace { tab: TabRef },
-}
-impl Assignment {
-    pub fn resolve(self, output: &CommandOutput) -> Option<(TabRef, Option<u64>)> {
-        match (self, output) {
-            (Self::CreatedTab { workspace }, CommandOutput::New { tab, .. }) => {
-                Some((*tab, workspace))
-            }
-            (Self::CreatedWorkspace { tab }, CommandOutput::Workspace { workspace }) => {
-                Some((tab, Some(*workspace)))
-            }
-            _ => None,
-        }
-    }
+    /// Workspace to assign after creating a tab.
+    pub workspace: Option<u64>,
 }
 impl Connections {
     pub fn new(
@@ -196,9 +180,7 @@ impl Connections {
     }
     pub fn snapshot(&mut self) -> CommandReply {
         self.refresh_organization();
-        let mut reply = self.combined(CommandOutput::Done { ok: true }.into());
-        reply.desktop = Some(self.desktop.clone());
-        reply
+        self.combined(CommandOutput::Done { ok: true }.into())
     }
     pub fn default_daemon(&self) -> Option<DaemonId> {
         self.primary
@@ -227,9 +209,6 @@ impl Connections {
     }
     pub fn connection_revision(&self) -> u64 {
         self.revision
-    }
-    pub fn desktop_revision(&self) -> u64 {
-        self.client_revision
     }
     pub fn is_local(&self, id: TabRef) -> bool {
         Some(id.daemon) == self.local
@@ -506,7 +485,12 @@ impl Connections {
                 let saved = desktop_indices
                     .get(&reference)
                     .map(|&index| &self.desktop.tabs[index]);
-                let tab = TabState::from_execution(daemon, tab, saved);
+                let tab = TabState::from_execution(
+                    daemon,
+                    tab,
+                    saved,
+                    self.organization.assignments.get(&reference).copied(),
+                );
                 tabs.push(tab);
             }
         }
@@ -531,7 +515,6 @@ impl Connections {
                 maximized: self.desktop.maximized,
             },
             catalog: self.organization.catalog.clone(),
-            desktop: None,
         }
     }
     /// Apply local definitions before remote snapshots and produce one view for the batch.
@@ -790,48 +773,49 @@ impl Connections {
         }
         updates
     }
-    pub fn desktop(&mut self, session: &Session) -> DesktopState {
-        let mut desktop = self.desktop.clone();
-        let current_refs: HashSet<_> = session.tabs.iter().map(|t| t.id).collect();
-        let mut live_tabs: HashMap<DaemonId, HashSet<u64>> = HashMap::new();
-        desktop.tabs.retain(|t| {
-            !current_refs.contains(&t.reference)
-                && self.origins.get(&t.reference.daemon).is_none_or(|origin| {
-                    // Organization can arrive before execution. Confirm absence only
-                    // through IDs observed in accepted topology, never stale replies.
-                    origin.link.manager().is_none()
-                        || t.reference.id > origin.observed_id
-                        || live_tabs
-                            .entry(t.reference.daemon)
-                            .or_insert_with(|| {
-                                origin.execution.tabs.iter().map(|tab| tab.id).collect()
-                            })
-                            .contains(&t.reference.id)
-                })
-        });
-        let mut current: Vec<_> = session
-            .tabs
+    /// Capture a window's desktop state and the tabs that decide which records to keep.
+    pub fn desktop(&mut self, session: &Session) -> (DesktopState, ObservedTabs) {
+        // Only accepted topology confirms absence, never a stale reply.
+        let observed: ObservedTabs = self
+            .origins
             .iter()
-            .map(|tab| self.desktop_tab(tab, tab.workspace))
+            .filter(|(_, origin)| origin.link.manager().is_some())
+            .map(|(&daemon, origin)| {
+                (
+                    daemon,
+                    ObservedDaemon {
+                        greatest_id: origin.observed_id,
+                        live: origin.execution.tabs.iter().map(|tab| tab.id).collect(),
+                    },
+                )
+            })
             .collect();
-        current.extend(desktop.tabs);
-        desktop.tabs = current;
-        desktop.active = session.active;
-        desktop.filter = session.filter;
-        desktop.width = session.width;
-        desktop.height = session.height;
-        desktop.maximized = session.maximized;
-        self.desktop = desktop.clone();
-        desktop
-    }
-    pub fn desktop_tab(&self, tab: &TabState, workspace: Option<u64>) -> DesktopTab {
-        DesktopTab {
-            reference: tab.id,
-            workspace,
-            layout: tab.layout.clone(),
-            active: tab.active,
-            name: tab.name.clone(),
-        }
+        let desktop = DesktopState {
+            tabs: session
+                .tabs
+                .iter()
+                .map(|tab| DesktopTab {
+                    reference: tab.id,
+                    layout: tab.layout.clone(),
+                    active: tab.active,
+                    name: tab.name.clone(),
+                })
+                .collect(),
+            active: session.active,
+            filter: session.filter,
+            width: session.width,
+            height: session.height,
+            maximized: session.maximized,
+        };
+        // Project with this window's state until the store publishes the save.
+        let shown: HashSet<_> = session.tabs.iter().map(|tab| tab.id).collect();
+        let previous = std::mem::replace(&mut self.desktop, desktop.clone());
+        self.desktop
+            .tabs
+            .extend(previous.tabs.into_iter().filter(|tab| {
+                !shown.contains(&tab.reference) && !confirmed_closed(&observed, tab.reference)
+            }));
+        (desktop, observed)
     }
     pub fn route_request(
         &self,
@@ -974,7 +958,7 @@ impl Connections {
     ) -> anyhow::Result<Route> {
         let mut daemon = destination;
         command.resolve_directory(daemon.is_some() && daemon == self.local)?;
-        let mut assign = None;
+        let mut assigned = None;
         let creates_pane = matches!(
             command,
             Command::New { .. } | Command::Tab(TabCommand::Split { .. })
@@ -995,7 +979,7 @@ impl Connections {
                     })?,
                     directory.take(),
                 )?;
-                assign = Some(Assignment::CreatedTab { workspace });
+                assigned = workspace;
             }
             Command::Tab(TabCommand::Split { pane: Some(id), .. })
             | Command::Tab(TabCommand::Close { pane: Some(id) }) => {
@@ -1005,9 +989,6 @@ impl Connections {
             | Command::Tab(TabCommand::Rename { tab, .. })
             | Command::Tab(TabCommand::ResetName { tab }) => {
                 daemon = Some(tab.daemon);
-            }
-            Command::WorkspaceAdd { tab, .. } => {
-                assign = tab.take().map(|tab| Assignment::CreatedWorkspace { tab });
             }
             _ => (),
         }
@@ -1019,9 +1000,7 @@ impl Connections {
                     command: command.map_ids(&mut |pane| Ok(pane.id), &mut |tab| Ok(tab.id))?,
                 }),
             },
-            Err(command) => {
-                RoutedRequest::Organization(request::OrganizationRequest::Command(command))
-            }
+            Err(command) => RoutedRequest::Organization(command),
         };
         if creates_pane {
             anyhow::ensure!(
@@ -1029,7 +1008,10 @@ impl Connections {
                 "Connection is disconnected or connecting. Wait for reconnection or check Manage Connections before creating a tab or pane"
             );
         }
-        Ok(Route { request, assign })
+        Ok(Route {
+            request,
+            workspace: assigned,
+        })
     }
 }
 

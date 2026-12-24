@@ -650,7 +650,7 @@ fn organization_changes_reproject_cached_execution_without_changing_its_topology
     }
     let daemon = f.ids[1];
     let reply = f.hub.snapshot();
-    let mut desktop = f.hub.desktop(&reply.session);
+    let (mut desktop, observed) = f.hub.desktop(&reply.session);
     let saved = desktop
         .tabs
         .iter_mut()
@@ -662,10 +662,7 @@ fn organization_changes_reproject_cached_execution_without_changing_its_topology
         panic!("Expected split")
     };
     *ratio = 0.8;
-    f.hub
-        .store
-        .save_desktop(desktop, f.hub.desktop_revision())
-        .unwrap();
+    f.hub.store.save_desktop(desktop, &observed).unwrap();
     let view = f.hub.snapshot();
     let tab = view
         .session
@@ -686,10 +683,7 @@ fn organization_changes_reproject_cached_execution_without_changing_its_topology
         .unwrap();
     saved.layout = Layout::Pane(PaneRef { daemon, id: 99 });
     saved.active.id = 99;
-    f.hub
-        .store
-        .save_desktop(desktop, f.hub.desktop_revision())
-        .unwrap();
+    f.hub.store.save_desktop(desktop, &observed).unwrap();
     let view = f.hub.snapshot();
     let tab = view
         .session
@@ -746,33 +740,52 @@ fn execution_projection_uses_current_organization_without_reusing_ids_across_hos
     assert!(Arc::ptr_eq(&before, &f.hub.store.snapshot().0));
     f.hub
         .store
-        .assign(DesktopTab {
-            reference: TabRef {
+        .command(
+            f.ids[0],
+            Command::Move {
+                tab: Some(TabRef {
+                    daemon: f.ids[1],
+                    id: 1,
+                }),
+                workspace: Some(workspace),
+            },
+        )
+        .unwrap();
+    let saved = DesktopTab {
+        reference: TabRef {
+            daemon: f.ids[1],
+            id: 1,
+        },
+        layout: Layout::Split {
+            vertical: false,
+            first: Box::new(Layout::Pane(PaneRef {
                 daemon: f.ids[1],
-                id: 1,
-            },
-            workspace: Some(workspace),
-            layout: Layout::Split {
-                vertical: false,
-                first: Box::new(Layout::Pane(PaneRef {
-                    daemon: f.ids[1],
-                    id: 2,
-                })),
-                second: Box::new(Layout::Pane(PaneRef {
-                    daemon: f.ids[1],
-                    id: 3,
-                })),
-                ratio: 0.7,
-            },
-            active: PaneRef {
+                id: 2,
+            })),
+            second: Box::new(Layout::Pane(PaneRef {
                 daemon: f.ids[1],
                 id: 3,
+            })),
+            ratio: 0.7,
+        },
+        active: PaneRef {
+            daemon: f.ids[1],
+            id: 3,
+        },
+        name: "saved title".into(),
+    };
+    f.hub
+        .store
+        .save_desktop(
+            DesktopState {
+                tabs: vec![saved],
+                ..DesktopState::default()
             },
-            name: "saved title".into(),
-        })
+            &ObservedTabs::new(),
+        )
         .unwrap();
     assert!(
-        before.desktop.tabs.is_empty(),
+        before.assignments.is_empty() && before.desktop.tabs.is_empty(),
         "Published snapshots must remain immutable after edits"
     );
     f.hub.project_execution(f.execution(0, 1, 2)).unwrap();
@@ -853,36 +866,24 @@ fn saves_preserve_assignments_ahead_of_execution_and_prune_only_confirmed_closed
             panic!("Workspace expected")
         };
         let reference = TabRef { daemon, id: 4 };
-        let assignment = |store: &Store| {
-            store
-                .snapshot()
-                .0
-                .desktop
-                .tabs
-                .iter()
-                .find(|t| t.reference == reference)
-                .map(|t| t.workspace)
-        };
+        let assignment = |store: &Store| store.snapshot().0.assignments.get(&reference).copied();
         f.hub
             .store
-            .assign(DesktopTab {
-                reference,
-                workspace: Some(workspace),
-                layout: Layout::Pane(PaneRef { daemon, id: 5 }),
-                active: PaneRef { daemon, id: 5 },
-                name: "New tab in another window".into(),
-            })
+            .command(
+                f.ids[0],
+                Command::Move {
+                    tab: Some(reference),
+                    workspace: Some(workspace),
+                },
+            )
             .unwrap();
         // The store wakes this window before its stream delivers the new tab.
         f.hub.poll();
         let delayed = f.hub.take_state().unwrap();
         assert!(delayed.session.tabs.iter().all(|t| t.id != reference));
-        let desktop = f.hub.desktop(&delayed.session);
-        f.hub
-            .store
-            .save_desktop(desktop, f.hub.desktop_revision())
-            .unwrap();
-        assert_eq!(assignment(&f.hub.store), Some(Some(workspace)));
+        let (desktop, observed) = f.hub.desktop(&delayed.session);
+        f.hub.store.save_desktop(desktop, &observed).unwrap();
+        assert_eq!(assignment(&f.hub.store), Some(workspace));
 
         // Even a stale reply with higher topology IDs cannot confirm closure.
         let mut stale = f.execution(host, 0, 0);
@@ -898,12 +899,9 @@ fn saves_preserve_assignments_ahead_of_execution_and_prune_only_confirmed_closed
                 directories: HashMap::new(),
             });
         let delayed = f.hub.project_execution(stale).unwrap();
-        let desktop = f.hub.desktop(&delayed.session);
-        f.hub
-            .store
-            .save_desktop(desktop, f.hub.desktop_revision())
-            .unwrap();
-        assert_eq!(assignment(&f.hub.store), Some(Some(workspace)));
+        let (desktop, observed) = f.hub.desktop(&delayed.session);
+        f.hub.store.save_desktop(desktop, &observed).unwrap();
+        assert_eq!(assignment(&f.hub.store), Some(workspace));
 
         let caught_up = f.hub.project_execution(f.execution(host, 2, 2)).unwrap();
         let tab = caught_up
@@ -916,20 +914,14 @@ fn saves_preserve_assignments_ahead_of_execution_and_prune_only_confirmed_closed
         // A tab awaiting its widgets is still live in the daemon snapshot.
         let mut presentation = caught_up.session;
         presentation.tabs.retain(|t| t.id != reference);
-        let desktop = f.hub.desktop(&presentation);
-        f.hub
-            .store
-            .save_desktop(desktop, f.hub.desktop_revision())
-            .unwrap();
-        assert_eq!(assignment(&f.hub.store), Some(Some(workspace)));
+        let (desktop, observed) = f.hub.desktop(&presentation);
+        f.hub.store.save_desktop(desktop, &observed).unwrap();
+        assert_eq!(assignment(&f.hub.store), Some(workspace));
 
         let closed = f.execution(host, 1, 3);
         let closed = f.hub.project_execution(closed).unwrap();
-        let desktop = f.hub.desktop(&closed.session);
-        f.hub
-            .store
-            .save_desktop(desktop, f.hub.desktop_revision())
-            .unwrap();
+        let (desktop, observed) = f.hub.desktop(&closed.session);
+        f.hub.store.save_desktop(desktop, &observed).unwrap();
         let reopened = Store::at(f.path.join("state.json")).unwrap();
         assert_eq!(assignment(&reopened), None);
     }
@@ -943,11 +935,8 @@ fn creation_times_merge_remote_imports_and_external_tabs_without_saved_order_ove
         tab.created_at = created_at;
     }
     let reply = f.hub.project_execution(local).unwrap();
-    let desktop = f.hub.desktop(&reply.session);
-    f.hub
-        .store
-        .save_desktop(desktop, f.hub.desktop_revision())
-        .unwrap();
+    let (desktop, observed) = f.hub.desktop(&reply.session);
+    f.hub.store.save_desktop(desktop, &observed).unwrap();
 
     let mut remote = f.execution(1, 2, 1);
     for (tab, created_at) in remote.execution.tabs.iter_mut().zip([200, 400]) {
@@ -998,12 +987,9 @@ fn creation_times_merge_remote_imports_and_external_tabs_without_saved_order_ove
     assert_eq!(references(&f.hub, &reply), expected);
 
     // A delayed presentation save and a reconnect cannot replace event ordering.
-    let mut desktop = f.hub.desktop(&reply.session);
+    let (mut desktop, observed) = f.hub.desktop(&reply.session);
     desktop.tabs.reverse();
-    f.hub
-        .store
-        .save_desktop(desktop, f.hub.desktop_revision())
-        .unwrap();
+    f.hub.store.save_desktop(desktop, &observed).unwrap();
     f.hub.origins.get_mut(&f.ids[1]).unwrap().execution = Default::default();
     let mut remote = f.execution(1, 3, 3);
     remote.execution = reconnect;

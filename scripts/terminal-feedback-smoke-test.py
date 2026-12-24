@@ -52,9 +52,11 @@ with (artifacts / "terminal-feedback.log").open("w") as log, AccessibilityFixtur
         desktop.rpc("screenshot", path=str(artifacts / f"terminal-feedback-{name}.png"))
 
     def viewport():
-        return desktop.rpc("renderer-info", pane=remote["pane"])["viewport"]
+        return desktop.rpc("renderer-info")["viewport"]
 
     with scenario("plain error toast, duplicate suppression and explicit details without resizing terminals"):
+        wait_for(lambda: (v := viewport())["cols"] == v["width"] // v["cell_width"]
+                 and v["rows"] == v["height"] // v["cell_height"])
         # This program has no command markers, so selecting output really fails
         # in the daemon. No UI-only injection or test API is involved.
         before = viewport()

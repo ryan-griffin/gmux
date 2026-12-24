@@ -46,7 +46,7 @@ with (artifacts / "ownership-smoke.log").open("w") as log, \
         path = a.config / "execution.json"
         before = path.read_bytes()
         for method, params in [("workspace-add",dict(name="Project")),("move",dict(tab=x["tab"],workspace=1)),
-                               ("_desktop-save",dict(desktop={},revision=0)),("_presentation",dict(session={})),
+                               ("_presentation",dict(session={})),
                                ("focus",dict(pane=x["pane"])),("new",dict(workspace=1))]:
             assert "error" in a.rpc(method, check=False, **params), method
         assert path.read_bytes() == before

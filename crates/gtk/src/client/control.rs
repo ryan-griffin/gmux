@@ -83,15 +83,6 @@ pub enum InternalRequest<P = PaneRef, T = TabRef> {
     Busy { panes: Vec<P> },
     #[serde(rename = "_command")]
     Command { command: Command<P, T> },
-    #[serde(rename = "_desktop-save")]
-    DesktopSave {
-        desktop: crate::client::model::DesktopState,
-        revision: u64,
-    },
-    #[serde(rename = "_desktop-tab")]
-    DesktopTab {
-        tab: crate::client::model::DesktopTab,
-    },
     #[serde(rename = "_state")]
     State,
     #[serde(rename = "_metadata")]
@@ -220,12 +211,7 @@ impl Request {
     pub fn uses_ui(&self) -> bool {
         matches!(
             self,
-            Self::Layout(_)
-                | Self::Internal(
-                    InternalRequest::State
-                        | InternalRequest::DesktopSave { .. }
-                        | InternalRequest::DesktopTab { .. }
-                )
+            Self::Layout(_) | Self::Internal(InternalRequest::State)
         ) || matches!(self, Self::Public(request) if !matches!(request, PublicRequest::Status))
     }
     pub fn ui_requirement(&self) -> Option<&'static str> {
@@ -244,10 +230,7 @@ impl Request {
             | Self::Public(PublicRequest::List | PublicRequest::Status | PublicRequest::Pane(_)) => {
                 None
             }
-            Self::Public(_)
-            | Self::Internal(
-                InternalRequest::DesktopSave { .. } | InternalRequest::DesktopTab { .. },
-            ) => Some("Command requires a running GTK app"),
+            Self::Public(_) => Some("Command requires a running GTK app"),
             Self::Internal(_) => None,
         }
     }
@@ -337,8 +320,6 @@ pub struct CommandReply {
     pub result: CommandResult,
     pub session: Session,
     pub catalog: WorkspaceCatalog,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub desktop: Option<crate::client::model::DesktopState>,
 }
 
 impl<P, T> Command<P, T> {
@@ -449,10 +430,6 @@ impl<P, T> InternalRequest<P, T> {
         Ok(match self {
             Self::Hello => InternalRequest::Hello,
             Self::State => InternalRequest::State,
-            Self::DesktopSave { desktop, revision } => {
-                InternalRequest::DesktopSave { desktop, revision }
-            }
-            Self::DesktopTab { tab } => InternalRequest::DesktopTab { tab },
             Self::Command { command } => InternalRequest::Command {
                 command: command.map_ids(pane, tab)?,
             },
@@ -536,19 +513,6 @@ mod tests {
         let mut invalid = wire;
         invalid["tabs"][0]["directories"] = json!([[pane, "/tmp"], [pane, "/other"]]);
         assert!(serde_json::from_value::<Session>(invalid).is_err());
-    }
-
-    #[test]
-    fn desktop_save_requires_an_explicit_revision() {
-        let mut request = json!({"method":"_desktop-save", "desktop":crate::client::model::DesktopState::default()});
-        for revision in [serde_json::Value::Null, json!("zero"), json!(-1)] {
-            request["revision"] = revision;
-            assert!(serde_json::from_value::<InternalRequest>(request.clone()).is_err());
-        }
-        request.as_object_mut().unwrap().remove("revision");
-        assert!(serde_json::from_value::<InternalRequest>(request.clone()).is_err());
-        request["revision"] = json!(0);
-        assert!(serde_json::from_value::<InternalRequest>(request).is_ok());
     }
 
     #[test]

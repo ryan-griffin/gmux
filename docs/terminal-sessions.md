@@ -150,8 +150,8 @@ State lives under `$XDG_CONFIG_HOME/gmux/`, normally `~/.config/gmux/`:
 - `execution.json`: local tabs and their creation times, pane topology,
   directories, and checkpoint references.
 - `clients/gtk/state.json`: frontend-owned workspace definitions, starting
-  directories keyed by daemon identity, workspace ID allocation, qualified tab
-  presentation and assignments, selection, split proportions, and window defaults.
+  directories keyed by daemon identity, workspace ID allocation, tab assignments,
+  qualified tab presentation, selection, split proportions, and window defaults.
   Layout leaves and pane selections contain both the daemon identity and pane ID.
 - `connections.json`: client-owned local alias, remote names, addresses,
   authentication file paths, and pinned identities.
@@ -178,10 +178,10 @@ Execution restores only from `execution.json`. Desktop records cannot create
 shells or alter pane topology. Presentation and workspace changes write desktop
 state without rewriting execution or history references. The daemon never loads
 or writes client profiles. Invalid client preferences or organization do not
-prevent a headless daemon from running. GTK sends creation assignments after the
+prevent a headless daemon from running. GTK assigns a new tab to its workspace after the
 execution command reply and preserves any execution save warning. A client
 presentation save cannot make unsaved execution durable. Missing presentation
-uses default split proportions and leaves a tab unassigned.
+uses default split proportions and does not affect a tab's workspace.
 
 Daemon identity survives restarts and address changes. A daemon never reuses
 a tab or pane ID, even after deletion or a crash. It reserves blocks of IDs
@@ -190,8 +190,10 @@ and the daemon cannot save it, the command fails without starting a shell or
 changing the layout. Removing `daemon-id.json` gives the daemon a new identity
 on the next start.
 
-Workspace IDs belong to the desktop catalog. Desktop saves preserve records
-belonging to other daemons. Those records cannot start local processes.
+Workspace IDs belong to the desktop catalog. Workspace assignments are stored
+separately from saved layouts, so saving a window never changes them. A save drops
+the layout and assignment of a tab only once its daemon confirms that the tab
+closed. Records for disconnected daemons remain and cannot start local processes.
 
 Build and install the frontend and daemon from the same revision.
 

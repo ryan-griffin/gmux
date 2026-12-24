@@ -2,9 +2,8 @@
 use super::window::{WINDOW_HEIGHT, WINDOW_WIDTH};
 use super::*;
 use crate::client::{
-    connections::Route,
     control::{FocusTarget, focus_target},
-    request::{OrganizationRequest, RoutedRequest},
+    request::RoutedRequest,
     window::{CommandId, Controller, Effect, Selection, TabSelection, Update},
 };
 
@@ -142,29 +141,6 @@ impl Ui {
                 self.active_pane().map(|pane| pane.id),
                 self.filter.get(),
             )?;
-            if let Command::Move {
-                tab: Some(id),
-                workspace,
-            } = command
-            {
-                let tabs = self.tabs.borrow();
-                let saved = tabs
-                    .iter()
-                    .find(|tab| tab.id == id)
-                    .ok_or_else(|| anyhow::anyhow!("Tab does not exist"))?;
-                return Ok(Route {
-                    request: RoutedRequest::Organization(OrganizationRequest::Assign(
-                        model::DesktopTab {
-                            reference: saved.id,
-                            workspace,
-                            layout: saved.layout.borrow().clone(),
-                            active: saved.active,
-                            name: saved.name.clone(),
-                        },
-                    )),
-                    assign: None,
-                });
-            }
             self.sessions.borrow().route_command(command, destination)
         })();
         let submission = route.and_then(|route| self.controller.borrow_mut().begin(route));
@@ -197,10 +173,13 @@ impl Ui {
                 .borrow_mut()
                 .reply(id, reply, Selection::capture(ui));
             match effect {
-                Some(Effect::Assign { id, tab }) => {
+                Some(Effect::Assign { id, tab, workspace }) => {
                     ui.submit_command(
                         id,
-                        RoutedRequest::Organization(OrganizationRequest::Assign(tab)),
+                        RoutedRequest::Organization(Command::Move {
+                            tab: Some(tab),
+                            workspace: Some(workspace),
+                        }),
                         None,
                     );
                 }
@@ -451,11 +430,8 @@ impl Ui {
         }
         self.dirty.set(false);
         let session = self.view_session();
-        let desktop = self.sessions.borrow_mut().desktop(&session);
-        if let Err(e) = self
-            .backend
-            .save_desktop(desktop, self.sessions.borrow().desktop_revision())
-        {
+        let (desktop, observed) = self.sessions.borrow_mut().desktop(&session);
+        if let Err(e) = self.backend.save_desktop(desktop, observed) {
             eprintln!("Could not save desktop: {e}");
         }
     }

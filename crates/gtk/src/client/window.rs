@@ -4,9 +4,9 @@
 //! supplies a small selection at command/snapshot boundaries and executes these effects
 //! through Backend. Viewport ticks do not build or update a window model.
 use super::{
-    connections::{Assignment, Route},
+    connections::Route,
     control::{Command, CommandOutput, CommandReply, CommandResult, TabCommand},
-    model::{DaemonId, DesktopTab, PaneRef, Session, TabFilter, TabRef, WorkspaceCatalog},
+    model::{DaemonId, PaneRef, Session, TabFilter, TabRef, WorkspaceCatalog},
     request::RoutedRequest,
 };
 use std::collections::{HashMap, HashSet};
@@ -23,7 +23,7 @@ struct Pending {
     phase: Phase,
 }
 enum Phase {
-    Executing(Option<Assignment>),
+    Executing { workspace: Option<u64> },
     Assigning(CommandResult),
     Applying,
 }
@@ -32,11 +32,12 @@ enum Phase {
 pub enum Effect {
     Assign {
         id: CommandId,
-        tab: DesktopTab,
+        tab: TabRef,
+        workspace: u64,
     },
     Finished {
         id: CommandId,
-        update: anyhow::Result<Update>,
+        update: Box<anyhow::Result<Update>>,
         refresh_on_failure: bool,
     },
 }
@@ -132,7 +133,9 @@ impl Controller {
             Pending {
                 reveal,
                 creating,
-                phase: Phase::Executing(route.assign),
+                phase: Phase::Executing {
+                    workspace: route.workspace,
+                },
             },
         );
         Ok((id, route.request))
@@ -152,27 +155,19 @@ impl Controller {
         }
         let phase = std::mem::replace(&mut pending.phase, Phase::Applying);
         let reply = match (phase, reply) {
-            (Phase::Executing(assign), Ok(mut reply)) => {
-                if let Some((target, workspace)) =
-                    assign.and_then(|a| a.resolve(&reply.result.output))
-                    && let Some(saved) = reply.session.tabs.iter().find(|t| t.id == target)
-                {
-                    let tab = DesktopTab {
-                        reference: saved.id,
-                        workspace,
-                        layout: saved.layout.clone(),
-                        active: saved.active,
-                        name: saved.name.clone(),
-                    };
-                    if let CommandOutput::New {
+            (Phase::Executing { workspace }, Ok(mut reply)) => {
+                if let Some(workspace) = workspace
+                    && let CommandOutput::New {
+                        tab,
                         workspace: assigned,
                         ..
                     } = &mut reply.result.output
-                    {
-                        *assigned = workspace;
-                    }
+                    && reply.session.tabs.iter().any(|saved| saved.id == *tab)
+                {
+                    let tab = *tab;
+                    *assigned = Some(workspace);
                     pending.phase = Phase::Assigning(reply.result);
-                    return Some(Effect::Assign { id, tab });
+                    return Some(Effect::Assign { id, tab, workspace });
                 }
                 Ok(reply)
             }
@@ -192,7 +187,7 @@ impl Controller {
                 self.creating.remove(&daemon);
             }
         }
-        let update = reply.map(|reply| self.prepare(reply, reveal, current));
+        let update = Box::new(reply.map(|reply| self.prepare(reply, reveal, current)));
         let refresh_on_failure = creating.is_some();
         Some(Effect::Finished {
             id,

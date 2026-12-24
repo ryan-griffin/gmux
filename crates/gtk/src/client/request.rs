@@ -1,39 +1,24 @@
 //! Typed operations and destinations retained from the window to its request worker.
 use super::{
     control::{Command, InternalRequest},
-    model::{DaemonId, DesktopState, DesktopTab, PaneRef, TabRef},
+    model::{DaemonId, PaneRef, TabRef},
 };
 use gmux_client::{connections, ipc};
 use gmux_protocol::control as execution;
 
-pub enum OrganizationRequest {
-    Command(Command),
-    Save {
-        desktop: DesktopState,
-        revision: u64,
-    },
-    Assign(DesktopTab),
-}
-
 /// Qualified identities stay intact until routing selects one daemon.
 pub enum Request {
     Execution(execution::Request<PaneRef, TabRef>),
-    Organization(OrganizationRequest),
+    Organization(Command),
     Configuration(connections::ConfigurationRequest),
 }
 impl From<InternalRequest> for Request {
     fn from(request: InternalRequest) -> Self {
         use execution::InternalRequest as E;
         let request = match request {
-            InternalRequest::DesktopSave { desktop, revision } => {
-                return Self::Organization(OrganizationRequest::Save { desktop, revision });
-            }
-            InternalRequest::DesktopTab { tab } => {
-                return Self::Organization(OrganizationRequest::Assign(tab));
-            }
             InternalRequest::Command { command } => match command.into_execution() {
                 Ok(command) => E::Command { command },
-                Err(command) => return Self::Organization(OrganizationRequest::Command(command)),
+                Err(command) => return Self::Organization(command),
             },
             InternalRequest::Hello => E::Hello,
             InternalRequest::Execution { request } => E::Execution { request },
@@ -86,6 +71,6 @@ pub enum RoutedRequest {
         target: Target,
         request: execution::Request,
     },
-    Organization(OrganizationRequest),
+    Organization(Command),
     Configuration(connections::ConfigurationRequest),
 }

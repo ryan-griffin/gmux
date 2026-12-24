@@ -345,7 +345,6 @@ mod tests {
             }
             split.active = p(active);
             let mut reply = CommandReply {
-                desktop: None,
                 daemon: Some(crate::model::DaemonId::from_bytes([2; 16])),
                 revision: 0,
                 result: CommandOutput::Done { ok: true }.into(),
