@@ -61,6 +61,19 @@ Local layout replies contain their result IDs and the daemon identity:
 {"tab":1,"pane":2,"daemon":"..."}
 ```
 
+Local requests carry a start deadline. A request that is still queued when its
+deadline passes, or when its caller disconnects, never runs. Work that has
+started is not canceled. Timeout and disconnect errors include an `outcome`:
+
+- `not_started`: the request did not run and is safe to retry.
+- `started`: the request ran, but its reply is late. Creations also include
+  their `daemon`, `tab`, and `pane`.
+- `unknown`: the request may have run. Check state before retrying.
+
+GTK forwards the caller's deadline to the daemon. Once GTK has sent a request to
+the daemon, disconnecting the caller no longer cancels it. Direct TCP requests
+do not carry deadlines or report outcomes.
+
 Use `status` to discover the daemon identity and protocol version. IDs are
 scoped to a persistent daemon identity and are never reused by that daemon.
 Restarting preserves the daemon identity and skips unused IDs from the

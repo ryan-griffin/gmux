@@ -232,7 +232,7 @@ pub fn call_cancellable(
         call_async(address, credentials, expected, request),
     ))
 }
-pub(crate) async fn call_async(
+async fn call_async(
     address: &str,
     credentials: &Credentials,
     expected: Option<DaemonId>,
@@ -240,7 +240,7 @@ pub(crate) async fn call_async(
 ) -> anyhow::Result<ExecutionReply> {
     let deadline = Instant::now() + CONTROL_TIMEOUT;
     let mut client = Client::connect_async(address, credentials, expected, deadline).await?;
-    client.call_async(request, deadline).await
+    client.call_async(request, deadline, deadline).await
 }
 
 pub struct Client {
@@ -303,15 +303,21 @@ impl Client {
         request: &ExecutionRequest,
         deadline: Instant,
     ) -> anyhow::Result<ExecutionReply> {
-        runtime::block_on(self.call_async(request, deadline))
+        runtime::block_on(self.call_async(request, deadline, deadline))
     }
-    async fn call_async(
+    /// Finish sending before `send_deadline`, then wait for the reply until `deadline`.
+    pub(crate) async fn call_async(
         &mut self,
         request: &ExecutionRequest,
+        send_deadline: Instant,
         deadline: Instant,
     ) -> anyhow::Result<ExecutionReply> {
         runtime::deadline(deadline.min(Instant::now() + TIMEOUT), async {
-            io::write_json(self.reader.get_mut(), request).await?;
+            runtime::deadline(
+                send_deadline,
+                io::write_json(self.reader.get_mut(), request),
+            )
+            .await?;
             let bytes = io::read_json_bytes(&mut self.reader, MAX_REPLY).await?;
             let reply = request.decode_reply_from(&bytes, Some(self.daemon))?;
             if matches!(request, ExecutionRequest::Stop) {

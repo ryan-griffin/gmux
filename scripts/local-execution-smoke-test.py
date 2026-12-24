@@ -421,7 +421,10 @@ with (artifacts / "local-execution-smoke.log").open("w") as log, \
                 with connection:
                     connection.settimeout(5)
                     with connection.makefile("rb") as reader:
-                        assert json.loads(reader.readline()) == {"method": "remote-access-get"}
+                        request = json.loads(reader.readline())
+                        deadline = request.pop("_gmux_deadline_ns", None)
+                        assert type(deadline) is int and deadline > time.monotonic_ns(), request
+                        assert request == {"method": "remote-access-get"}
                         # Keep the reply pending until GTK cancels it on shutdown.
                         app.terminate()
                         assert app.wait(timeout=2) == 0

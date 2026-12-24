@@ -337,13 +337,21 @@ impl Store {
         endpoint: ipc::Endpoint,
         local: Option<DaemonId>,
         request: RoutedRequest,
-        cancellation: &gmux_platform::unix::ipc::Cancellation,
+        context: &gmux_platform::unix::ipc::RequestContext,
     ) -> anyhow::Result<BackendReply> {
         match request {
             RoutedRequest::Organization(request) => {
                 let store = self.clone();
-                gmux_client::runtime::blocking(move || store.call_organization(request, local))
-                    .await
+                let state = context.state.clone();
+                gmux_client::runtime::blocking(move || {
+                    if let Some(state) = &state
+                        && !state.begin()
+                    {
+                        return Err(gmux_platform::unix::ipc::RequestTimeout::not_started().into());
+                    }
+                    store.call_organization(request, local)
+                })
+                .await
             }
             RoutedRequest::Execution { target, request } => {
                 let endpoint = target.into_endpoint(endpoint);
@@ -352,19 +360,17 @@ impl Store {
                     execution::Request::Internal(execution::InternalRequest::Hello)
                 ) {
                     return endpoint
-                        .call_async(json!({"method":"_hello"}), Some(cancellation))
+                        .call_async(json!({"method":"_hello"}), context)
                         .await
                         .map(BackendReply::Value);
                 }
                 endpoint
-                    .request_async(request, Some(cancellation))
+                    .request_async(request, context)
                     .await
                     .map(BackendReply::Execution)
             }
             RoutedRequest::Configuration(request) => {
-                match gmux_client::connections::request_async(request, Some(cancellation.clone()))
-                    .await?
-                {
+                match gmux_client::connections::request_async(request, context.clone()).await? {
                     gmux_client::connections::Reply::Execution(reply) => {
                         Ok(BackendReply::Execution(reply))
                     }

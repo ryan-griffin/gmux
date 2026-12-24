@@ -1,6 +1,16 @@
+mod deadline;
+mod outcome;
+mod state;
+pub use deadline::encode_request;
+pub use outcome::{
+    CommittedCreation, RequestTimeout, TimeoutOutcome, decode_response, error_response,
+    parse_response,
+};
+pub use state::{RequestContext, RequestState};
+
 use serde_json::Value;
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::Write,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     os::unix::{
         fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
@@ -8,13 +18,16 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 // Leave time for durable execution saves and GTK organization updates.
 const SERVER_RESPONSE_TIMEOUT: Duration = gmux_protocol::network::CONTROL_TIMEOUT
     .saturating_add(gmux_protocol::network::TIMEOUT)
     .saturating_add(gmux_protocol::network::TIMEOUT);
+
+/// Maximum reply line size for local Unix IPC (matches the stream packet bound).
+pub const MAX_REPLY_BYTES: usize = gmux_protocol::transport::MAX_PACKET;
 
 /// Allow a control reply to arrive after the server's response deadline.
 pub const RESPONSE_TIMEOUT: Duration =
@@ -89,9 +102,60 @@ impl Drop for ControlSlot {
     }
 }
 
+fn timeout_reply(state: &RequestState) -> Value {
+    let ids = state.started_ids();
+    if state.is_started() || ids.is_some() {
+        let mut timeout = RequestTimeout::started(ids);
+        if let Some(warning) = state.started_warning() {
+            timeout = timeout.with_detail(warning);
+        }
+        timeout.to_json()
+    } else if state.is_expired_phase() {
+        RequestTimeout::not_started().to_json()
+    } else {
+        RequestTimeout::unknown().to_json()
+    }
+}
+
+fn wait_for_reply(
+    response: &mpsc::Receiver<Value>,
+    state: &RequestState,
+    completion_deadline: Instant,
+    wake: &Wake,
+) -> Value {
+    match response.recv_timeout(state.remaining()) {
+        Ok(value) => value,
+        Err(mpsc::RecvTimeoutError::Timeout) if state.cancel_if_pending() => {
+            wake.notify();
+            RequestTimeout::not_started().to_json()
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) if state.is_expired_phase() => {
+            RequestTimeout::not_started().to_json()
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) if state.is_started() => {
+            let remaining = completion_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                timeout_reply(state)
+            } else {
+                match response.recv_timeout(remaining) {
+                    Ok(value) => value,
+                    Err(_) => timeout_reply(state),
+                }
+            }
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected)
+            if state.cancel_if_pending() || state.is_expired_phase() =>
+        {
+            RequestTimeout::not_started().to_json()
+        }
+        Err(_) => timeout_reply(state),
+    }
+}
+
 pub struct Request {
     pub body: Value,
     pub reply: mpsc::SyncSender<Value>,
+    pub state: RequestState,
 }
 pub struct Server {
     pub receiver: mpsc::Receiver<Request>,
@@ -143,8 +207,233 @@ pub fn connect_path(path: &Path) -> std::io::Result<ConnectPath<'_>> {
     })
 }
 
-fn connect(path: &Path) -> std::io::Result<UnixStream> {
-    UnixStream::connect(connect_path(path)?.as_path())
+/// Perform one nonblocking local Unix connect attempt while preserving
+/// long socket paths and `NotFound` / `ConnectionRefused` errors. Returns `None` when
+/// the listen backlog is full, so the server is present and the caller can retry.
+pub fn connect_unix_attempt(path: &Path) -> std::io::Result<Option<UnixStream>> {
+    let target = connect_path(path)?;
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    socket.set_nonblocking(true)?;
+    let addr = socket2::SockAddr::unix(target.as_path())?;
+    match socket.connect(&addr) {
+        Ok(()) => Ok(Some(UnixStream::from(OwnedFd::from(socket)))),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn wait_fd(
+    fd: RawFd,
+    events: libc::c_short,
+    deadline: Instant,
+    cancellation: Option<&Cancellation>,
+    on_timeout: impl FnOnce() -> RequestTimeout,
+) -> anyhow::Result<()> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    loop {
+        if let Some(c) = cancellation {
+            c.check()?;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(on_timeout().into());
+        }
+        let ms = remaining
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(i32::MAX as u128) as i32;
+        let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.into());
+        }
+        if ready > 0 {
+            if let Some(c) = cancellation {
+                c.check()?;
+            }
+            return Ok(());
+        }
+    }
+}
+
+fn connect_with_deadline(
+    path: &Path,
+    deadline: Instant,
+    cancellation: Option<&Cancellation>,
+    allow_absent: bool,
+) -> anyhow::Result<Option<UnixStream>> {
+    let mut backoff = Duration::from_millis(2);
+    loop {
+        if let Some(c) = cancellation {
+            c.check()?;
+        }
+        if Instant::now() >= deadline {
+            return Err(RequestTimeout::not_started_with(
+                "Timed out connecting to gmux before sending request; safe to retry",
+            )
+            .into());
+        }
+        match connect_unix_attempt(path) {
+            Ok(Some(stream)) => return Ok(Some(stream)),
+            Ok(None) => {
+                let wait_until = (Instant::now() + backoff).min(deadline);
+                let cancelled = match cancellation {
+                    Some(c) => c.wait_deadline(wait_until),
+                    None => {
+                        std::thread::sleep(wait_until.saturating_duration_since(Instant::now()));
+                        false
+                    }
+                };
+                if cancelled {
+                    anyhow::bail!("Request canceled");
+                }
+                backoff = (backoff * 2).min(Duration::from_millis(25));
+            }
+            Err(error)
+                if allow_absent
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) =>
+            {
+                if let Some(c) = cancellation {
+                    c.check()?;
+                }
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(if allow_absent {
+                    error.into()
+                } else {
+                    anyhow::anyhow!(
+                        "Cannot connect to gmux at {}: {error}. Run gmux serve first.",
+                        path.display()
+                    )
+                });
+            }
+        }
+    }
+}
+
+/// Write all bytes to a nonblocking Unix stream before `deadline`.
+fn write_all_with_deadline(
+    stream: &mut UnixStream,
+    mut bytes: &[u8],
+    deadline: Instant,
+    cancellation: Option<&Cancellation>,
+) -> anyhow::Result<()> {
+    while !bytes.is_empty() {
+        if let Some(c) = cancellation {
+            c.check()?;
+        }
+        if Instant::now() >= deadline {
+            return Err(RequestTimeout::unknown().into());
+        }
+        match stream.write(bytes) {
+            Ok(0) => {
+                if let Some(c) = cancellation {
+                    c.check()?;
+                }
+                return Err(RequestTimeout::disconnected(
+                    None,
+                    "the connection closed before sending the request",
+                )
+                .into());
+            }
+            Ok(written) => bytes = &bytes[written..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                wait_fd(
+                    stream.as_raw_fd(),
+                    libc::POLLOUT,
+                    deadline,
+                    cancellation,
+                    RequestTimeout::unknown,
+                )?;
+            }
+            Err(error) => {
+                if let Some(c) = cancellation {
+                    c.check()?;
+                }
+                return Err(RequestTimeout::from_disconnect(&error, None)
+                    .map_or_else(|| anyhow::Error::from(error), Into::into));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read one newline-terminated reply of at most `limit` bytes from a nonblocking Unix stream.
+/// Any bytes received after the terminating newline in the same read are discarded.
+fn read_line_with_deadline(
+    stream: &mut UnixStream,
+    limit: usize,
+    deadline: Instant,
+    cancellation: Option<&Cancellation>,
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut response = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        if let Some(c) = cancellation {
+            c.check()?;
+        }
+        if Instant::now() >= deadline {
+            return Err(RequestTimeout::unknown().into());
+        }
+        let avail = (limit.saturating_add(1) - response.len()).min(buf.len());
+        match stream.read(&mut buf[..avail]) {
+            Ok(0) => {
+                if let Some(c) = cancellation {
+                    c.check()?;
+                }
+                let detail = if response.is_empty() {
+                    "the connection closed before receiving a reply"
+                } else {
+                    "the connection closed before completing the reply"
+                };
+                return Err(RequestTimeout::disconnected(None, detail).into());
+            }
+            Ok(read) => {
+                let chunk = &buf[..read];
+                if let Some(end) = chunk.iter().position(|&b| b == b'\n') {
+                    response.extend_from_slice(&chunk[..=end]);
+                    break;
+                }
+                response.extend_from_slice(chunk);
+                anyhow::ensure!(response.len() <= limit, "Invalid or oversized reply");
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                wait_fd(
+                    stream.as_raw_fd(),
+                    libc::POLLIN,
+                    deadline,
+                    cancellation,
+                    RequestTimeout::unknown,
+                )?;
+            }
+            Err(error) => {
+                if let Some(c) = cancellation {
+                    c.check()?;
+                }
+                return Err(RequestTimeout::from_disconnect(&error, None)
+                    .map_or_else(|| anyhow::Error::from(error), Into::into));
+            }
+        }
+    }
+    anyhow::ensure!(
+        response.len() <= limit && response.last() == Some(&b'\n'),
+        "Invalid or oversized reply"
+    );
+    Ok(response)
 }
 
 pub struct SocketCleanup {
@@ -318,7 +607,7 @@ impl Server {
                 if fds[1].revents != 0 {
                     break;
                 }
-                let mut stream = match listener.accept() {
+                let stream = match listener.accept() {
                     Ok((stream, _)) => stream,
                     Err(error)
                         if error.kind() == std::io::ErrorKind::WouldBlock
@@ -337,31 +626,58 @@ impl Server {
                     let _slot = slot;
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let stream = Arc::new(stream);
                     let mut line = String::new();
-                    use std::io::Read;
-                    let response =
-                        if BufReader::new(&stream)
-                            .take(1_048_577)
-                            .read_line(&mut line)
-                            .is_err()
-                        {
-                            serde_json::json!({"error": "Could not read request"})
-                        } else if line.len() > 1_048_576 {
-                            serde_json::json!({"error": "Request is too large"})
-                        } else if let Ok(body) = gmux_protocol::json::parse(line.as_bytes()) {
-                            let (reply, response) = mpsc::sync_channel(1);
-                            if sender.try_send(Request { body, reply }).is_err() {
-                                serde_json::json!({"error": "Request queue is full"})
-                            } else {
-                                wake.notify();
-                                response.recv_timeout(SERVER_RESPONSE_TIMEOUT).unwrap_or_else(
-                                |_| serde_json::json!({"error": "Application did not respond"}),
+                    use std::io::{BufRead, Read};
+                    let read = std::io::BufReader::new(&*stream)
+                        .take(
+                            (deadline::MAX_REQUEST_BYTES + deadline::MAX_DEADLINE_PREFIX_BYTES + 1)
+                                as u64,
+                        )
+                        .read_line(&mut line);
+                    let response = if let Err(error) = read {
+                        if error.kind() == std::io::ErrorKind::WouldBlock {
+                            RequestTimeout::not_started_with(
+                                "Timed out reading the request; safe to retry",
                             )
-                            }
+                            .to_json()
                         } else {
-                            serde_json::json!({"error": "Invalid JSON request"})
-                        };
-                    let _ = writeln!(stream, "{response}");
+                            serde_json::json!({"error": "Could not read request"})
+                        }
+                    } else {
+                        match deadline::parse_request_line(&line, SERVER_RESPONSE_TIMEOUT) {
+                            Err(error) => serde_json::json!({"error": error}),
+                            Ok(None) => RequestTimeout::not_started().to_json(),
+                            Ok(Some((body, start_deadline))) => {
+                                let completion_deadline = Instant::now() + SERVER_RESPONSE_TIMEOUT;
+                                let (reply, response) = mpsc::sync_channel(1);
+                                let state = RequestState::with_peer(
+                                    start_deadline,
+                                    Arc::downgrade(&stream),
+                                );
+                                if state.is_disconnected_or_expired() {
+                                    RequestTimeout::not_started().to_json()
+                                } else if sender
+                                    .try_send(Request {
+                                        body,
+                                        reply,
+                                        state: state.clone(),
+                                    })
+                                    .is_err()
+                                {
+                                    serde_json::json!({
+                                        "error": "Request queue is full",
+                                        "outcome": TimeoutOutcome::NotStarted,
+                                    })
+                                } else {
+                                    wake.notify();
+                                    wait_for_reply(&response, &state, completion_deadline, &wake)
+                                }
+                            }
+                        }
+                    };
+                    // One write wakes the client once instead of once per JSON token.
+                    let _ = (&*stream).write_all(format!("{response}\n").as_bytes());
                 });
             }
         });
@@ -394,25 +710,20 @@ pub fn call_if_running(
     request: impl serde::Serialize,
     cancellation: Option<&Cancellation>,
 ) -> anyhow::Result<Option<Value>> {
-    if let Some(cancellation) = cancellation {
-        cancellation.check()?;
-    }
-    let stream = match connect(path) {
-        Ok(stream) => stream,
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            if let Some(cancellation) = cancellation {
-                cancellation.check()?;
-            }
-            return Ok(None);
-        }
-        Err(error) => return Err(error.into()),
+    let now = Instant::now();
+    let connect_deadline = now + SERVER_RESPONSE_TIMEOUT;
+    let read_deadline = now + RESPONSE_TIMEOUT;
+    let Some(stream) = connect_with_deadline(path, connect_deadline, cancellation, true)? else {
+        return Ok(None);
     };
-    call_on(stream, request, cancellation).map(Some)
+    call_on(
+        stream,
+        request,
+        cancellation,
+        connect_deadline,
+        read_deadline,
+    )
+    .map(Some)
 }
 
 /// Interrupt one active control call or stream handshake without waiting for its socket timeout.
@@ -447,6 +758,16 @@ impl Cancellation {
             listener.await;
         }
     }
+    /// Block until cancelled or `deadline` elapses. Returns `true` if cancelled.
+    fn wait_deadline(&self, deadline: Instant) -> bool {
+        use event_listener::Listener;
+        let listener = self.0.canceled.listen();
+        if self.check().is_err() {
+            return true;
+        }
+        let _ = listener.wait_deadline(deadline);
+        self.check().is_err()
+    }
     pub fn check(&self) -> anyhow::Result<()> {
         anyhow::ensure!(!self.0.call.lock().unwrap().stopped, "Request canceled");
         Ok(())
@@ -477,37 +798,36 @@ pub fn call_at_cancellable(
     request: impl serde::Serialize,
     cancellation: Option<&Cancellation>,
 ) -> anyhow::Result<Value> {
-    if let Some(cancellation) = cancellation {
-        cancellation.check()?;
-    }
-    let stream = connect(path).map_err(|e| {
-        anyhow::anyhow!(
-            "Cannot connect to gmux at {}: {e}. Run gmux serve first.",
-            path.display()
-        )
-    })?;
-    call_on(stream, request, cancellation)
+    let now = Instant::now();
+    let connect_deadline = now + SERVER_RESPONSE_TIMEOUT;
+    let read_deadline = now + RESPONSE_TIMEOUT;
+    let stream = connect_with_deadline(path, connect_deadline, cancellation, false)?
+        .expect("allow_absent=false always connects or returns Err");
+    call_on(
+        stream,
+        request,
+        cancellation,
+        connect_deadline,
+        read_deadline,
+    )
 }
 fn call_on(
     mut stream: UnixStream,
     request: impl serde::Serialize,
     cancellation: Option<&Cancellation>,
+    start_deadline: Instant,
+    read_deadline: Instant,
 ) -> anyhow::Result<Value> {
     let _active = cancellation
         .map(|cancellation| cancellation.register(&stream))
         .transpose()?;
-    stream.set_read_timeout(Some(RESPONSE_TIMEOUT))?;
-    stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+    let write_deadline = (Instant::now() + REQUEST_TIMEOUT).min(start_deadline);
     let result = (|| {
-        serde_json::to_writer(&mut stream, &request)?;
-        stream.write_all(b"\n")?;
-        let mut response = String::new();
-        BufReader::new(stream).read_line(&mut response)?;
-        let value = gmux_protocol::json::parse(response.as_bytes())?;
-        if let Some(error) = value.get("error") {
-            anyhow::bail!("{}", error.as_str().unwrap_or("Request failed"));
-        }
-        Ok(value)
+        let bytes = encode_request(&request, Some(start_deadline))?;
+        write_all_with_deadline(&mut stream, &bytes, write_deadline, cancellation)?;
+        let response =
+            read_line_with_deadline(&mut stream, MAX_REPLY_BYTES, read_deadline, cancellation)?;
+        parse_response(&response)
     })();
     if let Some(cancellation) = cancellation {
         cancellation.check()?;
@@ -528,6 +848,28 @@ pub fn companion_at(path: &Path, suffix: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+
+    fn test_connect(path: &Path) -> UnixStream {
+        connect_with_deadline(path, Instant::now() + SERVER_RESPONSE_TIMEOUT, None, false)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn fill_send_buffer(stream: &mut UnixStream) {
+        let fill = [b'z'; 1024];
+        for chunk in [fill.as_slice(), &fill[..1]] {
+            loop {
+                match stream.write(chunk) {
+                    Ok(0) => panic!("unexpected zero write while filling socket buffer"),
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("unexpected error while filling socket buffer: {error}"),
+                }
+            }
+        }
+    }
 
     #[test]
     fn long_ui_socket_can_be_published_probed_and_recovered() {
@@ -538,11 +880,11 @@ mod tests {
         ));
         let (listener, cleanup) = bind_socket(path.clone()).unwrap();
         assert!(bind_socket(path.clone()).is_err());
-        connect(&path).unwrap();
+        let _ = test_connect(&path);
         drop(listener);
         let (_replacement, current) = bind_socket(path.clone()).unwrap();
         drop(cleanup);
-        connect(&path).unwrap();
+        let _ = test_connect(&path);
         drop(current);
         assert!(!path.exists());
     }
@@ -615,7 +957,20 @@ mod tests {
                 .unwrap();
             let mut line = String::new();
             BufReader::new(socket).read_line(&mut line).unwrap();
-            assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), request);
+            assert!(
+                deadline::canonical_deadline_prefix_len(&line).is_some(),
+                "{line}"
+            );
+            let mut decoded = gmux_protocol::json::parse(line.as_bytes()).unwrap();
+            assert!(
+                decoded
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(deadline::DEADLINE_FIELD)
+                    .and_then(|value| value.as_u64())
+                    .is_some()
+            );
+            assert_eq!(decoded, request);
             // A crash after accepting a mutation must never resubmit it elsewhere.
         });
         assert!(call_if_running(&path, serde_json::json!({"method":"new"}), None).is_err());
@@ -691,6 +1046,269 @@ mod tests {
     }
 
     #[test]
+    fn full_listen_backlog_bounds_connect_and_supports_cancellation() {
+        for long in [false, true] {
+            let path = if long {
+                std::env::temp_dir().join(format!(
+                    "{}-{}.ui",
+                    crate::unix::identity::daemon_id().unwrap(),
+                    "b".repeat(99)
+                ))
+            } else {
+                std::env::temp_dir().join(format!(
+                    "gmux-backlog-{}.sock",
+                    crate::unix::identity::daemon_id().unwrap()
+                ))
+            };
+            let target = {
+                let socket =
+                    socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+                        .unwrap();
+                let bind = SocketStage::new(&path).unwrap();
+                let dir = std::fs::File::open(&bind.0).unwrap();
+                let staged = bind.socket();
+                socket
+                    .bind(
+                        &socket2::SockAddr::unix(format!(
+                            "/proc/self/fd/{}/socket",
+                            dir.as_raw_fd()
+                        ))
+                        .unwrap(),
+                    )
+                    .unwrap();
+                socket.listen(0).unwrap();
+                publish(&staged, &path).unwrap();
+                socket
+            };
+            let _blocker = test_connect(&path);
+            assert!(connect_unix_attempt(&path).unwrap().is_none());
+
+            // Short deadline times out instead of blocking or reporting Ok(None).
+            let start = Instant::now();
+            let err = connect_with_deadline(
+                &path,
+                Instant::now() + Duration::from_millis(120),
+                None,
+                true,
+            )
+            .unwrap_err();
+            assert!(start.elapsed() < Duration::from_secs(2));
+            assert_eq!(
+                err.downcast_ref::<RequestTimeout>().unwrap().outcome,
+                TimeoutOutcome::NotStarted
+            );
+
+            // Cancellation wakes the backlog retry loop promptly.
+            let cancellation = Cancellation::default();
+            let cancel_copy = cancellation.clone();
+            let path_copy = path.clone();
+            let waiter = std::thread::spawn(move || {
+                connect_with_deadline(
+                    &path_copy,
+                    Instant::now() + Duration::from_secs(5),
+                    Some(&cancel_copy),
+                    true,
+                )
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            let cancel_at = Instant::now();
+            cancellation.cancel();
+            assert_eq!(
+                waiter.join().unwrap().unwrap_err().to_string(),
+                "Request canceled"
+            );
+            assert!(cancel_at.elapsed() < Duration::from_secs(1));
+
+            // Accepting the blocker unblocks a waiting caller cleanly.
+            let path_copy = path.clone();
+            let waiter = std::thread::spawn(move || {
+                connect_with_deadline(
+                    &path_copy,
+                    Instant::now() + Duration::from_secs(2),
+                    None,
+                    true,
+                )
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            let _accepted_blocker = target.accept().unwrap();
+            assert!(waiter.join().unwrap().unwrap().is_some());
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn deadline_bounded_read_handles_partial_chunks_limits_and_eof() {
+        // Multi-chunk partial reads assemble into the exact framed reply.
+        let (mut client, mut peer) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        peer.write_all(b"hel").unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            peer.write_all(b"lo\n").unwrap();
+        });
+        assert_eq!(
+            read_line_with_deadline(
+                &mut client,
+                64,
+                Instant::now() + Duration::from_secs(2),
+                None
+            )
+            .unwrap(),
+            b"hello\n"
+        );
+        writer.join().unwrap();
+
+        // Each chunk gap stays below the 180 ms absolute deadline, so a per-read
+        // timeout would succeed while the absolute deadline must time out.
+        let (mut client, mut peer) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(180);
+        let writer = std::thread::spawn(move || {
+            for chunk in [b"a".as_slice(), b"b", b"c", b"d", b"e", b"\n"] {
+                if peer.write_all(chunk).is_err() {
+                    break;
+                }
+                if !chunk.ends_with(b"\n") {
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+            }
+        });
+        let err = read_line_with_deadline(&mut client, 64, deadline, None).unwrap_err();
+        drop(client);
+        assert_eq!(
+            err.downcast_ref::<RequestTimeout>().unwrap().outcome,
+            TimeoutOutcome::Unknown
+        );
+        writer.join().unwrap();
+
+        // Exact limit ending in newline succeeds; limit + 1 and unterminated data fail.
+        let mut exact = vec![b'a'; 1023];
+        exact.push(b'\n');
+        let (mut client, mut peer) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        peer.write_all(&exact).unwrap();
+        assert_eq!(
+            read_line_with_deadline(
+                &mut client,
+                1024,
+                Instant::now() + Duration::from_secs(1),
+                None
+            )
+            .unwrap(),
+            exact
+        );
+
+        let mut exact_over = vec![b'a'; 1024];
+        exact_over.push(b'\n');
+        for oversized in [exact_over, vec![b'a'; 1025]] {
+            let (mut client, mut peer) = UnixStream::pair().unwrap();
+            client.set_nonblocking(true).unwrap();
+            peer.write_all(&oversized).unwrap();
+            let err = read_line_with_deadline(
+                &mut client,
+                1024,
+                Instant::now() + Duration::from_secs(1),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), "Invalid or oversized reply");
+        }
+
+        // Clean and truncated EOF both report an unknown disconnect with guidance.
+        for (partial, detail) in [
+            (None, "before receiving a reply"),
+            (
+                Some(b"{\"partial\":".as_slice()),
+                "before completing the reply",
+            ),
+        ] {
+            let (mut client, mut peer) = UnixStream::pair().unwrap();
+            client.set_nonblocking(true).unwrap();
+            if let Some(bytes) = partial {
+                peer.write_all(bytes).unwrap();
+            }
+            drop(peer);
+            let err = read_line_with_deadline(
+                &mut client,
+                1024,
+                Instant::now() + Duration::from_secs(1),
+                None,
+            )
+            .unwrap_err();
+            let timeout = err.downcast_ref::<RequestTimeout>().unwrap();
+            assert_eq!(timeout.outcome, TimeoutOutcome::Unknown);
+            assert!(timeout.message.contains(detail));
+            assert!(timeout.message.contains("check state before retrying"));
+        }
+    }
+
+    #[test]
+    fn deadline_bounded_write_handles_backpressure_disconnects_and_cancellation() {
+        // Fill the send buffer, then slowly drain less than the payload across the deadline.
+        let (mut client, mut peer) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        fill_send_buffer(&mut client);
+        let deadline = Instant::now() + Duration::from_millis(180);
+        let drainer = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut chunk = [0u8; 1024];
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_millis(60));
+                if peer.read(&mut chunk).unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+        });
+        let payload = vec![b'x'; 16 * 1024];
+        let err = write_all_with_deadline(&mut client, &payload, deadline, None).unwrap_err();
+        drop(client);
+        assert_eq!(
+            err.downcast_ref::<RequestTimeout>().unwrap().outcome,
+            TimeoutOutcome::Unknown
+        );
+        drainer.join().unwrap();
+
+        // Writing to a closed peer surfaces an unknown disconnect with guidance.
+        let (mut client, peer) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        drop(peer);
+        let err = write_all_with_deadline(
+            &mut client,
+            b"hello\n",
+            Instant::now() + Duration::from_secs(1),
+            None,
+        )
+        .unwrap_err();
+        let timeout = err.downcast_ref::<RequestTimeout>().unwrap();
+        assert_eq!(timeout.outcome, TimeoutOutcome::Unknown);
+        assert!(timeout.message.contains("connection broke"));
+
+        // Cancellation interrupts a blocked write promptly.
+        let (mut client, _peer) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        fill_send_buffer(&mut client);
+        let cancellation = Cancellation::default();
+        let _active = cancellation.register(&client).unwrap();
+        let cancel_copy = cancellation.clone();
+        let waiter = std::thread::spawn(move || {
+            write_all_with_deadline(
+                &mut client,
+                b"blocked\n",
+                Instant::now() + Duration::from_secs(5),
+                Some(&cancel_copy),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        let cancel_at = Instant::now();
+        cancellation.cancel();
+        assert_eq!(
+            waiter.join().unwrap().unwrap_err().to_string(),
+            "Request canceled"
+        );
+        assert!(cancel_at.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
     fn wake_coalesces_notifications_and_rearms_after_drain() {
         let wake = Wake::new().unwrap();
         let mut fd = libc::pollfd {
@@ -716,5 +1334,263 @@ mod tests {
         assert_eq!(ready(&mut fd), 1);
         wake.drain();
         assert_eq!(ready(&mut fd), 0);
+    }
+
+    #[test]
+    fn call_at_preserves_disconnect_and_structured_timeout_outcomes() {
+        let path = std::env::temp_dir().join(format!(
+            "gmux-timeout-outcome-{}.sock",
+            crate::unix::identity::daemon_id().unwrap()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let ids = CommittedCreation {
+            daemon: gmux_protocol::model::DaemonId::from_bytes([0x12; 16]),
+            tab: 3,
+            pane: 9,
+        };
+        let server = std::thread::spawn(move || {
+            let (disconnected, _) = listener.accept().unwrap();
+            drop(disconnected);
+
+            let (mut reply_peer, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&reply_peer).read_line(&mut line).unwrap();
+            let payload = error_response(&RequestTimeout::started(Some(ids)).into());
+            writeln!(reply_peer, "{payload}").unwrap();
+        });
+
+        let disconnect = call_at(&path, serde_json::json!({"method": "new"})).unwrap_err();
+        let disconnect = disconnect.downcast_ref::<RequestTimeout>().unwrap();
+        assert_eq!(disconnect.outcome, TimeoutOutcome::Unknown);
+        assert_eq!(disconnect.created, None);
+        assert!(disconnect.message.contains("connection "));
+        assert!(disconnect.message.contains("check state before retrying"));
+
+        let structured = call_at(&path, serde_json::json!({"method": "new"})).unwrap_err();
+        let structured = structured.downcast_ref::<RequestTimeout>().unwrap();
+        assert_eq!(structured.outcome, TimeoutOutcome::Started);
+        assert_eq!(structured.created, Some(ids));
+
+        server.join().unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn pending_request_expires_and_wakes_on_start_timeout() {
+        let (_tx, rx) = mpsc::sync_channel::<Value>(1);
+        let wake = Wake::new().unwrap();
+        let state = RequestState::with_deadline(Instant::now() + Duration::from_millis(30));
+        let reply = wait_for_reply(
+            &rx,
+            &state,
+            state.deadline() + Duration::from_secs(1),
+            &wake,
+        );
+        assert_eq!(reply["outcome"], "not_started");
+        assert!(state.is_expired());
+        assert!(state.is_expired_phase());
+        assert!(!state.begin());
+        let mut pfd = libc::pollfd {
+            fd: wake.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 1);
+        wake.drain();
+
+        let (tx, rx) = mpsc::sync_channel::<Value>(1);
+        drop(tx);
+        let state = RequestState::with_deadline(Instant::now() + Duration::from_secs(1));
+        let reply = wait_for_reply(&rx, &state, state.deadline(), &wake);
+        assert_eq!(reply["outcome"], "not_started");
+        assert!(state.is_expired_phase());
+    }
+
+    #[test]
+    fn claimed_request_finishes_within_completion_cap_and_reports_started_ids() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let wake = Wake::new().unwrap();
+        let state = RequestState::with_deadline(Instant::now() + Duration::from_millis(40));
+        assert!(state.begin());
+        let completion = state.deadline() + Duration::from_secs(1);
+        let responder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(70));
+            tx.send(serde_json::json!({"ok": true})).unwrap();
+        });
+        let reply = wait_for_reply(&rx, &state, completion, &wake);
+        responder.join().unwrap();
+        assert_eq!(reply, serde_json::json!({"ok": true}));
+
+        let (_tx, rx) = mpsc::sync_channel::<Value>(1);
+        let state = RequestState::with_deadline(Instant::now() + Duration::from_millis(30));
+        assert!(state.begin());
+        let ids = CommittedCreation {
+            daemon: crate::unix::identity::daemon_id().unwrap(),
+            tab: 3,
+            pane: 9,
+        };
+        state.record_started(ids);
+        let completion = state.deadline() + Duration::from_millis(30);
+        let reply = wait_for_reply(&rx, &state, completion, &wake);
+        assert!(Instant::now() >= completion);
+        assert!(!state.is_expired());
+        assert_eq!(reply["outcome"], "started");
+        assert_eq!(reply["daemon"], serde_json::json!(ids.daemon));
+        assert_eq!(reply["tab"], 3);
+        assert_eq!(reply["pane"], 9);
+    }
+
+    #[test]
+    fn forwarded_request_reports_ambiguous_or_started_outcome() {
+        let (_tx, rx) = mpsc::sync_channel::<Value>(1);
+        let wake = Wake::new().unwrap();
+        let forwarded = RequestState::with_deadline(Instant::now() + Duration::from_millis(30));
+        assert!(forwarded.mark_forwarded());
+        assert!(!forwarded.cancel_if_pending());
+        assert!(!forwarded.begin());
+        let far_completion = forwarded.deadline() + Duration::from_secs(2);
+        let reply = wait_for_reply(&rx, &forwarded, far_completion, &wake);
+        assert!(Instant::now() < far_completion);
+        assert_eq!(reply["outcome"], "unknown");
+
+        let ids = CommittedCreation {
+            daemon: crate::unix::identity::daemon_id().unwrap(),
+            tab: 7,
+            pane: 8,
+        };
+        forwarded.record_started(ids);
+        let reply = wait_for_reply(&rx, &forwarded, far_completion, &wake);
+        assert_eq!(reply["outcome"], "started");
+        assert_eq!(reply["daemon"], serde_json::json!(ids.daemon));
+        assert_eq!(reply["tab"], 7);
+        assert_eq!(reply["pane"], 8);
+
+        let acked = RequestState::with_deadline(Instant::now() + Duration::from_millis(30));
+        assert!(acked.mark_forwarded());
+        acked.mark_forwarded_started(Some("save failed"));
+        assert!(acked.is_started());
+        let completion = acked.deadline() + Duration::from_millis(30);
+        let reply = wait_for_reply(&rx, &acked, completion, &wake);
+        assert!(Instant::now() >= completion);
+        assert_eq!(reply["outcome"], "started");
+        assert!(reply["error"].as_str().unwrap().contains("save failed"));
+
+        let pending = RequestState::with_deadline(Instant::now() + Duration::from_secs(1));
+        pending.mark_forwarded_started(None);
+        assert!(!pending.is_started());
+        assert!(pending.cancel_if_pending());
+        pending.mark_forwarded_started(None);
+        assert!(pending.is_expired_phase());
+    }
+
+    #[test]
+    fn peer_close_cancels_unclaimed_request_while_allowing_shut_wr() {
+        let (server, peer) = UnixStream::pair().unwrap();
+        let server = Arc::new(server);
+        let state = RequestState::with_peer(
+            Instant::now() + Duration::from_secs(1),
+            Arc::downgrade(&server),
+        );
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(!state.peer_disconnected());
+        assert!(state.begin());
+
+        let (server, peer) = UnixStream::pair().unwrap();
+        let server = Arc::new(server);
+        let state = RequestState::with_peer(
+            Instant::now() + Duration::from_secs(1),
+            Arc::downgrade(&server),
+        );
+        drop(peer);
+        assert!(state.peer_disconnected());
+        assert!(!state.begin());
+        assert!(state.is_expired_phase());
+
+        let (server, _peer) = UnixStream::pair().unwrap();
+        let server = Arc::new(server);
+        let state = RequestState::with_peer(
+            Instant::now() + Duration::from_secs(1),
+            Arc::downgrade(&server),
+        );
+        drop(server);
+        assert!(state.peer_disconnected());
+        assert!(!state.begin());
+        assert!(state.is_expired_phase());
+    }
+
+    #[test]
+    fn server_rejects_expired_invalid_and_oversized_requests_and_strips_deadline() {
+        let path = std::env::temp_dir().join(format!(
+            "gmux-deadline-meta-{}.sock",
+            crate::unix::identity::daemon_id().unwrap()
+        ));
+        let server = Server::start_at(path.clone(), Wake::new().unwrap()).unwrap();
+        let send_raw = |line: String| -> Value {
+            let mut stream = test_connect(&path);
+            stream.set_nonblocking(false).unwrap();
+            stream.write_all(line.as_bytes()).unwrap();
+            let mut reply = String::new();
+            BufReader::new(&stream).read_line(&mut reply).unwrap();
+            gmux_protocol::json::parse(reply.as_bytes()).unwrap()
+        };
+
+        let expired = send_raw("{\"_gmux_deadline_ns\":0,\"method\":\"new\"}\n".into());
+        assert_eq!(expired["outcome"], "not_started");
+        let invalid = send_raw("{\"_gmux_deadline_ns\":\"bad\",\"method\":\"new\"}\n".into());
+        assert_eq!(invalid["error"], "Invalid request deadline");
+        let stalled = send_raw("{\"method\":\"new\"".into());
+        assert_eq!(stalled["outcome"], "not_started");
+
+        let max_body = format!(
+            r#"{{"p":"{}"}}"#,
+            "x".repeat(deadline::MAX_REQUEST_BYTES - r#"{"p":""}"#.len() - 1)
+        );
+        let max_over_body = format!(
+            r#"{{"p":"{}"}}"#,
+            "x".repeat(deadline::MAX_REQUEST_BYTES - r#"{"p":""}"#.len())
+        );
+        let too_big = send_raw(format!(
+            "{{\"_gmux_deadline_ns\":{},{}}}\n",
+            u64::MAX,
+            &max_over_body[1..max_over_body.len() - 1]
+        ));
+        assert_eq!(too_big["error"], "Request is too large");
+        assert!(server.receiver.try_recv().is_err());
+
+        let exact_line = format!(
+            "{{\"_gmux_deadline_ns\":{},{}}}\n",
+            u64::MAX,
+            &max_body[1..max_body.len() - 1]
+        );
+        assert_eq!(
+            exact_line.len(),
+            deadline::MAX_REQUEST_BYTES + deadline::MAX_DEADLINE_PREFIX_BYTES
+        );
+        let client_path = path.clone();
+        let client = std::thread::spawn(move || {
+            let mut stream = test_connect(&client_path);
+            stream.set_nonblocking(false).unwrap();
+            stream.write_all(exact_line.as_bytes()).unwrap();
+            let mut reply = String::new();
+            BufReader::new(&stream).read_line(&mut reply).unwrap();
+            gmux_protocol::json::parse(reply.as_bytes()).unwrap()
+        });
+        let received = server
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(received.body.get(deadline::DEADLINE_FIELD).is_none());
+        assert!(
+            received
+                .state
+                .deadline()
+                .saturating_duration_since(Instant::now())
+                <= SERVER_RESPONSE_TIMEOUT
+        );
+        received
+            .reply
+            .send(serde_json::json!({"ok": true}))
+            .unwrap();
+        assert_eq!(client.join().unwrap()["ok"], true);
     }
 }

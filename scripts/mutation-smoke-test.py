@@ -111,10 +111,14 @@ with AppFixture(prefix="gmux-mutations-", shell_script=shell) as fixture, \
         assert name(fixture.rpc("_state"), tab) == "Unsaved"
         assert execution.read_text() == "{broken"
         execution.write_bytes(saved)
-        # An abandoned caller cannot suppress publication or persistence.
-        with pending(fixture, "rename", tab=tab, name="Abandoned"):
-            pass
-        wait_for(lambda: name(fixture.rpc("_state"), tab) == "Abandoned")
+        # A caller that disconnects after the daemon claims the mutation cannot
+        # suppress publication or persistence.
+        with (fixture.config / ".execution.json.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with pending(fixture, "rename", tab=tab, name="Abandoned"):
+                wait_for(lambda: name(fixture.rpc("_state"), tab) == "Abandoned")
+                wait_for(lambda: blocked(daemon))
+            fcntl.flock(lock, fcntl.LOCK_UN)
         wait_for(lambda: json.loads(execution.read_text())["tabs"][0]["name"] == "Abandoned")
 
     with scenario("process exits remain live while settings wait for durability"):

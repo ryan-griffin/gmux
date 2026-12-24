@@ -6,7 +6,9 @@ import json
 import os
 import signal
 import shutil
+import socket
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 import shlex
 import subprocess
@@ -477,6 +479,34 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         launcher = a.start(cli, "--connection", "local", stdout=log, stderr=log)
         assert launcher.wait(timeout=8) == 0
         assert view()["daemon"] == identities[0]
+
+    with scenario("disconnected GTK callers cancel queued tabs but keep the workspace of a created one"):
+        @contextmanager
+        def request(**body):
+            with socket.socket(socket.AF_UNIX) as connection:
+                connection.settimeout(8)
+                connection.connect(a.env["GMUX_SOCKET"] + ".ui")
+                connection.sendall((json.dumps(body) + "\n").encode())
+                yield connection
+
+        workspace = a.rpc("workspace-add", name="Disconnected")["workspace"]
+        daemon_names = lambda: [item["name"] for item in a.rpc("_state", client=False)["execution"]["tabs"]]
+        with (a.config / ".execution.json.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with request(method="new", name="Created", workspace=workspace):
+                wait_for(lambda: "Created" in daemon_names())
+            # The blocked save still occupies GTK's local queue.
+            with request(method="new", name="Queued", workspace=workspace,
+                         _gmux_deadline_ns=time.monotonic_ns() + 200_000_000) as expired:
+                assert json.loads(expired.makefile("rb").readline())["outcome"] == "not_started"
+            with request(method="new", name="Queued", workspace=workspace):
+                pass
+        wait_for(lambda: any(item["name"] == "Created" and item["workspace"] == workspace for item in view()["tabs"]))
+        # A later local command proves that GTK has passed both queued requests.
+        created = next(item["id"] for item in view()["tabs"] if item["name"] == "Created")
+        a.rpc("close-tab", tab=created, connection="local")
+        assert "Queued" not in daemon_names()
+        a.rpc("workspace-remove", workspace=workspace)
 
     with scenario("local and remote tabs show the owning active pane's branch and share subscriptions between windows"):
         for index in range(3):

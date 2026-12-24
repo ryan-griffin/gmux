@@ -24,6 +24,7 @@ fn snapshot(daemon: DaemonId) -> CommandReply {
 }
 
 /// Exercise the real framing and endpoint APIs with a controlled socket peer.
+/// A null reply closes the TCP connection after reading the request.
 fn peer(tcp: bool, replies: Vec<Value>) -> (Endpoint, std::thread::JoinHandle<()>) {
     let daemon = DaemonId::from_bytes([1; 16]);
     if tcp {
@@ -53,7 +54,9 @@ fn peer(tcp: bool, replies: Vec<Value>) -> (Endpoint, std::thread::JoinHandle<()
                 .unwrap();
                 let request = read_json(&mut reader, 4096).unwrap();
                 assert_ne!(request["method"], "_execution");
-                write_json(&mut socket, &reply).unwrap();
+                if !reply.is_null() {
+                    write_json(&mut socket, &reply).unwrap();
+                }
             }
         });
         (endpoint, server)
@@ -118,7 +121,7 @@ fn sync_async_and_queued_execution_preserve_payloads_and_errors_on_both_transpor
                         point: None,
                         formats: gmux_protocol::control::OutputFormat::TextHtml,
                     },
-                    None,
+                    &RequestContext::default(),
                 )
                 .await
                 .unwrap();
@@ -348,4 +351,156 @@ fn unix_control_replies_do_not_require_resolving_implicit_targets() {
         "Daemon rejected the directory"
     );
     server.join().unwrap();
+}
+
+#[test]
+fn unix_control_paths_decode_structured_timeout_outcomes() {
+    use gmux_platform::unix::ipc::{CommittedCreation, RequestTimeout, TimeoutOutcome};
+
+    let daemon = DaemonId::from_bytes([0xab; 16]);
+    let ids = CommittedCreation {
+        daemon,
+        tab: 7,
+        pane: 42,
+    };
+    let started = RequestTimeout::started(Some(ids)).to_json();
+    let not_started = RequestTimeout::not_started().to_json();
+    let (endpoint, server) = peer(
+        false,
+        vec![started.clone(), started.clone(), not_started, started],
+    );
+    let Endpoint::Unix { ref control, .. } = endpoint else {
+        unreachable!();
+    };
+    let command = Command::Tab(TabCommand::Split {
+        pane: Some(7),
+        down: false,
+    });
+
+    let err = endpoint.call(&command).unwrap_err();
+    let timeout = err.downcast_ref::<RequestTimeout>().unwrap();
+    assert_eq!(timeout.outcome, TimeoutOutcome::Started);
+    assert_eq!(timeout.created, Some(ids));
+
+    let err = endpoint
+        .execute(&ExecutionRequest::State, None)
+        .err()
+        .unwrap();
+    let timeout = err.downcast_ref::<RequestTimeout>().unwrap();
+    assert_eq!(timeout.outcome, TimeoutOutcome::Started);
+    assert_eq!(timeout.created, Some(ids));
+
+    let err = runtime::block_on(endpoint.request_async(
+        gmux_protocol::control::Request::Layout(command),
+        &RequestContext::default(),
+    ))
+    .err()
+    .unwrap();
+    let timeout = err.downcast_ref::<RequestTimeout>().unwrap();
+    assert_eq!(timeout.outcome, TimeoutOutcome::NotStarted);
+    assert_eq!(timeout.created, None);
+
+    let err = runtime::block_on(Endpoint::call_unix_if_running(
+        control,
+        json!({"method": "hello"}),
+        &RequestContext::default(),
+    ))
+    .unwrap_err();
+    let timeout = err.downcast_ref::<RequestTimeout>().unwrap();
+    assert_eq!(timeout.outcome, TimeoutOutcome::Started);
+    assert_eq!(timeout.created, Some(ids));
+
+    server.join().unwrap();
+}
+
+#[test]
+fn forwarded_tcp_requests_can_be_canceled_until_sent_and_report_outcomes() {
+    use gmux_platform::unix::ipc::{RequestState, TimeoutOutcome};
+    use std::io::{ErrorKind, Read};
+
+    let forwarded = |remaining| RequestContext {
+        cancellation: None,
+        state: Some(RequestState::with_deadline(Instant::now() + remaining)),
+    };
+    let outcome = |error: &anyhow::Error| {
+        error
+            .downcast_ref::<RequestTimeout>()
+            .map(|timeout| timeout.outcome)
+    };
+
+    // The daemon closes after reading each request.
+    for (context, expected) in [
+        (
+            forwarded(Duration::from_secs(5)),
+            Some(TimeoutOutcome::Unknown),
+        ),
+        (RequestContext::default(), None),
+    ] {
+        let (endpoint, server) = peer(true, vec![Value::Null]);
+        let error = runtime::block_on(endpoint.execute_async(&ExecutionRequest::State, &context))
+            .err()
+            .unwrap();
+        assert_eq!(outcome(&error), expected, "{error}");
+        server.join().unwrap();
+    }
+    let timed_out = forwarded_tcp_error(std::io::Error::from(ErrorKind::TimedOut).into());
+    assert_eq!(outcome(&timed_out), Some(TimeoutOutcome::Unknown));
+
+    #[derive(Clone, Copy, Debug)]
+    enum Setup {
+        Close,
+        Stall,
+        CancelBeforeReply,
+    }
+    for setup in [Setup::Close, Setup::Stall, Setup::CancelBeforeReply] {
+        let daemon = DaemonId::from_bytes([1; 16]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = Endpoint::tcp(
+            listener.local_addr().unwrap().to_string(),
+            Default::default(),
+            Some(daemon),
+        );
+        let context = forwarded(match setup {
+            Setup::Stall => Duration::from_millis(100),
+            _ => Duration::from_secs(5),
+        });
+        let state = context.state.clone().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            read_json(&mut reader, 4096).unwrap();
+            match setup {
+                Setup::Close => return,
+                Setup::Stall => {}
+                Setup::CancelBeforeReply => {
+                    assert!(state.cancel_if_pending());
+                    write_json(
+                        &mut socket,
+                        &ConnectionInfo {
+                            version: gmux_protocol::transport::VERSION,
+                            daemon,
+                            home_directory: "/home/test".into(),
+                            machine_kind: MachineKind::Server,
+                            hostname: "test".into(),
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+            let mut sent = Vec::new();
+            reader.read_to_end(&mut sent).unwrap();
+            assert!(sent.is_empty(), "A canceled request was sent");
+        });
+        let started = Instant::now();
+        let error = runtime::block_on(endpoint.execute_async(&ExecutionRequest::State, &context))
+            .err()
+            .unwrap();
+        assert_eq!(
+            outcome(&error),
+            Some(TimeoutOutcome::NotStarted),
+            "{setup:?}: {error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2), "{setup:?}");
+        server.join().unwrap();
+    }
 }

@@ -70,12 +70,17 @@ pub(crate) async fn read_json_bytes(
         .take(limit as u64 + 1)
         .read_until(b'\n', &mut bytes)
         .await?;
-    anyhow::ensure!(
-        bytes.len() <= limit && bytes.last() == Some(&b'\n'),
-        "Invalid or oversized network message"
-    );
+    anyhow::ensure!(bytes.len() <= limit, "Invalid or oversized network message");
+    if bytes.last() != Some(&b'\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "Connection closed before completing the message",
+        )
+        .into());
+    }
     Ok(bytes)
 }
+#[cfg(test)]
 pub(crate) async fn read_json(
     reader: &mut (impl AsyncBufRead + Unpin),
     limit: usize,
