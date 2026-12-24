@@ -2,6 +2,9 @@
 use super::*;
 use crate::persistence::SaveMode;
 
+/// Pause after a failed accept, which usually means no descriptor is free.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
 /// Run without initializing GTK or creating a graphics context.
 pub fn run() -> anyhow::Result<()> {
     let path = gmux_platform::unix::ipc::socket_path();
@@ -42,6 +45,7 @@ pub fn run() -> anyhow::Result<()> {
     let mut remote_turn = false;
     let mut next_metadata = Instant::now();
     let mut next_held = Instant::now();
+    let mut accept_retry: Option<Instant> = None;
     let mut quit_at = None;
     let mut fds = Vec::new();
     let mut pane_indices = Vec::new();
@@ -67,7 +71,11 @@ pub fn run() -> anyhow::Result<()> {
         fds.clear();
         fds.extend([
             libc::pollfd {
-                fd: listener.as_raw_fd(),
+                fd: if accept_retry.is_some_and(|retry| now < retry) {
+                    -1
+                } else {
+                    listener.as_raw_fd()
+                },
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -158,6 +166,7 @@ pub fn run() -> anyhow::Result<()> {
                 .values()
                 .any(Frontend::input_pending)
                 .then_some(now),
+            accept_retry.filter(|retry| now < *retry),
             attached.then_some(next_metadata),
             daemon.password_poll,
             daemon.next_update(),
@@ -212,12 +221,21 @@ pub fn run() -> anyhow::Result<()> {
             for _ in 0..8 {
                 match listener.accept() {
                     Ok((socket, _)) => {
+                        accept_retry = None;
                         if daemon.admit_frontend(socket)? {
                             next_metadata = Instant::now();
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(e) => return Err(e.into()),
+                    Err(error) => {
+                        // Running out of descriptors must not end the terminals. The
+                        // caller stays queued, so pause instead of spinning on it.
+                        if accept_retry.is_none() {
+                            eprintln!("Could not accept a frontend: {error}");
+                        }
+                        accept_retry = Some(Instant::now() + ACCEPT_RETRY);
+                        break;
+                    }
                 }
             }
         }

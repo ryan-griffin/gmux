@@ -10,7 +10,7 @@ import socket
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 
 from cargo_test_support import cargo_binary
 from daemon_test_support import stop_daemon
@@ -73,21 +73,25 @@ with AppFixture() as fixture, scenario("shutdown preserves replaced control and 
     control.unlink()
 
 
-with AppFixture() as fixture, scenario("control requests resume after the daemon runs out of descriptors"):
+with AppFixture() as fixture, scenario("running out of descriptors delays new clients without stopping the daemon"):
     daemon = fixture.start(binary, "serve")
     wait_for(lambda: fixture.rpc("status")["pid"] == daemon.pid)
+    pane = fixture.rpc("new")["pane"]
     used = {int(name) for name in os.listdir(f"/proc/{daemon.pid}/fd")}
     available = min(set(range(len(used) + 1)) - used)
     limits = resource.prlimit(daemon.pid, resource.RLIMIT_NOFILE)
     resource.prlimit(daemon.pid, resource.RLIMIT_NOFILE, (available, limits[1]))
-    with socket.socket(socket.AF_UNIX) as peer:
+    with socket.socket(socket.AF_UNIX) as peer, socket.socket(socket.AF_UNIX) as stream:
         peer.settimeout(5)
         peer.connect(fixture.env["GMUX_SOCKET"])
         peer.sendall(b'{"method":"status"}\n')
+        stream.connect(fixture.env["GMUX_SOCKET"] + ".stream")
         time.sleep(0.2)
+        assert daemon.poll() is None, "Running out of descriptors stopped the daemon"
         resource.prlimit(daemon.pid, resource.RLIMIT_NOFILE, limits)
         assert json.loads(peer.makefile().readline())["pid"] == daemon.pid
-    assert fixture.rpc("status")["pid"] == daemon.pid
+    with closing(Client(fixture, pane)):
+        assert fixture.rpc("status")["pid"] == daemon.pid
 
 
 with AppFixture(shell_script="#!/bin/sh\ngmux status > status.json && exec sleep 20\n") as fixture, scenario("pane CLI resolves relative daemon socket"):

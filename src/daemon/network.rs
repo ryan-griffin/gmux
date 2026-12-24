@@ -196,8 +196,15 @@ fn accept(
                 }
                 break;
             }
-            let Ok((stream, _)) = listener.0.accept() else {
-                continue;
+            let stream = match listener.0.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) => {
+                    if error.kind() != std::io::ErrorKind::WouldBlock {
+                        // Without a free descriptor the listener stays readable.
+                        unsafe { libc::poll(&mut fds[1], 1, 100) };
+                    }
+                    continue;
+                }
             };
             let deadline = Instant::now() + TIMEOUT;
             let mut sockets = clients.sockets.lock().unwrap();
