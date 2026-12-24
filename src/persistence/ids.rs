@@ -82,6 +82,7 @@ fn reserve_ids_at(path: &Path, daemon: DaemonId, minimum: u64) -> anyhow::Result
 
 pub(crate) enum AllocResult {
     Allocated(u64),
+    Cancelled,
     NeedRefill,
     Exhausted,
 }
@@ -175,21 +176,31 @@ impl IdAllocator {
         &self.path
     }
 
-    pub(crate) fn allocate(&mut self, count: u64) -> AllocResult {
+    /// Claim the request only when its entire range is durable.
+    pub(crate) fn allocate_if(&mut self, count: u64, begin: impl FnOnce() -> bool) -> AllocResult {
         assert!(count >= 1, "ID allocation count must be positive");
-        let Some(last) = self.next_id.checked_add(count - 1) else {
+        let Some(last) = self
+            .next_id
+            .checked_add(count - 1)
+            .filter(|&id| id <= MAX_ID)
+        else {
             return AllocResult::Exhausted;
         };
-        if last <= self.reserved_through {
-            let first = self.next_id;
-            // Safe: last <= reserved_through <= MAX_ID < u64::MAX.
-            self.next_id = last + 1;
-            AllocResult::Allocated(first)
-        } else if last <= MAX_ID {
-            AllocResult::NeedRefill
-        } else {
-            AllocResult::Exhausted
+        if last > self.reserved_through {
+            return AllocResult::NeedRefill;
         }
+        if !begin() {
+            return AllocResult::Cancelled;
+        }
+        let first = self.next_id;
+        // Safe: last <= reserved_through <= MAX_ID < u64::MAX.
+        self.next_id = last + 1;
+        AllocResult::Allocated(first)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocate(&mut self, count: u64) -> AllocResult {
+        self.allocate_if(count, || true)
     }
 
     fn remaining(&self) -> u64 {

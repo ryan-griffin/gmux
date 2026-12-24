@@ -28,6 +28,7 @@ struct State {
 struct Update {
     config: gmux_protocol::network::RemoteAccess,
     reply: mpsc::SyncSender<Value>,
+    state: gmux_platform::unix::ipc::RequestState,
 }
 struct Worker {
     requests: Option<mpsc::SyncSender<Update>>,
@@ -83,6 +84,9 @@ impl RemoteAccess {
         matches!(method, "remote-access-get" | "remote-access-set")
     }
     pub fn handle(&mut self, daemon: DaemonId, request: gmux_platform::unix::ipc::Request) {
+        if request.state.is_expired() {
+            return;
+        }
         let result = (|| -> anyhow::Result<Option<Value>> {
             match serde_json::from_value(request.body)? {
                 Request::RemoteAccessGet => {
@@ -102,9 +106,18 @@ impl RemoteAccess {
                         .try_send(Update {
                             config: remote_access,
                             reply: request.reply.clone(),
+                            state: request.state,
                         })
-                        .map_err(|_| {
-                            anyhow::anyhow!("Remote access update queue is full or closed")
+                        .map_err(|error| {
+                            let message = match error {
+                                mpsc::TrySendError::Full(_) => "Remote access update queue is full",
+                                mpsc::TrySendError::Disconnected(_) => {
+                                    "Remote access update queue is closed"
+                                }
+                            };
+                            anyhow::Error::from(
+                                gmux_platform::unix::ipc::RequestTimeout::not_started_with(message),
+                            )
                         })?;
                     Ok(None)
                 }
@@ -113,7 +126,7 @@ impl RemoteAccess {
         let response = match result {
             Ok(None) => return,
             Ok(Some(value)) => value,
-            Err(error) => json!({"error":error.to_string()}),
+            Err(error) => gmux_platform::unix::ipc::error_response(&error),
         };
         let _ = request.reply.try_send(response);
     }
@@ -203,13 +216,25 @@ impl State {
     }
 }
 impl Worker {
-    fn start(mut state: State, status: Arc<Mutex<Status>>, daemon: DaemonId) -> Self {
+    fn start(state: State, status: Arc<Mutex<Status>>, daemon: DaemonId) -> Self {
+        Self::start_with_save(state, status, daemon, |config| {
+            storage::save("remote-access.json", config)
+        })
+    }
+
+    fn start_with_save(
+        mut state: State,
+        status: Arc<Mutex<Status>>,
+        daemon: DaemonId,
+        save: impl Fn(&gmux_protocol::network::RemoteAccess) -> anyhow::Result<()> + Send + 'static,
+    ) -> Self {
         let (requests, receiver) = mpsc::sync_channel::<Update>(32);
         let thread = std::thread::spawn(move || {
             for update in receiver {
-                let result = state.set(update.config, daemon, |config| {
-                    storage::save("remote-access.json", config)
-                });
+                if !update.state.begin() {
+                    continue;
+                }
+                let result = state.set(update.config, daemon, &save);
                 *status.lock().unwrap() = state.status();
                 let response = match result {
                     Ok(()) => json!({"ok":true,"daemon":daemon}),
@@ -237,6 +262,70 @@ impl Drop for Worker {
 mod tests {
     use super::*;
     use std::{io::Read, net::TcpListener, time::Duration};
+
+    #[test]
+    fn expired_queued_remote_access_update_does_not_apply_after_slow_save() {
+        let daemon = gmux_platform::unix::identity::daemon_id().unwrap();
+        let (started, began) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let saved_ports = Arc::new(Mutex::new(Vec::new()));
+        let recorded = saved_ports.clone();
+        let status = Arc::new(Mutex::new(State::default().status()));
+        let worker =
+            Worker::start_with_save(State::default(), status.clone(), daemon, move |config| {
+                let mut ports = recorded.lock().unwrap();
+                let first = ports.is_empty();
+                ports.push(config.listen_address.port());
+                drop(ports);
+                if first {
+                    started.send(()).unwrap();
+                    gate.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+                Ok(())
+            });
+        let config = |port| gmux_protocol::network::RemoteAccess {
+            enabled: false,
+            listen_address: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            authentication: gmux_protocol::network::Authentication::None,
+        };
+        let (first_reply, first_rx) = mpsc::sync_channel(1);
+        let (expired_reply, expired_rx) = mpsc::sync_channel(1);
+        let (last_reply, last_rx) = mpsc::sync_channel(1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let sender = worker.requests.as_ref().unwrap();
+        for (port, reply, state_deadline) in [
+            (7331, first_reply, deadline),
+            (7332, expired_reply, std::time::Instant::now()),
+            (7333, last_reply, deadline),
+        ] {
+            sender
+                .send(Update {
+                    config: config(port),
+                    reply,
+                    state: gmux_platform::unix::ipc::RequestState::with_deadline(state_deadline),
+                })
+                .unwrap();
+            if port == 7331 {
+                began.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+        }
+        release.send(()).unwrap();
+        assert_eq!(
+            first_rx.recv_timeout(Duration::from_secs(3)).unwrap()["ok"],
+            true
+        );
+        assert_eq!(
+            last_rx.recv_timeout(Duration::from_secs(3)).unwrap()["ok"],
+            true
+        );
+        assert!(matches!(
+            expired_rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        assert_eq!(*saved_ports.lock().unwrap(), [7331, 7333]);
+        assert_eq!(status.lock().unwrap().config.listen_address.port(), 7333);
+        drop(worker);
+    }
 
     #[test]
     fn overlapping_listener_edits_commit_or_restore_the_listener_and_its_clients() {

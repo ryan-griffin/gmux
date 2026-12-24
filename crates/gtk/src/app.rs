@@ -297,6 +297,9 @@ impl Windows {
         Ok(ui)
     }
     fn route(self: &Rc<Self>, request: gmux_platform::unix::ipc::Request) {
+        if request.state.is_expired() {
+            return;
+        }
         let window = request.body.get("window").cloned();
         let connection = request
             .body
@@ -306,7 +309,9 @@ impl Windows {
         let body = match Request::decode(request.body) {
             Ok(body) => body,
             Err(error) => {
-                let _ = request.reply.try_send(json!({"error":error.to_string()}));
+                let _ = request
+                    .reply
+                    .try_send(gmux_platform::unix::ipc::error_response(&error));
                 return;
             }
         };
@@ -323,16 +328,22 @@ impl Windows {
             return;
         }
         if matches!(body, Request::Public(PublicRequest::Windows)) {
+            if !request.state.begin() {
+                return;
+            }
             let windows = self.windows.borrow();
             let _ = request.reply.try_send(json!({"windows": windows.iter().map(|ui| {
                 let active = ui.active.get();
                 json!({"id":ui.id,"active":ui.window.is_active(),"active_tab":active.map(|r| r.id),"active_reference":active})
             }).collect::<Vec<_>>() }));
         } else if matches!(body, Request::Public(PublicRequest::NewWindow)) {
+            if !request.state.begin() {
+                return;
+            }
             let response = self
                 .create(None, None)
                 .map(|ui| json!({"window":ui.id}))
-                .unwrap_or_else(|error| json!({"error":error.to_string()}));
+                .unwrap_or_else(|error| gmux_platform::unix::ipc::error_response(&error));
             let _ = request.reply.try_send(response);
         } else if let Request::Public(PublicRequest::Launch {
             connection,
@@ -341,10 +352,13 @@ impl Windows {
             new_window,
         }) = body
         {
+            if !request.state.begin() {
+                return;
+            }
             let response = self
                 .launch(connection, directory, directory_base, new_window)
                 .map(|ui| json!({"window":ui.id}))
-                .unwrap_or_else(|error| json!({"error":error.to_string()}));
+                .unwrap_or_else(|error| gmux_platform::unix::ipc::error_response(&error));
             let _ = request.reply.try_send(response);
         } else {
             let ui = if let Some(id) = window {
@@ -354,7 +368,7 @@ impl Windows {
                 self.active()
             };
             if let Some(ui) = ui {
-                ui.handle_control_on(body, request.reply, connection);
+                ui.handle_control_on(body, request.reply, request.state, connection);
             } else {
                 let _ = request
                     .reply

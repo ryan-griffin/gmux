@@ -4,18 +4,50 @@ use crate::persistence::{SaveMode, SaveResult};
 use gmux_protocol::control::*;
 use gmux_protocol::directory::Directory;
 
+enum Cancellation {
+    /// Local Unix IPC request: transitions Pending -> Started atomically before
+    /// executing a mutation, expiring cleanly before that point.
+    Local(gmux_platform::unix::ipc::RequestState),
+    /// Remote TCP connection cancellation (revocation, timeout, disconnect).
+    /// Shared across the connection, so starting one request does not lock out
+    /// subsequent cancellation.
+    Remote(std::sync::Arc<std::sync::atomic::AtomicBool>),
+}
+impl Cancellation {
+    fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Local(state) => state.is_expired(),
+            Self::Remote(flag) => flag.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+    fn begin(&self) -> bool {
+        match self {
+            Self::Local(state) => state.begin(),
+            Self::Remote(flag) => !flag.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+    fn record_started(&self, ids: gmux_platform::unix::ipc::CommittedCreation) {
+        if let Self::Local(state) = self {
+            state.record_started(ids);
+        }
+    }
+}
+
 pub(super) struct ControlRequest {
     pub(super) body: Request,
     reply: Reply,
-    cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    cancellation: Cancellation,
 }
 impl ControlRequest {
     pub(super) fn decode(request: gmux_platform::unix::ipc::Request) -> Option<Self> {
+        if request.state.is_expired() {
+            return None;
+        }
         match Request::decode(request.body) {
             Ok(body) => Some(Self {
                 body,
                 reply: Reply::local(request.reply),
-                cancelled: None,
+                cancellation: Cancellation::Local(request.state),
             }),
             Err(error) => {
                 let _ = request.reply.try_send(json!({"error": error.to_string()}));
@@ -58,13 +90,11 @@ impl ControlRequest {
         Self {
             body: Request::Internal(InternalRequest::Execution { request }),
             reply,
-            cancelled: Some(cancelled),
+            cancellation: Cancellation::Remote(cancelled),
         }
     }
     pub(super) fn cancelled(&self) -> bool {
-        self.cancelled
-            .as_ref()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        self.cancellation.is_cancelled()
     }
 }
 enum ControlValue {
@@ -79,6 +109,7 @@ struct ControlReply {
 }
 enum ControlStep {
     Done(Mutation<ControlValue>),
+    Cancelled,
     NeedIds {
         request: ExecutionRequest,
         count: u64,
@@ -93,7 +124,7 @@ pub(super) struct WaitingControl {
     request: ExecutionRequest,
     reply: Reply,
     output_only: bool,
-    cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    cancellation: Cancellation,
     count: u64,
 }
 impl WaitingControl {
@@ -101,9 +132,7 @@ impl WaitingControl {
         self.count
     }
     pub(super) fn cancelled(&self) -> bool {
-        self.cancelled
-            .as_ref()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        self.cancellation.is_cancelled()
     }
     pub(super) fn fail(self, daemon: &Daemon, message: String) {
         ControlReply {
@@ -118,7 +147,7 @@ impl WaitingControl {
             self.request,
             self.reply,
             self.output_only,
-            self.cancelled,
+            self.cancellation,
             daemon,
             worker,
         )
@@ -166,7 +195,7 @@ impl PendingControl {
                 exec,
                 request.reply,
                 output_only,
-                request.cancelled,
+                request.cancellation,
                 daemon,
                 worker,
             ),
@@ -186,17 +215,18 @@ impl PendingControl {
         request: ExecutionRequest,
         sender: Reply,
         output_only: bool,
-        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        cancellation: Cancellation,
         daemon: &mut Daemon,
         worker: &Worker,
     ) -> StartOutcome {
-        let (result, effects) = match daemon.control(request) {
+        let (result, effects) = match daemon.control(request, &cancellation) {
+            Ok(ControlStep::Cancelled) => return StartOutcome::Complete,
             Ok(ControlStep::NeedIds { request, count }) => {
                 return StartOutcome::WaitingForIds(WaitingControl {
                     request,
                     reply: sender,
                     output_only,
-                    cancelled,
+                    cancellation,
                     count,
                 });
             }
@@ -346,7 +376,19 @@ impl Daemon {
             tabs,
         })
     }
-    fn control(&mut self, request: ExecutionRequest) -> anyhow::Result<ControlStep> {
+    fn control(
+        &mut self,
+        request: ExecutionRequest,
+        cancellation: &Cancellation,
+    ) -> anyhow::Result<ControlStep> {
+        // Creation stays pending until the allocator has a durable range.
+        if !matches!(
+            request,
+            ExecutionRequest::New { .. } | ExecutionRequest::Split { .. }
+        ) && !cancellation.begin()
+        {
+            return Ok(ControlStep::Cancelled);
+        }
         let value: anyhow::Result<ControlValue> = match request {
             ExecutionRequest::New { directory, name } => {
                 let directory = directory.unwrap_or_else(gmux_platform::unix::paths::home);
@@ -356,7 +398,9 @@ impl Daemon {
                     "{} is not a directory",
                     directory.display()
                 );
-                let tab = match self.reserve_ids(2) {
+                // IDs are allocated from a durably reserved block in daemon-id.json so
+                // crashes before execution.json commits can never reuse them.
+                let tab = match self.ids.allocate_if(2, || cancellation.begin()) {
                     AllocResult::Allocated(first) => first,
                     AllocResult::NeedRefill => {
                         return Ok(ControlStep::NeedIds {
@@ -367,6 +411,7 @@ impl Daemon {
                             count: 2,
                         });
                     }
+                    AllocResult::Cancelled => return Ok(ControlStep::Cancelled),
                     AllocResult::Exhausted => anyhow::bail!("No IDs remain"),
                 };
                 let pane = tab + 1;
@@ -403,6 +448,11 @@ impl Daemon {
                         directories: HashMap::from([(pane, directory)]),
                     },
                 );
+                cancellation.record_started(gmux_platform::unix::ipc::CommittedCreation {
+                    daemon: self.id,
+                    tab,
+                    pane,
+                });
                 return Ok(ControlStep::Done(self.execution_mutation(
                     ControlValue::Command(CommandOutput::New { tab, pane }.into()),
                 )));
@@ -419,7 +469,7 @@ impl Daemon {
                     "A tab can have at most 24 panes"
                 );
                 let tab_id = tab.id;
-                let pane = match self.reserve_ids(1) {
+                let pane = match self.ids.allocate_if(1, || cancellation.begin()) {
                     AllocResult::Allocated(id) => id,
                     AllocResult::NeedRefill => {
                         return Ok(ControlStep::NeedIds {
@@ -427,6 +477,7 @@ impl Daemon {
                             count: 1,
                         });
                     }
+                    AllocResult::Cancelled => return Ok(ControlStep::Cancelled),
                     AllocResult::Exhausted => anyhow::bail!("No IDs remain"),
                 };
                 self.sessions.get_mut(&target).unwrap().refresh_directory();
@@ -444,6 +495,11 @@ impl Daemon {
                 let tab = self.state.tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
                 tab.layout.split(target, pane, down);
                 tab.directories.insert(pane, directory);
+                cancellation.record_started(gmux_platform::unix::ipc::CommittedCreation {
+                    daemon: self.id,
+                    tab: tab_id,
+                    pane,
+                });
                 return Ok(ControlStep::Done(self.execution_mutation(
                     ControlValue::Command(CommandOutput::Split { pane }.into()),
                 )));
@@ -711,14 +767,25 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
-    fn request(body: Value) -> (ControlRequest, mpsc::Receiver<Value>) {
+    fn request_with_deadline(
+        body: Value,
+        deadline: Instant,
+    ) -> (ControlRequest, mpsc::Receiver<Value>) {
         let (reply, receiver) = mpsc::sync_channel(1);
         let request = ControlRequest {
             body: Request::decode(body).unwrap(),
             reply: Reply::local(reply),
-            cancelled: None,
+            cancellation: Cancellation::Local(
+                gmux_platform::unix::ipc::RequestState::with_deadline(deadline),
+            ),
         };
         (request, receiver)
+    }
+    fn request(body: Value) -> (ControlRequest, mpsc::Receiver<Value>) {
+        request_with_deadline(
+            body,
+            Instant::now() + gmux_platform::unix::ipc::RESPONSE_TIMEOUT,
+        )
     }
     fn daemon() -> Daemon {
         let mut daemon = Daemon::empty_for_test();
@@ -851,5 +918,186 @@ mod tests {
             Progress::Complete(Completion::SavedWithWarning(warning)) if warning == "Pane omitted"
         ));
         assert!(daemon.checkpointed);
+    }
+
+    #[test]
+    fn expired_request_is_dropped_but_started_save_completes() {
+        let mut daemon = daemon();
+        let mut worker =
+            Worker::with_save(gmux_platform::unix::ipc::Wake::new().unwrap(), |_| Ok(None));
+
+        let (reply, rx) = mpsc::sync_channel(1);
+        assert!(
+            ControlRequest::decode(gmux_platform::unix::ipc::Request {
+                body: json!({"method":"rename", "tab":1, "name":"Expired"}),
+                reply,
+                state: gmux_platform::unix::ipc::RequestState::with_deadline(Instant::now()),
+            })
+            .is_none()
+        );
+        assert!(rx.try_recv().is_err());
+
+        let (expired_rename, reply) = request_with_deadline(
+            json!({"method":"rename", "tab":1, "name":"Stale"}),
+            Instant::now(),
+        );
+        assert!(expired_rename.cancelled());
+        assert!(start_control(expired_rename, &mut daemon, &worker).is_none());
+        assert!(reply.try_recv().is_err());
+        assert_eq!(daemon.revision, 0);
+        assert_eq!(daemon.state.tabs[0].name, "Before");
+
+        let (rename, reply) = request(json!({"method":"rename", "tab":1, "name":"Started"}));
+        let Cancellation::Local(state) = &rename.cancellation else {
+            unreachable!()
+        };
+        let state = state.clone();
+        let pending = start_control(rename, &mut daemon, &worker).unwrap();
+        assert!(!state.cancel_if_pending());
+        worker.finish();
+        let (id, result) = worker.results().next().unwrap();
+        assert_eq!(pending.id(), id);
+        assert!(pending.complete(&mut daemon, &worker, result).is_none());
+        assert_eq!(reply.recv().unwrap()["ok"], true);
+        assert_eq!(daemon.revision, 1);
+        assert_eq!(daemon.state.tabs[0].name, "Started");
+    }
+
+    #[test]
+    fn cancelled_waiting_new_skips_allocation_and_spawn_on_retry() {
+        let mut daemon = Daemon::empty_for_test();
+        daemon.ids = IdAllocator::for_test(daemon.id, 64, 64);
+        let worker =
+            Worker::with_save(gmux_platform::unix::ipc::Wake::new().unwrap(), |_| Ok(None));
+        let directory = std::env::temp_dir();
+
+        // Local New stays Pending across NeedRefill and skips allocation/spawn after expiry.
+        let (local_new, rx) = request(json!({"method":"new", "directory": directory}));
+        let Cancellation::Local(state) = &local_new.cancellation else {
+            unreachable!()
+        };
+        let state = state.clone();
+        let StartOutcome::WaitingForIds(waiting) =
+            PendingControl::start(local_new, &mut daemon, &worker)
+        else {
+            panic!("Expected WaitingForIds at block boundary");
+        };
+        assert!(state.cancel_if_pending());
+        assert!(waiting.cancelled());
+        assert!(daemon.ids.complete_refill(128, Ok(128)).is_ok());
+        assert!(matches!(
+            waiting.retry(&mut daemon, &worker),
+            StartOutcome::Complete
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(daemon.state.tabs.is_empty());
+        assert!(daemon.sessions.is_empty());
+        assert_eq!(daemon.revision, 0);
+        assert!(matches!(daemon.ids.allocate(1), AllocResult::Allocated(65)));
+
+        // Remote New preserves connection cancellation across NeedRefill and retry.
+        daemon.ids = IdAllocator::for_test(daemon.id, 128, 128);
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (reply, rx) = mpsc::sync_channel(1);
+        let remote_new = ControlRequest::remote(
+            ExecutionRequest::New {
+                directory: Some(directory),
+                name: None,
+            },
+            Reply::remote(reply, gmux_platform::unix::ipc::Wake::new().unwrap()),
+            flag.clone(),
+        );
+        let StartOutcome::WaitingForIds(waiting) =
+            PendingControl::start(remote_new, &mut daemon, &worker)
+        else {
+            panic!("Expected WaitingForIds for remote New");
+        };
+        assert!(!waiting.cancelled());
+        flag.store(true, std::sync::atomic::Ordering::Release);
+        assert!(waiting.cancelled());
+        assert!(daemon.ids.complete_refill(192, Ok(192)).is_ok());
+        assert!(matches!(
+            waiting.retry(&mut daemon, &worker),
+            StartOutcome::Complete
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(daemon.state.tabs.is_empty());
+        assert!(daemon.sessions.is_empty());
+        assert!(matches!(
+            daemon.ids.allocate(1),
+            AllocResult::Allocated(129)
+        ));
+    }
+
+    #[test]
+    fn new_and_split_record_committed_ids_only_after_topology_insert() {
+        use gmux_platform::unix::ipc::CommittedCreation;
+
+        let mut daemon = Daemon::empty_for_test();
+        daemon.ids = IdAllocator::for_test(daemon.id, 64, 64);
+        let worker =
+            Worker::with_save(gmux_platform::unix::ipc::Wake::new().unwrap(), |_| Ok(None));
+        let directory = std::env::temp_dir();
+
+        let (new_req, _new_rx) = request(json!({"method":"new", "directory": directory}));
+        let Cancellation::Local(new_state) = &new_req.cancellation else {
+            unreachable!()
+        };
+        let new_state = new_state.clone();
+        let StartOutcome::WaitingForIds(waiting) =
+            PendingControl::start(new_req, &mut daemon, &worker)
+        else {
+            panic!("Expected WaitingForIds for New");
+        };
+        assert_eq!(new_state.started_ids(), None);
+        assert!(daemon.ids.complete_refill(128, Ok(128)).is_ok());
+        let StartOutcome::Saving(new_pending) = waiting.retry(&mut daemon, &worker) else {
+            panic!("Expected Saving for New");
+        };
+        assert_eq!(
+            new_state.started_ids(),
+            Some(CommittedCreation {
+                daemon: daemon.id,
+                tab: 65,
+                pane: 66,
+            })
+        );
+        assert!(
+            new_pending
+                .complete(&mut daemon, &worker, Ok(None))
+                .is_none()
+        );
+
+        daemon.ids = IdAllocator::for_test(daemon.id, 66, 66);
+        let (split_req, _split_rx) = request(json!({"method":"split", "pane":66, "down":false}));
+        let Cancellation::Local(split_state) = &split_req.cancellation else {
+            unreachable!()
+        };
+        let split_state = split_state.clone();
+        let StartOutcome::WaitingForIds(waiting) =
+            PendingControl::start(split_req, &mut daemon, &worker)
+        else {
+            panic!("Expected WaitingForIds for Split");
+        };
+        assert_eq!(split_state.started_ids(), None);
+        assert!(daemon.ids.complete_refill(128, Ok(128)).is_ok());
+        let StartOutcome::Saving(split_pending) = waiting.retry(&mut daemon, &worker) else {
+            panic!("Expected Saving for Split");
+        };
+        assert_eq!(
+            split_state.started_ids(),
+            Some(CommittedCreation {
+                daemon: daemon.id,
+                tab: 65,
+                pane: 67,
+            })
+        );
+        assert!(
+            split_pending
+                .complete(&mut daemon, &worker, Ok(None))
+                .is_none()
+        );
+        daemon.close(67);
+        daemon.close(66);
     }
 }

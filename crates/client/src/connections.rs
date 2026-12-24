@@ -1,6 +1,6 @@
 //! Saved destinations and direct execution calls. Opening this catalog starts no daemon.
 use crate::{ipc, network};
-use gmux_platform::unix::storage;
+use gmux_platform::unix::{ipc::RequestContext, storage};
 use gmux_protocol::model::{DaemonId, Machine, MachineKind};
 use gmux_protocol::network::Authentication;
 use serde::{Deserialize, Serialize};
@@ -199,16 +199,21 @@ pub async fn request_at_async(
             endpoint = ipc::Endpoint::remote(connection, daemon);
             body = request;
         } else if handles(method) {
-            return request_async(serde_json::from_value(body)?, cancellation).await;
+            return request_async(
+                serde_json::from_value(body)?,
+                RequestContext::from_cancellation(cancellation.as_ref()),
+            )
+            .await;
         } else {
+            let context = RequestContext::from_cancellation(cancellation.as_ref());
             if method == "_hello" {
                 return endpoint
-                    .call_async(body, cancellation.as_ref())
+                    .call_async(body, &context)
                     .await
                     .map(Reply::Configuration);
             }
             return endpoint
-                .execute_control_async(body, cancellation.as_ref())
+                .execute_control_async(body, &context)
                 .await
                 .map(Reply::Execution);
         }
@@ -217,13 +222,17 @@ pub async fn request_at_async(
 /// Dispatch an already decoded configuration request. Execution callers use Endpoint directly.
 pub async fn request_async(
     request: ConfigurationRequest,
-    cancellation: Option<gmux_platform::unix::ipc::Cancellation>,
+    context: RequestContext,
 ) -> anyhow::Result<Reply> {
     match request {
         ConfigurationRequest::LocalDaemonStart => {
+            let cancellation = context.cancellation;
             crate::local::ensure_daemon(cancellation.as_ref()).await?;
             let mut state = ipc::Endpoint::local()
-                .call_async(json!({"method":"remote-access-get"}), cancellation.as_ref())
+                .call_async(
+                    json!({"method":"remote-access-get"}),
+                    &RequestContext::from_cancellation(cancellation.as_ref()),
+                )
                 .await?;
             let catalog = crate::runtime::blocking(Catalog::load).await?;
             state["local"]["name"] = json!(catalog.local_name());
@@ -233,11 +242,9 @@ pub async fn request_async(
             Ok(Reply::Configuration(state))
         }
         ConfigurationRequest::LocalDaemonStop => {
-            let stopped = crate::local::stop_if_running(
-                &gmux_platform::unix::ipc::socket_path(),
-                cancellation.as_ref(),
-            )
-            .await?;
+            let stopped =
+                crate::local::stop_if_running(&gmux_platform::unix::ipc::socket_path(), &context)
+                    .await?;
             Ok(Reply::Execution(match stopped {
                 Some(reply) => gmux_protocol::control::ExecutionReply::Stopped(reply),
                 None => gmux_protocol::control::ExecutionReply::Done(
@@ -245,9 +252,11 @@ pub async fn request_async(
                 ),
             }))
         }
-        request => crate::runtime::blocking(move || configure(request, cancellation.as_ref()))
-            .await
-            .map(Reply::Configuration),
+        request => {
+            crate::runtime::blocking(move || configure(request, context.cancellation.as_ref()))
+                .await
+                .map(Reply::Configuration)
+        }
     }
 }
 

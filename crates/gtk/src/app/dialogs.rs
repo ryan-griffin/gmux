@@ -91,7 +91,7 @@ impl Ui {
     }
     pub(super) fn stop_daemon(self: &Rc<Self>) {
         self.save_session();
-        self.request_stop(|ui, result| match result {
+        self.request_stop(None, |ui, result| match result {
             Ok(reply) => {
                 if let Some(warning) = reply.warning {
                     eprintln!("{warning}");

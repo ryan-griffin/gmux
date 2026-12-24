@@ -117,7 +117,7 @@ fn workers_decode_snapshots_by_request_and_preserve_ordinary_response_fields() {
     let f = Fixture::new();
     let backend = f.backend();
     backend
-        .request(execution(f.local, Execution::Public(Public::Status)))
+        .request(execution(f.local, Execution::Public(Public::Status)), None)
         .unwrap();
     f.incoming()
         .reply
@@ -129,7 +129,10 @@ fn workers_decode_snapshots_by_request_and_preserve_ordinary_response_fields() {
     );
 
     backend
-        .request(execution(f.local, Execution::Internal(Internal::State)))
+        .request(
+            execution(f.local, Execution::Internal(Internal::State)),
+            None,
+        )
         .unwrap();
     f.incoming().reply.send(json!({"execution":{}})).unwrap();
     assert!(
@@ -138,7 +141,10 @@ fn workers_decode_snapshots_by_request_and_preserve_ordinary_response_fields() {
     );
 
     backend
-        .request(execution(f.local, Execution::Internal(Internal::State)))
+        .request(
+            execution(f.local, Execution::Internal(Internal::State)),
+            None,
+        )
         .unwrap();
     f.answer(f.incoming(), f.local);
     let replies = collect(&backend, 1);
@@ -147,10 +153,13 @@ fn workers_decode_snapshots_by_request_and_preserve_ordinary_response_fields() {
     );
 
     backend
-        .request(execution(
-            f.local,
-            Execution::Internal(Internal::Busy { panes: vec![7] }),
-        ))
+        .request(
+            execution(
+                f.local,
+                Execution::Internal(Internal::Busy { panes: vec![7] }),
+            ),
+            None,
+        )
         .unwrap();
     f.incoming().reply.send(json!({"busy":false})).unwrap();
     let replies = collect(&backend, 1);
@@ -158,10 +167,13 @@ fn workers_decode_snapshots_by_request_and_preserve_ordinary_response_fields() {
         Ok(BackendReply::Execution(control::ExecutionReply::Busy(reply))) if !reply.busy));
 
     backend
-        .request(execution(
-            f.local,
-            Execution::Internal(Internal::Busy { panes: vec![7] }),
-        ))
+        .request(
+            execution(
+                f.local,
+                Execution::Internal(Internal::Busy { panes: vec![7] }),
+            ),
+            None,
+        )
         .unwrap();
     f.incoming()
         .reply
@@ -184,13 +196,16 @@ fn full_remote_capacity_leaves_room_for_local_daemon_and_configuration() {
     let backend = f.backend();
     // Invalid setup still allocates its independent lane without starting a handshake.
     let setup = backend
-        .request(RoutedRequest::Configuration(
-            gmux_client::connections::ConfigurationRequest::ConnectionAdd {
-                name: None,
-                address: String::new(),
-                authentication: gmux_protocol::network::Authentication::None,
-            },
-        ))
+        .request(
+            RoutedRequest::Configuration(
+                gmux_client::connections::ConfigurationRequest::ConnectionAdd {
+                    name: None,
+                    address: String::new(),
+                    authentication: gmux_protocol::network::Authentication::None,
+                },
+            ),
+            None,
+        )
         .unwrap();
     let replies = collect(&backend, 1);
     assert!(
@@ -199,17 +214,20 @@ fn full_remote_capacity_leaves_room_for_local_daemon_and_configuration() {
             .any(|(id, result)| *id == setup && result.is_err())
     );
     backend
-        .request(RoutedRequest::Configuration(
-            gmux_client::connections::ConfigurationRequest::RemoteAccessSet {
-                remote_access: gmux_protocol::network::RemoteAccess {
-                    enabled: true,
-                    authentication: gmux_protocol::network::Authentication::Token {
-                        file: f.path.join("missing-token"),
+        .request(
+            RoutedRequest::Configuration(
+                gmux_client::connections::ConfigurationRequest::RemoteAccessSet {
+                    remote_access: gmux_protocol::network::RemoteAccess {
+                        enabled: true,
+                        authentication: gmux_protocol::network::Authentication::Token {
+                            file: f.path.join("missing-token"),
+                        },
+                        ..Default::default()
                     },
-                    ..Default::default()
                 },
-            },
-        ))
+            ),
+            None,
+        )
         .unwrap();
     assert!(
         collect(&backend, 1)
@@ -225,7 +243,7 @@ fn full_remote_capacity_leaves_room_for_local_daemon_and_configuration() {
         .collect();
     for &daemon in &daemons {
         let id = backend
-            .request(execution(daemon, rename("execution")))
+            .request(execution(daemon, rename("execution")), None)
             .unwrap();
         f.answer(f.incoming(), daemon);
         let replies = collect(&backend, 1);
@@ -238,13 +256,13 @@ fn full_remote_capacity_leaves_room_for_local_daemon_and_configuration() {
     let replacement = gmux_platform::unix::identity::daemon_id().unwrap();
     assert!(
         backend
-            .request(execution(replacement, rename("overflow")))
+            .request(execution(replacement, rename("overflow")), None)
             .is_err()
     );
     let removed = daemons[1];
     backend.retain_connections(|daemon| daemon != removed);
     backend
-        .request(execution(replacement, rename("replacement")))
+        .request(execution(replacement, rename("replacement")), None)
         .unwrap();
     f.answer(f.incoming(), replacement);
     assert!(
@@ -261,21 +279,26 @@ fn stalled_remote_does_not_block_other_connections_or_organization_and_preserves
     let backend = f.backend();
     let a = gmux_platform::unix::identity::daemon_id().unwrap();
     let b = gmux_platform::unix::identity::daemon_id().unwrap();
-    let first = backend.request(execution(a, rename("a"))).unwrap();
+    let first = backend.request(execution(a, rename("a")), None).unwrap();
     let held = f.incoming();
     assert_eq!(held.body["command"]["name"], "a");
-    let second = backend.request(execution(a, rename("renamed-a"))).unwrap();
+    let second = backend
+        .request(execution(a, rename("renamed-a")), None)
+        .unwrap();
     let local = backend
-        .request(execution(f.local, Execution::Internal(Internal::State)))
+        .request(
+            execution(f.local, Execution::Internal(Internal::State)),
+            None,
+        )
         .unwrap();
     let local_request = f.incoming();
     assert_eq!(local_request.body["method"], "_state");
     f.answer(local_request, f.local);
-    let other = backend.request(execution(b, rename("b"))).unwrap();
+    let other = backend.request(execution(b, rename("b")), None).unwrap();
     let other_request = f.incoming();
     assert_eq!(other_request.body["command"]["name"], "b");
     f.answer(other_request, b);
-    let workspace = backend.request(workspace("Project")).unwrap();
+    let workspace = backend.request(workspace("Project"), None).unwrap();
     backend
         .save_desktop(
             DesktopState {
@@ -322,9 +345,9 @@ fn removing_a_connection_cancels_its_requests_and_shutdown_flushes_the_latest_sa
     let f = Fixture::new();
     let backend = f.backend();
     let a = gmux_platform::unix::identity::daemon_id().unwrap();
-    let first = backend.request(execution(a, rename("a"))).unwrap();
+    let first = backend.request(execution(a, rename("a")), None).unwrap();
     let held = f.incoming();
-    let second = backend.request(execution(a, rename("a"))).unwrap();
+    let second = backend.request(execution(a, rename("a")), None).unwrap();
     let before = Instant::now();
     backend.retain_connections(|daemon| daemon == f.local);
     assert!(
@@ -348,12 +371,12 @@ fn removing_a_connection_cancels_its_requests_and_shutdown_flushes_the_latest_sa
     );
     drop(held);
     // A new queue can use the same daemon after removal without reusing request IDs.
-    let third = backend.request(execution(a, rename("a"))).unwrap();
+    let third = backend.request(execution(a, rename("a")), None).unwrap();
     assert!(third > second);
     let held = f.incoming();
-    backend.request(execution(a, rename("a"))).unwrap();
-    backend.request(workspace("Before close")).unwrap();
-    backend.request(workspace("Queued edit")).unwrap();
+    backend.request(execution(a, rename("a")), None).unwrap();
+    backend.request(workspace("Before close"), None).unwrap();
+    backend.request(workspace("Queued edit"), None).unwrap();
     backend
         .save_desktop(
             DesktopState {
@@ -376,7 +399,10 @@ fn removing_a_connection_cancels_its_requests_and_shutdown_flushes_the_latest_sa
     backend.shutdown();
     assert!(
         backend
-            .request(execution(f.local, Execution::Internal(Internal::State)))
+            .request(
+                execution(f.local, Execution::Internal(Internal::State)),
+                None
+            )
             .is_err()
     );
     drop(backend);
@@ -406,7 +432,7 @@ fn removing_the_default_remote_cancels_its_execution_queue() {
     let f = Fixture::new();
     let backend = f.backend();
     let request = backend
-        .request(execution(f.local, rename("default")))
+        .request(execution(f.local, rename("default")), None)
         .unwrap();
     let held = f.incoming();
     let before = Instant::now();
@@ -420,4 +446,65 @@ fn removing_the_default_remote_cancels_its_execution_queue() {
     );
     assert!(backend.workers.borrow().is_empty());
     drop(held);
+}
+
+#[test]
+fn canceled_request_state_skips_queued_execution_and_organization_work() {
+    use gmux_platform::unix::ipc::{RequestTimeout, TimeoutOutcome};
+
+    let f = Fixture::new();
+    let backend = f.backend();
+
+    // (a) Execution queued behind an unanswered request on the same lane.
+    let first = backend
+        .request(execution(f.local, rename("first")), None)
+        .unwrap();
+    let held = f.incoming();
+    let exec_state = RequestState::with_deadline(Instant::now() + Duration::from_secs(2));
+    let skipped = backend
+        .request(
+            execution(f.local, rename("skipped")),
+            Some(exec_state.clone()),
+        )
+        .unwrap();
+    assert!(exec_state.cancel_if_pending());
+    f.answer(held, f.local);
+    let replies = collect(&backend, 2);
+    assert!(replies.iter().any(|(id, r)| *id == first && r.is_ok()));
+    let skipped_err = replies
+        .iter()
+        .find(|(id, _)| *id == skipped)
+        .unwrap()
+        .1
+        .as_ref()
+        .err()
+        .unwrap();
+    assert_eq!(
+        skipped_err
+            .downcast_ref::<RequestTimeout>()
+            .unwrap()
+            .outcome,
+        TimeoutOutcome::NotStarted
+    );
+    assert!(
+        f.server
+            .receiver
+            .recv_timeout(Duration::from_millis(50))
+            .is_err()
+    );
+
+    // (b) Organization request with a cancelled state changes nothing in the store.
+    let org_state = RequestState::with_deadline(Instant::now() + Duration::from_secs(2));
+    assert!(org_state.cancel_if_pending());
+    let org_id = backend
+        .request(workspace("ShouldNotExist"), Some(org_state))
+        .unwrap();
+    let replies = collect(&backend, 1);
+    assert_eq!(replies[0].0, org_id);
+    let org_err = replies[0].1.as_ref().err().unwrap();
+    assert_eq!(
+        org_err.downcast_ref::<RequestTimeout>().unwrap().outcome,
+        TimeoutOutcome::NotStarted
+    );
+    assert!(f.store.snapshot().0.catalog.workspaces.is_empty());
 }
