@@ -619,7 +619,12 @@ impl Server {
                     {
                         continue;
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        // A process out of descriptors leaves the caller queued.
+                        // Retry as they free up, without spinning on readiness.
+                        unsafe { libc::poll(&mut fds[1], 1, 100) };
+                        continue;
+                    }
                 };
                 let Some(slot) = slots.acquire() else {
                     continue;

@@ -4,6 +4,7 @@ import json
 import fcntl
 import os
 from pathlib import Path
+import resource
 import shutil
 import socket
 import subprocess
@@ -70,6 +71,23 @@ with AppFixture() as fixture, scenario("shutdown preserves replaced control and 
         assert daemon.wait(timeout=5) == 0
         assert control.read_text() == "replacement" and stream.is_socket()
     control.unlink()
+
+
+with AppFixture() as fixture, scenario("control requests resume after the daemon runs out of descriptors"):
+    daemon = fixture.start(binary, "serve")
+    wait_for(lambda: fixture.rpc("status")["pid"] == daemon.pid)
+    used = {int(name) for name in os.listdir(f"/proc/{daemon.pid}/fd")}
+    available = min(set(range(len(used) + 1)) - used)
+    limits = resource.prlimit(daemon.pid, resource.RLIMIT_NOFILE)
+    resource.prlimit(daemon.pid, resource.RLIMIT_NOFILE, (available, limits[1]))
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.settimeout(5)
+        peer.connect(fixture.env["GMUX_SOCKET"])
+        peer.sendall(b'{"method":"status"}\n')
+        time.sleep(0.2)
+        resource.prlimit(daemon.pid, resource.RLIMIT_NOFILE, limits)
+        assert json.loads(peer.makefile().readline())["pid"] == daemon.pid
+    assert fixture.rpc("status")["pid"] == daemon.pid
 
 
 with AppFixture(shell_script="#!/bin/sh\ngmux status > status.json && exec sleep 20\n") as fixture, scenario("pane CLI resolves relative daemon socket"):
