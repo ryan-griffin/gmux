@@ -72,7 +72,12 @@ started is not canceled. Timeout and disconnect errors include an `outcome`:
 
 GTK forwards the caller's deadline to the daemon. Once GTK has sent a request to
 the daemon, disconnecting the caller no longer cancels it. Direct TCP requests
-do not carry deadlines or report outcomes.
+do not carry deadlines, and the only outcome they report is `started`.
+
+`new` and `split` reply after the daemon saves its layout. The Rust client first
+receives a receipt with the live `daemon`, `tab`, and `pane`, so a timeout or
+disconnect during the save reports `started`. `Endpoint::create_async` runs
+client work as soon as the receipt arrives.
 
 Use `status` to discover the daemon identity and protocol version. IDs are
 scoped to a persistent daemon identity and are never reused by that daemon.
@@ -93,10 +98,10 @@ port. Omitting the port uses `network::DEFAULT_PORT`, which is `7331`. Use
 
 TCP listening is opt-in. The connection begins with one newline-terminated JSON
 handshake. The request limit is 4 KiB and the reply limit is 32 KiB, including
-the newline. The current protocol version is 55.
+the newline. The current protocol version is 56.
 
 ```json
-{"version":55,"channel":"control","token":"shared-token","daemon":"expected-identity"}
+{"version":56,"channel":"control","token":"shared-token","daemon":"expected-identity"}
 ```
 
 Choose `control` or `stream` for `channel`. Omit `token` for a listener configured
@@ -107,8 +112,11 @@ connections should supply the identity the client selected. The reply contains
 handshake.
 
 A control connection accepts multiple newline-terminated JSON requests, each
-with one newline-terminated JSON reply. Direct TCP clients do not need a local
-daemon. TCP provides no encryption; use an encrypted private network.
+with one newline-terminated JSON reply. Set `receipts` to `true` in the handshake
+to receive `{"receipt":{"daemon":"...","tab":1,"pane":2}}` on its own line as soon
+as a `new` or `split` is live, before the reply that follows its save. Direct
+TCP clients do not need a local daemon. TCP provides no encryption; use an
+encrypted private network.
 
 The Rust helper `network::call(address, credentials, expected, request)`
 opens an authenticated control connection and returns the execution response.
@@ -238,7 +246,7 @@ when no daemon is running, so local execution can be disabled after a failed sta
 After a successful TCP stream handshake, send:
 
 ```json
-{"method":"attach","version":55,"daemon":"returned-identity"}
+{"method":"attach","version":56,"daemon":"returned-identity"}
 {"method":"subscribe","panes":[2]}
 {"method":"resize","pane":2,"cols":80,"rows":24}
 ```
@@ -609,7 +617,7 @@ three RGB foreground bytes, three RGB background bytes, one flags byte, one
 decoration byte, and three RGB underline-color bytes. The complete UTF-8 text
 immediately follows, without zero padding or a terminator. Length zero represents
 an empty cell. Lengths above 260, malformed UTF-8, embedded NUL, truncated cells, and trailing
-cell data are rejected. This is stream protocol version 55. Clients must match
+cell data are rejected. This is stream protocol version 56. Clients must match
 the daemon's version.
 
 Flag bits 0-5 mean bold, italic, faint, blink, strike, and invisible.

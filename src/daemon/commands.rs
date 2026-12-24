@@ -1,6 +1,7 @@
 //! Control commands and their ordered persistence.
 use super::*;
 use crate::persistence::{SaveMode, SaveResult};
+use gmux_platform::unix::ipc::CommittedCreation;
 use gmux_protocol::control::*;
 use gmux_protocol::directory::Directory;
 
@@ -11,24 +12,50 @@ enum Cancellation {
     /// Remote TCP connection cancellation (revocation, timeout, disconnect).
     /// Shared across the connection, so starting one request does not lock out
     /// subsequent cancellation.
-    Remote(std::sync::Arc<std::sync::atomic::AtomicBool>),
+    Remote {
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        receipt: Option<RemoteReceipt>,
+    },
+}
+/// Hands a live creation to the socket reactor before its save finishes.
+#[derive(Clone)]
+pub(super) struct RemoteReceipt {
+    created: std::sync::Arc<std::sync::OnceLock<CommittedCreation>>,
+    wake: gmux_platform::unix::ipc::Wake,
+}
+impl RemoteReceipt {
+    pub(super) fn new(wake: gmux_platform::unix::ipc::Wake) -> Self {
+        Self {
+            created: Default::default(),
+            wake,
+        }
+    }
+    pub(super) fn get(&self) -> Option<CommittedCreation> {
+        self.created.get().copied()
+    }
 }
 impl Cancellation {
     fn is_cancelled(&self) -> bool {
         match self {
             Self::Local(state) => state.is_expired(),
-            Self::Remote(flag) => flag.load(std::sync::atomic::Ordering::Acquire),
+            Self::Remote { cancelled, .. } => cancelled.load(std::sync::atomic::Ordering::Acquire),
         }
     }
     fn begin(&self) -> bool {
         match self {
             Self::Local(state) => state.begin(),
-            Self::Remote(flag) => !flag.load(std::sync::atomic::Ordering::Acquire),
+            Self::Remote { cancelled, .. } => !cancelled.load(std::sync::atomic::Ordering::Acquire),
         }
     }
-    fn record_started(&self, ids: gmux_platform::unix::ipc::CommittedCreation) {
-        if let Self::Local(state) = self {
-            state.record_started(ids);
+    fn record_started(&self, ids: CommittedCreation) {
+        match self {
+            Self::Local(state) => state.record_started(ids),
+            Self::Remote { receipt, .. } => {
+                if let Some(receipt) = receipt {
+                    let _ = receipt.created.set(ids);
+                    receipt.wake.notify();
+                }
+            }
         }
     }
 }
@@ -86,11 +113,12 @@ impl ControlRequest {
         request: ExecutionRequest,
         reply: Reply,
         cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        receipt: Option<RemoteReceipt>,
     ) -> Self {
         Self {
             body: Request::Internal(InternalRequest::Execution { request }),
             reply,
-            cancellation: Cancellation::Remote(cancelled),
+            cancellation: Cancellation::Remote { cancelled, receipt },
         }
     }
     pub(super) fn cancelled(&self) -> bool {
@@ -448,7 +476,7 @@ impl Daemon {
                         directories: HashMap::from([(pane, directory)]),
                     },
                 );
-                cancellation.record_started(gmux_platform::unix::ipc::CommittedCreation {
+                cancellation.record_started(CommittedCreation {
                     daemon: self.id,
                     tab,
                     pane,
@@ -495,7 +523,7 @@ impl Daemon {
                 let tab = self.state.tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
                 tab.layout.split(target, pane, down);
                 tab.directories.insert(pane, directory);
-                cancellation.record_started(gmux_platform::unix::ipc::CommittedCreation {
+                cancellation.record_started(CommittedCreation {
                     daemon: self.id,
                     tab: tab_id,
                     pane,
@@ -1006,6 +1034,7 @@ mod tests {
             },
             Reply::remote(reply, gmux_platform::unix::ipc::Wake::new().unwrap()),
             flag.clone(),
+            None,
         );
         let StartOutcome::WaitingForIds(waiting) =
             PendingControl::start(remote_new, &mut daemon, &worker)
@@ -1031,8 +1060,6 @@ mod tests {
 
     #[test]
     fn new_and_split_record_committed_ids_only_after_topology_insert() {
-        use gmux_platform::unix::ipc::CommittedCreation;
-
         let mut daemon = Daemon::empty_for_test();
         daemon.ids = IdAllocator::for_test(daemon.id, 64, 64);
         let worker =

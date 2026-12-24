@@ -511,6 +511,7 @@ fn pane_routing_requires_one_connection_and_valid_qualified_ids() {
     assert!(matches!(route, RoutedRequest::Execution {
         target: Target::Remote { name, daemon },
         request: execution::Request::Internal(execution::InternalRequest::Busy { panes }),
+        ..
     } if name == "host-1" && daemon == f.ids[1] && panes == [2, 3]));
     let route = f
         .hub
@@ -519,6 +520,7 @@ fn pane_routing_requires_one_connection_and_valid_qualified_ids() {
     assert!(matches!(route, RoutedRequest::Execution {
         target: Target::Local(daemon),
         request: execution::Request::Internal(execution::InternalRequest::Busy { panes }),
+        ..
     } if daemon == f.ids[0] && panes.is_empty()));
     assert_eq!(
         f.hub
@@ -547,6 +549,7 @@ fn pane_routing_requires_one_connection_and_valid_qualified_ids() {
         request: execution::Request::Internal(execution::InternalRequest::Execution {
             request: execution::ExecutionRequest::Read { pane: 2, ansi: true, start: Some(1), end: Some(2) },
         }),
+        ..
     } if daemon == f.ids[1]));
 }
 
@@ -624,7 +627,7 @@ fn prepared_remote_commands_keep_their_identity_when_names_are_reassigned() {
         .unwrap();
     f.hub.origins.get_mut(&original).unwrap().machine.name = "renamed".into();
     f.hub.origins.get_mut(&f.ids[2]).unwrap().machine.name = "host-1".into();
-    let RoutedRequest::Execution { target, .. } = route.request else {
+    let RoutedRequest::Execution { target, .. } = route else {
         panic!("Expected execution");
     };
     let ipc::Endpoint::Saved { name, daemon } = target.into_endpoint(ipc::Endpoint::local()) else {
@@ -1070,6 +1073,8 @@ fn closed_creation_results_keep_their_identity_without_live_topology() {
         raw.result = execution::CommandOutput::New { tab: 1, pane: 2 }.into();
         let projected = f.hub.project_execution(raw).unwrap();
         assert!(projected.session.tabs.is_empty());
+        // Its early workspace assignment can now be dropped.
+        assert_eq!(f.hub.origins[&daemon].observed_id, 2);
         let CommandOutput::New { tab, pane, .. } = projected.result.output else {
             panic!("Expected creation")
         };
@@ -1110,9 +1115,8 @@ fn socket_selectors_qualify_by_kind_and_connection_before_routing() {
     assert!(
         matches!(command, Command::Tab(TabCommand::Close { pane: Some(pane) }) if pane == remote_pane)
     );
-    let Route {
-        request: RoutedRequest::Execution { target, request },
-        ..
+    let RoutedRequest::Execution {
+        target, request, ..
     } = f.hub.route_command(command, destination).unwrap()
     else {
         panic!("Expected execution")

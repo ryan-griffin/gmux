@@ -1,6 +1,8 @@
 use super::*;
+use crate::client::model::TabRef;
 use crate::client::{control::Command, request::Target};
 use control::{InternalRequest as Internal, PublicRequest as Public, Request as Execution};
+use gmux_platform::unix::ipc::CommittedCreation;
 use gmux_protocol::{control, model::MachineKind};
 use serde_json::json;
 use std::{
@@ -52,13 +54,25 @@ impl Fixture {
             .unwrap()
     }
     fn answer(&self, request: gmux_platform::unix::ipc::Request, daemon: DaemonId) {
+        self.answer_with(
+            request,
+            daemon,
+            control::CommandOutput::Done { ok: true }.into(),
+        );
+    }
+    fn answer_with(
+        &self,
+        request: gmux_platform::unix::ipc::Request,
+        daemon: DaemonId,
+        result: control::CommandResult,
+    ) {
         let reply = control::CommandReply {
             daemon,
             home_directory: "/home/test".into(),
             machine_kind: MachineKind::Server,
             hostname: "test-host".into(),
             revision: 1,
-            result: control::CommandOutput::Done { ok: true }.into(),
+            result,
             execution: Default::default(),
             metadata: Vec::new(),
         };
@@ -66,6 +80,33 @@ impl Fixture {
             .reply
             .send(serde_json::to_value(reply).unwrap())
             .unwrap();
+    }
+}
+impl Fixture {
+    fn add_workspace(&self, backend: &Backend) -> u64 {
+        backend.request(workspace("Project"), None).unwrap();
+        assert!(collect(backend, 1)[0].1.is_ok());
+        self.store.snapshot().0.catalog.workspaces[0].id
+    }
+    /// Report a live creation the way the daemon does, before its save finishes.
+    fn commit(&self, request: &gmux_platform::unix::ipc::Request) -> TabRef {
+        assert!(request.state.begin());
+        request.state.record_started(CommittedCreation {
+            daemon: self.local,
+            tab: 1,
+            pane: 2,
+        });
+        TabRef {
+            daemon: self.local,
+            id: 1,
+        }
+    }
+    fn wait_for_assignment(&self, tab: TabRef, workspace: u64) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.store.snapshot().0.assignments.get(&tab) != Some(&workspace) {
+            assert!(Instant::now() < deadline, "The tab was not assigned");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 impl Drop for Fixture {
@@ -77,6 +118,19 @@ fn execution(daemon: DaemonId, request: Execution) -> RoutedRequest {
     RoutedRequest::Execution {
         target: Target::Local(daemon),
         request,
+        workspace: None,
+    }
+}
+fn create_in(daemon: DaemonId, workspace: u64) -> RoutedRequest {
+    RoutedRequest::Execution {
+        target: Target::Local(daemon),
+        request: Execution::Internal(Internal::Command {
+            command: control::Command::New {
+                directory: None,
+                name: None,
+            },
+        }),
+        workspace: Some(workspace),
     }
 }
 fn rename(name: &str) -> Execution {
@@ -504,4 +558,173 @@ fn canceled_request_state_skips_queued_execution_and_organization_work() {
         TimeoutOutcome::NotStarted
     );
     assert!(f.store.snapshot().0.catalog.workspaces.is_empty());
+}
+
+#[test]
+fn a_new_tab_joins_its_workspace_before_its_save_and_reports_one_result() {
+    let f = Fixture::new();
+    let backend = f.backend();
+    let workspace = f.add_workspace(&backend);
+    let created = || control::CommandResult {
+        output: control::CommandOutput::New { tab: 1, pane: 2 },
+        warning: Some("Could not save execution".into()),
+    };
+    let warning = |backend: &Backend| {
+        let mut replies = collect(backend, 1);
+        let Ok(BackendReply::Execution(reply)) = replies.remove(0).1 else {
+            panic!("Expected a creation reply")
+        };
+        reply.into_snapshot().unwrap().result.warning.unwrap()
+    };
+
+    // A forwarded caller learns the IDs at the same time.
+    let caller = RequestState::originating();
+    backend
+        .request(create_in(f.local, workspace), Some(caller.clone()))
+        .unwrap();
+    let request = f.incoming();
+    let tab = f.commit(&request);
+    f.wait_for_assignment(tab, workspace);
+    assert_eq!(caller.started_ids().unwrap().tab, tab.id);
+    assert!(backend.replies().is_empty());
+    f.answer_with(request, f.local, created());
+    assert_eq!(warning(&backend), "Could not save execution");
+
+    // A failed assignment keeps the created tab's result.
+    backend
+        .request(create_in(f.local, workspace + 1), None)
+        .unwrap();
+    let request = f.incoming();
+    f.commit(&request);
+    f.answer_with(request, f.local, created());
+    assert_eq!(
+        warning(&backend),
+        "Could not save execution; Could not add the tab to its workspace: Workspace does not exist"
+    );
+}
+
+#[test]
+fn closing_a_window_still_assigns_the_tab_it_was_creating() {
+    let f = Fixture::new();
+    let backend = f.backend();
+    let workspace = f.add_workspace(&backend);
+    backend
+        .request(create_in(f.local, workspace), None)
+        .unwrap();
+    let request = f.incoming();
+    backend.shutdown();
+    let tab = f.commit(&request);
+    // The daemon's save never finishes, and closing does not wait for it.
+    let before = Instant::now();
+    drop(backend);
+    assert!(before.elapsed() < Duration::from_secs(1));
+    let reopened = Store::at(f.path.join("state.json")).unwrap();
+    assert_eq!(
+        reopened.snapshot().0.assignments.get(&tab),
+        Some(&workspace)
+    );
+}
+
+#[test]
+fn closing_a_window_does_not_cancel_a_sent_tab_or_split_without_a_workspace() {
+    for command in [
+        control::Command::New {
+            directory: None,
+            name: None,
+        },
+        control::Command::Tab(control::TabCommand::Split {
+            pane: Some(2),
+            down: false,
+        }),
+    ] {
+        let f = Fixture::new();
+        let backend = f.backend();
+        backend
+            .request(
+                execution(f.local, Execution::Internal(Internal::Command { command })),
+                None,
+            )
+            .unwrap();
+        let request = f.incoming();
+        backend.shutdown();
+        // Give an incorrectly canceled worker time to drop its connection.
+        std::thread::sleep(Duration::from_millis(50));
+        f.commit(&request);
+        let before = Instant::now();
+        drop(backend);
+        assert!(before.elapsed() < Duration::from_secs(1));
+    }
+}
+
+#[test]
+fn canceling_forwarded_requests_reports_whether_they_may_have_run() {
+    use gmux_platform::unix::ipc::{RequestTimeout, TimeoutOutcome};
+    let new = || {
+        Execution::Internal(Internal::Command {
+            command: control::Command::New {
+                directory: None,
+                name: None,
+            },
+        })
+    };
+    for (request, created, expected) in [
+        (new(), true, TimeoutOutcome::Started),
+        (rename("Sent"), false, TimeoutOutcome::Unknown),
+    ] {
+        let f = Fixture::new();
+        let backend = f.backend();
+        let caller = RequestState::originating();
+        backend
+            .request(execution(f.local, request), Some(caller.clone()))
+            .unwrap();
+        let incoming = f.incoming();
+        if created {
+            f.commit(&incoming);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while caller.started_ids().is_none() {
+                assert!(Instant::now() < deadline, "The receipt did not arrive");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        backend.retain_connections(|_| false);
+        let error = collect(&backend, 1).remove(0).1.err().unwrap();
+        let error = error.downcast_ref::<RequestTimeout>().unwrap();
+        assert_eq!(error.outcome, expected);
+        assert_eq!(error.created, caller.started_ids());
+        assert_eq!(error.created.is_some(), created);
+    }
+}
+
+#[test]
+fn a_lost_reply_still_reports_a_failed_workspace_assignment() {
+    let f = Fixture::new();
+    let backend = f.backend();
+    let missing = 1;
+    let expected = "Could not add the tab to its workspace: Workspace does not exist";
+    // GTK's own socket answers its caller when no reply arrives in time.
+    let socket = f.path.join("ui.sock");
+    let ui = gmux_platform::unix::ipc::Server::start_at(
+        socket.clone(),
+        gmux_platform::unix::ipc::Wake::new().unwrap(),
+    )
+    .unwrap();
+    let caller = std::thread::spawn(move || {
+        gmux_platform::unix::ipc::call_at(&socket, json!({"method":"new"}))
+    });
+    let forwarded = ui.receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+    backend
+        .request(create_in(f.local, missing), Some(forwarded.state.clone()))
+        .unwrap();
+    let request = f.incoming();
+    let tab = f.commit(&request);
+    drop(request);
+    let worker = collect(&backend, 1).remove(0).1.err().unwrap();
+    assert!(worker.to_string().ends_with(expected), "{worker}");
+    drop(forwarded);
+    let error = caller.join().unwrap().unwrap_err();
+    assert!(error.to_string().ends_with(expected), "{error}");
+    let error = error
+        .downcast_ref::<gmux_platform::unix::ipc::RequestTimeout>()
+        .unwrap();
+    assert_eq!(error.created.unwrap().tab, tab.id);
 }

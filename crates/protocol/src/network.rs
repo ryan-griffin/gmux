@@ -86,6 +86,9 @@ pub struct Handshake {
     pub channel: Channel,
     pub token: Option<String>,
     pub daemon: Option<DaemonId>,
+    /// Report tab and pane creations on a control connection before they are saved.
+    #[serde(default)]
+    pub receipts: bool,
 }
 #[derive(Serialize, Deserialize)]
 pub struct ConnectionInfo {

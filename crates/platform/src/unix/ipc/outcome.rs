@@ -14,12 +14,38 @@ pub enum TimeoutOutcome {
     Unknown,
 }
 
-/// Copyable identifiers for a committed tab creation (avoids JSON work on the PTY thread).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Identifiers of a live tab or pane creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommittedCreation {
     pub daemon: DaemonId,
     pub tab: u64,
     pub pane: u64,
+}
+
+const RECEIPT_PREFIX: &[u8] = b"{\"receipt\":";
+
+/// Encode the line a daemon sends as soon as a creation is live, ahead of the
+/// final reply that waits for its save.
+pub fn receipt_line(created: CommittedCreation) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct Receipt {
+        receipt: CommittedCreation,
+    }
+    let mut line = serde_json::to_vec(&Receipt { receipt: created }).expect("Receipts are valid");
+    debug_assert!(line.starts_with(RECEIPT_PREFIX));
+    line.push(b'\n');
+    line
+}
+
+/// Return the creation when `line` is a receipt instead of a final reply.
+pub fn parse_receipt(line: &[u8]) -> anyhow::Result<Option<CommittedCreation>> {
+    let Some(created) = line.strip_prefix(RECEIPT_PREFIX) else {
+        return Ok(None);
+    };
+    let created = created
+        .strip_suffix(b"}\n")
+        .ok_or_else(|| anyhow::anyhow!("Invalid creation receipt"))?;
+    Ok(Some(serde_json::from_slice(created)?))
 }
 
 /// Structured timeout error preserved across local Unix transport replies.
@@ -71,6 +97,14 @@ impl RequestTimeout {
             outcome: TimeoutOutcome::Unknown,
             message: "Timed out waiting for a reply; the request may have started. Check state before retrying".into(),
             created: None,
+        }
+    }
+
+    /// Classify a missed reply deadline, using the creation's receipt when it arrived.
+    pub fn timed_out(created: Option<CommittedCreation>) -> Self {
+        match created {
+            Some(_) => Self::started(created),
+            None => Self::unknown(),
         }
     }
 

@@ -1,10 +1,10 @@
 //! Window command state machine. No widgets, callbacks, I/O, or duplicate execution cache.
 //!
 //! Connections projects accepted daemon revisions and current organization. The adapter
-//! supplies a small selection at command/snapshot boundaries and executes these effects
-//! through Backend. Viewport ticks do not build or update a window model.
+//! submits commands through Backend, supplies a small selection at command/snapshot
+//! boundaries, and applies the returned updates. Viewport ticks do not build or update
+//! a window model.
 use super::{
-    connections::Route,
     control::{Command, CommandOutput, CommandReply, CommandResult, TabCommand},
     model::{DaemonId, PaneRef, Session, TabFilter, TabRef, WorkspaceCatalog},
     request::RoutedRequest,
@@ -20,26 +20,14 @@ pub struct CommandId(u64);
 struct Pending {
     reveal: Option<u64>,
     creating: Option<DaemonId>,
-    phase: Phase,
-}
-enum Phase {
-    Executing { workspace: Option<u64> },
-    Assigning(CommandResult),
-    Applying,
+    /// The reply arrived and its widget changes are being applied.
+    applying: bool,
 }
 
-/// A reply may need an organization save before the command can finish.
-pub enum Effect {
-    Assign {
-        id: CommandId,
-        tab: TabRef,
-        workspace: u64,
-    },
-    Finished {
-        id: CommandId,
-        update: Box<anyhow::Result<Update>>,
-        refresh_on_failure: bool,
-    },
+/// A finished command and the presentation change its reply allows.
+pub struct Finished {
+    pub update: anyhow::Result<Update>,
+    pub refresh_on_failure: bool,
 }
 
 /// An accepted presentation change. A stale reply still completes its command,
@@ -102,7 +90,7 @@ impl Controller {
         Ok(())
     }
 
-    pub fn begin(&mut self, route: Route) -> anyhow::Result<(CommandId, RoutedRequest)> {
+    pub fn begin(&mut self, request: RoutedRequest) -> anyhow::Result<(CommandId, RoutedRequest)> {
         anyhow::ensure!(!self.closed, "Window is closed");
         self.next = self
             .next
@@ -110,10 +98,11 @@ impl Controller {
             .ok_or_else(|| anyhow::anyhow!("No command IDs remain"))?;
         let id = CommandId(self.next);
         use gmux_protocol::control::{Command as E, InternalRequest, Request};
-        let (reveal, creating) = match &route.request {
+        let (reveal, creating) = match &request {
             RoutedRequest::Execution {
                 target,
                 request: Request::Internal(InternalRequest::Command { command }),
+                ..
             } => match command {
                 E::New { .. } => (true, Some(target.daemon())),
                 E::Tab(gmux_protocol::control::TabCommand::Split { .. }) => (true, None),
@@ -133,51 +122,24 @@ impl Controller {
             Pending {
                 reveal,
                 creating,
-                phase: Phase::Executing {
-                    workspace: route.workspace,
-                },
+                applying: false,
             },
         );
-        Ok((id, route.request))
+        Ok((id, request))
     }
 
-    /// Both execution and assignment replies enter here, including dispatch failures.
-    /// Unknown replies after teardown have no effects.
+    /// Every reply enters here, including dispatch failures. Unknown replies
+    /// after teardown have no effects.
     pub fn reply(
         &mut self,
         id: CommandId,
         reply: anyhow::Result<CommandReply>,
         current: Selection,
-    ) -> Option<Effect> {
+    ) -> Option<Finished> {
         let pending = self.pending.get_mut(&id)?;
-        if matches!(pending.phase, Phase::Applying) {
+        if std::mem::replace(&mut pending.applying, true) {
             return None;
         }
-        let phase = std::mem::replace(&mut pending.phase, Phase::Applying);
-        let reply = match (phase, reply) {
-            (Phase::Executing { workspace }, Ok(mut reply)) => {
-                if let Some(workspace) = workspace
-                    && let CommandOutput::New {
-                        tab,
-                        workspace: assigned,
-                        ..
-                    } = &mut reply.result.output
-                    && reply.session.tabs.iter().any(|saved| saved.id == *tab)
-                {
-                    let tab = *tab;
-                    *assigned = Some(workspace);
-                    pending.phase = Phase::Assigning(reply.result);
-                    return Some(Effect::Assign { id, tab, workspace });
-                }
-                Ok(reply)
-            }
-            (Phase::Assigning(output), Ok(mut reply)) => {
-                reply.result = output;
-                Ok(reply)
-            }
-            (_, Err(error)) => Err(error),
-            (Phase::Applying, _) => unreachable!(),
-        };
         let creating = pending.creating.take();
         let reveal = pending.reveal == Some(self.focus_serial);
         if let Some(daemon) = creating {
@@ -187,12 +149,9 @@ impl Controller {
                 self.creating.remove(&daemon);
             }
         }
-        let update = Box::new(reply.map(|reply| self.prepare(reply, reveal, current)));
-        let refresh_on_failure = creating.is_some();
-        Some(Effect::Finished {
-            id,
-            update,
-            refresh_on_failure,
+        Some(Finished {
+            update: reply.map(|reply| self.prepare(reply, reveal, current)),
+            refresh_on_failure: creating.is_some(),
         })
     }
 
@@ -203,7 +162,7 @@ impl Controller {
         if self
             .pending
             .get(&id)
-            .is_some_and(|pending| matches!(pending.phase, Phase::Applying))
+            .is_some_and(|pending| pending.applying)
         {
             self.pending.remove(&id);
         }

@@ -77,6 +77,11 @@ pub(super) fn canonical_deadline_prefix_len(line: &str) -> Option<usize> {
     Some(DEADLINE_PREFIX.len() - 1 + digits_len + suffix_overhead)
 }
 
+/// Whether a client library encoded this request with a deadline.
+pub(super) fn has_deadline(line: &str) -> bool {
+    canonical_deadline_prefix_len(line).is_some()
+}
+
 /// Parse a local Unix IPC request line, enforcing the 1 MiB body limit plus
 /// only actual canonical `_gmux_deadline_ns` prefix overhead. Returns `Ok(None)`
 /// if the request deadline has already expired.

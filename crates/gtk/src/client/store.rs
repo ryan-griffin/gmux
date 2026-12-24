@@ -5,7 +5,10 @@ use super::{
     request::RoutedRequest,
 };
 use gmux_client::ipc;
-use gmux_platform::unix::storage;
+use gmux_platform::unix::{
+    ipc::{CommittedCreation, RequestContext, RequestTimeout},
+    storage,
+};
 use gmux_protocol::control as execution;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -310,7 +313,7 @@ impl Store {
         endpoint: ipc::Endpoint,
         local: Option<DaemonId>,
         request: RoutedRequest,
-        context: &gmux_platform::unix::ipc::RequestContext,
+        context: &RequestContext,
     ) -> anyhow::Result<BackendReply> {
         match request {
             RoutedRequest::Organization(command) => {
@@ -328,7 +331,24 @@ impl Store {
                 })
                 .await
             }
-            RoutedRequest::Execution { target, request } => {
+            RoutedRequest::Execution {
+                target,
+                request,
+                workspace,
+            } if request.is_creation() => {
+                self.create(
+                    target.daemon(),
+                    target.into_endpoint(endpoint),
+                    local,
+                    request,
+                    workspace,
+                    context,
+                )
+                .await
+            }
+            RoutedRequest::Execution {
+                target, request, ..
+            } => {
                 let endpoint = target.into_endpoint(endpoint);
                 if matches!(
                     request,
@@ -355,6 +375,63 @@ impl Store {
                 }
             }
         }
+    }
+
+    /// Create a tab or pane, which does not depend on the window that asked for it once
+    /// sent. A tab joins its workspace as soon as it is live, before the daemon's save.
+    async fn create(
+        self: &Arc<Self>,
+        daemon: DaemonId,
+        endpoint: ipc::Endpoint,
+        local: Option<DaemonId>,
+        request: execution::Request,
+        workspace: Option<u64>,
+        context: &RequestContext,
+    ) -> anyhow::Result<BackendReply> {
+        let store = self.clone();
+        let state = context.state.clone();
+        let assign = |created: CommittedCreation| async move {
+            if workspace.is_none() {
+                return Ok(());
+            }
+            let command = Command::Move {
+                tab: Some(TabRef {
+                    daemon,
+                    id: created.tab,
+                }),
+                workspace,
+            };
+            gmux_client::runtime::blocking(move || store.command_at(local, command))
+                .await
+                .map(drop)
+                .map_err(|error| {
+                    let warning = format!("Could not add the tab to its workspace: {error}");
+                    if let Some(state) = state {
+                        state.record_warning(&warning);
+                    }
+                    warning
+                })
+        };
+        let (reply, assigned) = endpoint.create_async(request, context, assign).await?;
+        let Err(warning) = assigned else {
+            return reply.map(BackendReply::Execution);
+        };
+        let mut reply = match reply {
+            Ok(reply) => reply.into_snapshot()?,
+            Err(lost) => {
+                return Err(match lost.downcast::<RequestTimeout>() {
+                    Ok(timeout) => timeout.with_detail(&warning).into(),
+                    Err(lost) => lost,
+                });
+            }
+        };
+        reply.result.warning = Some(match reply.result.warning.take() {
+            Some(saving) => format!("{saving}; {warning}"),
+            None => warning,
+        });
+        Ok(BackendReply::Execution(
+            execution::ExecutionReply::Snapshot(Box::new(reply)),
+        ))
     }
 }
 fn validate_tab(tab: &DesktopTab) -> anyhow::Result<()> {

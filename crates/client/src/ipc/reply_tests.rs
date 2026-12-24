@@ -443,7 +443,8 @@ fn forwarded_tcp_requests_can_be_canceled_until_sent_and_report_outcomes() {
         assert_eq!(outcome(&error), expected, "{error}");
         server.join().unwrap();
     }
-    let timed_out = forwarded_tcp_error(std::io::Error::from(ErrorKind::TimedOut).into());
+    let timed_out =
+        crate::network::lost_reply(std::io::Error::from(ErrorKind::TimedOut).into(), None);
     assert_eq!(outcome(&timed_out), Some(TimeoutOutcome::Unknown));
 
     #[derive(Clone, Copy, Debug)]
@@ -503,4 +504,92 @@ fn forwarded_tcp_requests_can_be_canceled_until_sent_and_report_outcomes() {
         assert!(started.elapsed() < Duration::from_secs(2), "{setup:?}");
         server.join().unwrap();
     }
+}
+
+#[test]
+fn direct_tcp_creations_keep_their_ids_when_the_reply_is_lost() {
+    let ids = CommittedCreation {
+        daemon: DaemonId::from_bytes([1; 16]),
+        tab: 3,
+        pane: 4,
+    };
+    let (endpoint, server) = peer(true, vec![serde_json::json!({"receipt": ids})]);
+    let request = ExecutionRequest::New {
+        directory: None,
+        name: None,
+    };
+    let error = endpoint.execute(&request, None).err().unwrap();
+    let error = error.downcast_ref::<RequestTimeout>().unwrap();
+    assert_eq!(error.created, Some(ids));
+    server.join().unwrap();
+}
+
+#[test]
+fn canceling_an_unsent_creation_is_immediate_even_after_it_expired() {
+    use gmux_protocol::control::{Command, InternalRequest, Request};
+    for expired in [false, true] {
+        // The daemon accepts the connection but never answers the handshake.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let endpoint = Endpoint::tcp(address, Default::default(), None);
+        let context = RequestContext {
+            cancellation: Some(Cancellation::default()),
+            state: Some(RequestState::originating()),
+        };
+        let caller = context.clone();
+        let pending = runtime::spawn(async move {
+            let request = Request::Internal(InternalRequest::Command {
+                command: Command::New {
+                    directory: None,
+                    name: None,
+                },
+            });
+            endpoint.create_async(request, &context, |_| async {}).await
+        });
+        let _socket = listener.accept().unwrap();
+        // A closing window drops its caller first, which expires the request.
+        if expired {
+            assert!(caller.state.unwrap().cancel_if_pending());
+        }
+        let before = Instant::now();
+        caller.cancellation.unwrap().cancel();
+        let error = runtime::block_on(pending).unwrap().err().unwrap();
+        assert_eq!(error.to_string(), "Request canceled");
+        assert!(before.elapsed() < Duration::from_secs(1));
+    }
+}
+
+#[test]
+fn a_creation_canceled_before_it_starts_is_never_sent() {
+    use gmux_protocol::control::{Command, InternalRequest, Request};
+    let path = std::env::temp_dir().join(format!(
+        "gmux-canceled-creation-{}",
+        gmux_platform::unix::identity::daemon_id().unwrap()
+    ));
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let context = RequestContext {
+        cancellation: Some(Cancellation::default()),
+        state: Some(RequestState::originating()),
+    };
+    context.cancellation.as_ref().unwrap().cancel();
+    let request = Request::Internal(InternalRequest::Command {
+        command: Command::New {
+            directory: None,
+            name: None,
+        },
+    });
+    let endpoint = Endpoint::unix(path.clone(), path.clone());
+    let result = runtime::block_on(endpoint.create_async(request, &context, |_| async {}));
+    let connected = listener.accept();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(
+        connected.unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let error = result.err().unwrap();
+    assert_eq!(
+        error.downcast_ref::<RequestTimeout>().unwrap().outcome,
+        gmux_platform::unix::ipc::TimeoutOutcome::NotStarted
+    );
 }
