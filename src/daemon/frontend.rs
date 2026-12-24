@@ -3704,6 +3704,34 @@ mod tests {
     }
 
     #[test]
+    fn a_read_is_rejected_when_an_earlier_write_detached_its_recipient() {
+        use gmux_protocol::clipboard::{Destination, Offer, Write};
+        let mut daemon = Daemon::empty_for_test();
+        let mut session = session(1);
+        session.set_read_enabled(true);
+        session.feed(b"\x1b]52;c;?\x07");
+        let request = session.take_read_request().unwrap();
+        daemon.sessions.insert(1, session);
+        let (mut frontend, _peer) = client((80, 24, 8, 16, 640, 384));
+        frontend.attached = true;
+        frontend.clipboard_reads = true;
+        daemon.frontends.insert(1, frontend);
+        let recipient = daemon.read_recipient(1);
+        assert_eq!(recipient, Some(1));
+        // An empty offer fails to encode, which detaches like a full queue.
+        daemon.deliver_clipboard(
+            1,
+            vec![Write {
+                destination: Destination::Clipboard,
+                content: Some(Offer(vec![])),
+            }],
+        );
+        assert!(daemon.frontends.is_empty());
+        daemon.admit_read(1, recipient, request);
+        assert_eq!(daemon.sessions[&1].read_pending(), 0);
+    }
+
+    #[test]
     fn size_selection_prefers_focus_then_connection_order_including_the_current_client() {
         let first_size = (50, 12, 8, 16, 400, 192);
         let second_size = (70, 20, 10, 20, 700, 400);

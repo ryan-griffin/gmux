@@ -202,12 +202,14 @@ impl Daemon {
         {
             return;
         }
-        let Some(frontend_id) = recipient else {
+        // Delivering clipboard writes from the same poll can detach the recipient.
+        let Some((frontend_id, frontend)) =
+            recipient.and_then(|id| Some((id, self.frontends.get(&id)?)))
+        else {
             self.reject_read(pane, request.id, ReadStatus::Unsupported);
             return;
         };
         let now = Instant::now();
-        let frontend = &self.frontends[&frontend_id];
         if request.granted {
             let lease = self.clipboard.leases.get(&pane).filter(|p| {
                 matches!(p.state, PasteState::Kitty(end) if end > now)
