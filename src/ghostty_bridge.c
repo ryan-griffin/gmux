@@ -1749,7 +1749,9 @@ int gmux_engine_snapshot(GmuxEngine *e, GmuxFrame *frame, bool pty_password_inpu
     if (!e->held && (dirty != GHOSTTY_RENDER_STATE_DIRTY_FALSE || !e->links.valid))
         links_capture(e->terminal, e->render, e->iterator, &e->links, &e->link_scratch,
             ++e->link_revision, dirty == GHOSTTY_RENDER_STATE_DIRTY_PARTIAL);
-    ghostty_render_state_clean(e->render);
+    // A held view extracts into scratch cells. Changes captured with the hold
+    // still have to reach the live cells once it ends.
+    if (!e->held) ghostty_render_state_clean(e->render);
     return dirty != GHOSTTY_RENDER_STATE_DIRTY_FALSE;
 }
 // Linux evdev identities are stable protocol data; Ghostty enums stay in C.

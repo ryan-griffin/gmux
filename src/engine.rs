@@ -2389,6 +2389,35 @@ mod tests {
     }
 
     #[test]
+    fn output_before_a_hold_survives_a_view_reopened_during_it() {
+        let mut engine = Engine::new().unwrap();
+        engine.resize(20, 3, 0, 0).unwrap();
+        engine.write(b"old\r\n\r\nend");
+        let mut view = engine.new_view().unwrap();
+        engine
+            .with_view(&mut view, |view| {
+                assert_eq!(view.text().unwrap(), "old\n\nend")
+            })
+            .unwrap();
+        view.set_active(false);
+        engine.write(b"\x1b[Hnew\x1b[3H\x1b[?2026h");
+        view.set_active(true);
+        engine
+            .with_view(&mut view, |view| {
+                view.snapshot().unwrap();
+                assert_eq!(viewport_text(view.frame(), view.cells()), "new\n\nend");
+            })
+            .unwrap();
+        engine.write(b"!\x1b[?2026l");
+        engine
+            .with_view(&mut view, |view| {
+                view.snapshot().unwrap();
+                assert_eq!(viewport_text(view.frame(), view.cells()), "new\n\n!nd");
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn inactive_views_keep_scroll_selection_search_and_theme_when_reactivated_during_a_hold() {
         let mut engine = Engine::new().unwrap();
         engine.resize(20, 3, 0, 0).unwrap();
