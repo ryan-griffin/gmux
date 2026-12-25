@@ -284,6 +284,31 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
         fixture.rpc("close-tab", window=first, tab=typed["tab"])
         fixture.rpc("focus", window=first, pane=pane)
 
+    with scenario("closing a dialog focuses the terminal shown after its focused pane was closed"), WaylandInput() as native:
+        kept = fixture.rpc("new", window=first, name="Kept")
+        fixture.rpc("send", pane=kept["pane"], text="stty echo; printf 'ECHO %s\\n' ON; exec cat", enter=True)
+        wait_for(lambda: "ECHO ON" in fixture.rpc("read", pane=kept["pane"])["text"])
+        def focused(pane):
+            return fixture.rpc("renderer-info", window=first, pane=pane)["viewport"]["focused"]
+        for text, target in (("pane", "split"), ("tab", "new")):
+            closing = fixture.rpc(target, window=first, **(dict(pane=kept["pane"]) if target == "split" else {}))["pane"]
+            wait_for(lambda: focused(closing) and fixture.rpc("renderer-info", window=first)["window_active"])
+            fixture.rpc("action", window=first, name="palette")
+            wait_for(lambda: not focused(closing), message="The command palette did not take focus")
+            fixture.rpc("close", client=False, pane=closing)
+            wait_for(lambda: all(p["id"] != closing for t in state(first)["tabs"] for p in t["panes"]))
+            assert state(first)["active_tab"] == kept["tab"]
+            assert not focused(kept["pane"]), "A shared change took focus from the command palette"
+            native.key(0xff1b, True)  # Escape
+            native.key(0xff1b, False)
+            wait_for(lambda: focused(kept["pane"]), message=f"Closing the palette after its {text} closed did not focus the terminal")
+            time.sleep(.5)  # GTK moves focus again if it was left in the closed dialog
+            assert focused(kept["pane"]), "The terminal lost focus after the dialog was removed"
+            type_text(text)
+            wait_for(lambda: text in fixture.rpc("read", pane=kept["pane"])["text"], message="The terminal did not receive input")
+        fixture.rpc("close-tab", window=first, tab=kept["tab"])
+        fixture.rpc("focus", window=first, pane=pane)
+
     with scenario("split topology syncs while the selected pane and zoom stay local"):
         split = fixture.rpc("split", window=first, pane=pane)
         wait_for(lambda: len(next(t for t in state(second)["tabs"] if t["id"] == tab)["panes"]) == 2)
