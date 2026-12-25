@@ -131,10 +131,20 @@ impl TerminalCommand {
 }
 
 pub fn print_response(response: Value, plain_text: bool) -> anyhow::Result<()> {
-    if plain_text && let Some(text) = response.get("text").and_then(|v| v.as_str()) {
-        println!("{text}");
+    use std::io::Write;
+    let mut output = std::io::stdout().lock();
+    let result = if plain_text && let Some(text) = response.get("text").and_then(|v| v.as_str()) {
+        writeln!(output, "{text}")
     } else {
-        println!("{}", serde_json::to_string_pretty(&response)?);
+        writeln!(output, "{}", serde_json::to_string_pretty(&response)?)
+    };
+    finish_output(result)
+}
+
+/// A reader that closes the pipe has what it needs, as in `gmux read | head -1`.
+pub fn finish_output(result: std::io::Result<()>) -> anyhow::Result<()> {
+    match result {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => Ok(result?),
     }
-    Ok(())
 }

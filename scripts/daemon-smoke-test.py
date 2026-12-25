@@ -158,6 +158,14 @@ with tempfile.TemporaryDirectory(prefix="gmux-execution-") as directory:
         time.sleep(0.1)
         cli("send", "--pane", pane, "printf '\\033[2J\\033[HHEADLESS_READY'", "--enter")
         wait_for(lambda: "HEADLESS_READY" in cli("read", "--pane", pane, text=True))
+        # A closed pipe, as in `gmux read | head -1`, ends output quietly.
+        for arguments in (("read", "--pane", str(pane)), ()):
+            reader, writer = os.pipe()
+            os.close(reader)
+            piped = subprocess.run([str(cargo_binary("gmux")), *arguments], env=env, stdout=writer,
+                                   stderr=subprocess.PIPE, timeout=10)
+            os.close(writer)
+            assert (piped.returncode, piped.stderr) == (0, b""), piped
         # The shell must see the new PTY size when a detached pane resizes itself.
         for request, (cols, rows) in [("31;92", (92, 31)), ("0;80", (80, 31)), ("24;0", (80, 24))]:
             send(pane, f"printf '\\033[8;{request}t'")

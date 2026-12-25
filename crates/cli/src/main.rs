@@ -212,9 +212,11 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> anyhow::Result<()> {
     if std::env::args_os().len() == 1 {
-        Cli::command().print_help()?;
-        println!();
-        return Ok(());
+        use std::io::Write;
+        let result = Cli::command()
+            .print_help()
+            .and_then(|()| writeln!(std::io::stdout()));
+        return gmux_client::cli::finish_output(result);
     }
     // Serving only needs launch options. Avoid constructing the management
     // command parser and touching its code pages in the resident process.

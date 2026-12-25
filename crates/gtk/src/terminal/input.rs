@@ -397,14 +397,32 @@ impl Terminal {
     }
     pub(super) fn install_canvas_callbacks(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        self.area.set_scroll_func(move |row| {
+        self.area.set_scroll_func(move |row, down| {
             if let Some(t) = weak.upgrade() {
-                t.session.borrow_mut().scroll_to(row);
+                if down {
+                    t.session.borrow_mut().scroll_down_to(row);
+                } else {
+                    t.session.borrow_mut().scroll_to(row);
+                }
                 t.update_drag_selection();
                 t.sync_accessible_selection();
                 t.area.queue_draw();
             }
         });
+        if let Some(range) = self
+            .scroller
+            .vscrollbar()
+            .first_child()
+            .and_downcast::<gtk::Range>()
+        {
+            let weak = self.area.downgrade();
+            range.connect_change_value(move |_, _, value| {
+                if let Some(area) = weak.upgrade() {
+                    area.scrollbar_target(value);
+                }
+                glib::Propagation::Proceed
+            });
+        }
         let weak = Rc::downgrade(self);
         self.area.set_snapshot_func(move |snapshot, w, h| {
             if let Some(t) = weak.upgrade() {

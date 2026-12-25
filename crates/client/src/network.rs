@@ -10,8 +10,15 @@ use gmux_protocol::{
     transport,
 };
 use serde_json::Value;
-use std::{net::TcpStream, path::PathBuf, time::Instant};
+use std::{
+    net::TcpStream,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+
+/// How long an unanswered address delays the next one, as RFC 8305 recommends.
+const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
 /// Setup was rejected and needs a settings change or an explicit retry.
 #[derive(Debug)]
@@ -89,33 +96,47 @@ async fn open(
 ) -> anyhow::Result<(tokio::net::TcpStream, ConnectionInfo)> {
     runtime::deadline(deadline.min(Instant::now() + TIMEOUT), async {
         let address = with_default_port(address);
-        let mut failure = None;
-        let mut stream = None;
-        for address in resolve(address.as_ref()).await? {
-            match tokio::net::TcpStream::connect(address).await {
-                Ok(socket) => {
-                    stream = Some(socket);
-                    break;
-                }
-                Err(error) => failure = Some(error),
-            }
-        }
-        let stream = stream.ok_or_else(|| {
-            anyhow::anyhow!(
-                "Could not connect to {address}: {}",
-                failure.map_or_else(|| "No reachable address".into(), |error| error.to_string())
-            )
-        })?;
+        let mut stream = connect_any(resolve(address.as_ref()).await?)
+            .await
+            .map_err(|failure| {
+                anyhow::anyhow!(
+                    "Could not connect to {address}: {}",
+                    failure
+                        .map_or_else(|| "No reachable address".into(), |error| error.to_string())
+                )
+            })?;
         stream.set_nodelay(true)?;
         if matches!(channel, Channel::Stream) {
             gmux_platform::unix::network::configure_liveness(&stream)?;
         }
-        let mut stream = stream;
         authenticate(&mut stream, credentials, channel, expected, attach)
             .await
             .map(|info| (stream, info))
     })
     .await
+}
+/// Return the first connection to succeed, trying addresses in order. A name can list
+/// an address that never answers, so later ones start without waiting for it.
+async fn connect_any(
+    addresses: Vec<std::net::SocketAddr>,
+) -> Result<tokio::net::TcpStream, Option<std::io::Error>> {
+    let mut addresses = addresses.into_iter();
+    let mut attempts = tokio::task::JoinSet::new();
+    let mut failure = None;
+    loop {
+        if let Some(address) = addresses.next() {
+            attempts.spawn(tokio::net::TcpStream::connect(address));
+        }
+        tokio::select! {
+            attempt = attempts.join_next() => match attempt {
+                Some(Ok(Ok(stream))) => return Ok(stream),
+                Some(Ok(Err(error))) => failure = Some(error),
+                Some(Err(error)) => failure = Some(error.into()),
+                None => return Err(failure),
+            },
+            () = tokio::time::sleep(ATTEMPT_DELAY), if addresses.len() != 0 => {}
+        }
+    }
 }
 // System DNS is blocking and cannot be interrupted. Keep both its workers and
 // waiting requests bounded; active lookups retain their permits after cancellation.
@@ -140,7 +161,12 @@ async fn resolve(address: &str) -> anyhow::Result<Vec<std::net::SocketAddr>> {
         .clone()
         .acquire_owned()
         .await?;
-    let address = address.to_owned();
+    // Interface names such as `%eth0` need the system resolver, which takes IPv6
+    // addresses without the brackets that separate them from the port.
+    let address = match address.strip_prefix('[').and_then(|a| a.split_once("]:")) {
+        Some((ip, port)) => format!("{ip}:{port}"),
+        None => address.to_owned(),
+    };
     Ok(tokio::task::spawn_blocking(move || {
         let (_request, _worker) = (request, worker);
         address
@@ -435,6 +461,35 @@ mod tests {
         os::fd::AsRawFd,
         time::Duration,
     };
+    #[test]
+    fn link_local_addresses_accept_interface_names() {
+        for address in ["fe80::1%lo", "[fe80::1%lo]", "[fe80::1%lo]:7331"] {
+            let resolved = runtime::block_on(resolve(&with_default_port(address))).unwrap();
+            assert_eq!(resolved, ["[fe80::1%1]:7331".parse().unwrap()], "{address}");
+        }
+    }
+    #[test]
+    fn an_unanswered_address_does_not_block_the_next_one() {
+        runtime::block_on(async {
+            // A full backlog drops new connections without answering them.
+            let silent = tokio::net::TcpSocket::new_v4().unwrap();
+            silent.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let silent = silent.listen(0).unwrap();
+            let blocked = silent.local_addr().unwrap();
+            let _queued = tokio::net::TcpStream::connect(blocked).await.unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let reachable = listener.local_addr().unwrap();
+            // Bound without listening, so nothing else can take the port.
+            let closed = tokio::net::TcpSocket::new_v4().unwrap();
+            closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let refused = closed.local_addr().unwrap();
+            let connect = |addresses| tokio::time::timeout(TIMEOUT, connect_any(addresses));
+            let stream = connect(vec![refused, blocked, reachable]).await;
+            assert_eq!(stream.unwrap().unwrap().peer_addr().unwrap(), reachable);
+            let error = connect(vec![refused, refused]).await.unwrap().unwrap_err();
+            assert_eq!(error.unwrap().kind(), std::io::ErrorKind::ConnectionRefused);
+        });
+    }
     #[test]
     fn canceling_a_pending_handshake_releases_its_socket_and_executor() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

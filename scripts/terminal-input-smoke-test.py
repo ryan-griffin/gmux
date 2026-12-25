@@ -1478,6 +1478,65 @@ finally:
                 page(Gdk.KEY_Page_Down)
             wait_for(lambda: viewport(lambda state: state["scrollback"]["offset"] ==
                                      state["scrollback"]["total"] - state["scrollback"]["len"]))
+            # GTK animates a fling toward a fixed position. Output that moves the bottom
+            # as the fling settles there must not leave the view behind in history.
+            printing = temp / "printing"
+            printing.touch()
+            rpc("send", pane=pane, text=f"while test -e {shlex.quote(str(printing))}; do echo fling; sleep .02; done",
+                paste=True, enter=True)
+            native.move(left + cw * 6.5, (viewport_top + viewport_bottom) / 2)
+            def scroll_pixels(dy, finish=0):
+                native.call(REMOTE, native.remote, REMOTE + ".Session", "NotifyPointerAxis",
+                            "(ddu)", (0.0, dy, 1 if finish else 4))
+            def from_bottom():
+                state = rpc("renderer-info", pane=pane)["viewport"]
+                bar = state["scrollbar"]
+                return bar["upper"] - bar["page_size"] - bar["value"]
+            def fling():
+                for _ in range(6):
+                    scroll_pixels(12.0)
+                    time.sleep(.012)
+                scroll_pixels(0.0, finish=True)
+            page(Gdk.KEY_Page_Up)
+            page(Gdk.KEY_Page_Up)
+            time.sleep(.2)
+            proxy.pause()
+            time.sleep(.1)
+            start = from_bottom()
+            fling()
+            time.sleep(1.5)
+            distance = start - from_bottom()
+            proxy.resume()
+            settled = 0
+            for _ in range(20):
+                page(Gdk.KEY_Page_Up)
+                time.sleep(.1)
+                proxy.pause()
+                time.sleep(.1)
+                for _ in range(3):
+                    # GTK moves 2.5 pixels for each touchpad unit.
+                    scroll_pixels((from_bottom() - distance - row_height / 4) / 2.5)
+                    time.sleep(.2)
+                scroll_pixels(0.0, finish=True)
+                time.sleep(.05)
+                before = from_bottom()
+                fling()
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline and not (near := 0 < (left_over := from_bottom()) < row_height / 2):
+                    time.sleep(.002)
+                if not near:
+                    # Flings differ slightly. Aim the next one by where this one stopped.
+                    distance = before - left_over if left_over else distance + row_height / 3
+                proxy.resume()
+                time.sleep(.6)
+                state = rpc("renderer-info", pane=pane)["viewport"]
+                live = state["scrollback"]["offset"] == state["scrollback"]["total"] - state["scrollback"]["len"]
+                settled += near
+                assert live or not near, ("A fling to the bottom left live output", state)
+                if settled == 2:
+                    break
+            assert settled == 2, "Flings did not settle at the bottom"
+            printing.unlink()
             # Exercise the GTK clipboard reader and the real frontend writer.
             import hashlib
             payload = "界\tline\n" * 130_000
