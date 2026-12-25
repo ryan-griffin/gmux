@@ -26,6 +26,8 @@ mod imp {
         pub vscroll_policy: Cell<gtk::ScrollablePolicy>,
         pub adjustment_handler: RefCell<Option<glib::SignalHandlerId>>,
         pub surface_scale_handler: RefCell<Option<(gdk::Surface, glib::SignalHandlerId)>>,
+        pub layout_handler: RefCell<Option<(gdk::FrameClock, glib::SignalHandlerId)>>,
+        pub painted_origin: Cell<(f64, f64)>,
         pub scrollback: Cell<Scrollback>,
         pub scroll_pending: Cell<bool>,
         pub syncing: Cell<bool>,
@@ -49,6 +51,8 @@ mod imp {
                 vscroll_policy: Cell::new(gtk::ScrollablePolicy::Minimum),
                 adjustment_handler: RefCell::default(),
                 surface_scale_handler: RefCell::default(),
+                layout_handler: RefCell::default(),
+                painted_origin: Cell::default(),
                 scrollback: Cell::default(),
                 scroll_pending: Cell::default(),
                 syncing: Cell::default(),
@@ -269,11 +273,33 @@ mod imp {
                 });
                 self.surface_scale_handler.replace(Some((surface, handler)));
             }
+            // GTK reuses the last snapshot when a widget moves without being
+            // resized. Cell edges are snapped to device pixels, so a move by a
+            // fraction of one needs a new snapshot. GTK's own layout handler
+            // was connected first and has already allocated the window.
+            if let Some(clock) = widget.frame_clock() {
+                let weak = widget.downgrade();
+                let handler = clock.connect_layout(move |_| {
+                    if let Some(widget) = weak.upgrade()
+                        && widget.is_mapped()
+                        && !whole_pixel_move(
+                            widget.device_origin(),
+                            widget.imp().painted_origin.get(),
+                        )
+                    {
+                        widget.queue_draw();
+                    }
+                });
+                self.layout_handler.replace(Some((clock, handler)));
+            }
         }
 
         fn unrealize(&self) {
             if let Some((surface, handler)) = self.surface_scale_handler.borrow_mut().take() {
                 surface.disconnect(handler);
+            }
+            if let Some((clock, handler)) = self.layout_handler.borrow_mut().take() {
+                clock.disconnect(handler);
             }
             self.parent_unrealize();
         }
@@ -292,6 +318,7 @@ mod imp {
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             if let Some(callback) = &*self.callback.borrow() {
                 let widget = self.obj();
+                self.painted_origin.set(widget.device_origin());
                 callback(snapshot, widget.width(), widget.height());
             }
         }
@@ -373,6 +400,27 @@ impl TerminalCanvas {
             self.update_selection_bound();
         }
     }
+    /// The surface scale, and the canvas origin in surface coordinates.
+    pub fn surface_position(&self) -> (f64, (f64, f64)) {
+        let Some(native) = self.native() else {
+            return (1.0, (0.0, 0.0));
+        };
+        let scale = native.surface().map_or(1.0, |surface| surface.scale());
+        let (surface_x, surface_y) = native.surface_transform();
+        // GTK translates widget drawing into the surface by this offset,
+        // including the space reserved for window shadows.
+        let origin = self
+            .compute_point(&native, &gtk::graphene::Point::new(0.0, 0.0))
+            .map_or((0.0, 0.0), |point| {
+                (point.x() as f64 + surface_x, point.y() as f64 + surface_y)
+            });
+        (scale, origin)
+    }
+    /// The origin in device pixels. Its fraction decides where cell edges snap.
+    fn device_origin(&self) -> (f64, f64) {
+        let (scale, (x, y)) = self.surface_position();
+        (x * scale, y * scale)
+    }
     pub fn set_text_metrics(&self, cw: f32, ch: f32) {
         self.imp().metrics.set((cw, ch));
     }
@@ -439,4 +487,11 @@ impl TerminalCanvas {
             .set((adjustment.value() / height).round() as u64);
         imp.syncing.set(false);
     }
+}
+
+/// Whether two device origins differ by whole pixels. Fractional scales leave
+/// rounding errors in their fractions.
+fn whole_pixel_move(a: (f64, f64), b: (f64, f64)) -> bool {
+    let whole = |distance: f64| (distance - distance.round()).abs() < 1e-3;
+    whole(a.0 - b.0) && whole(a.1 - b.1)
 }

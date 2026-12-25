@@ -577,71 +577,135 @@ impl Terminal {
         self.area.add_controller(key);
     }
     pub(super) fn install_pointer(self: &Rc<Self>) {
-        let click = gtk::GestureClick::new();
-        click.set_button(0);
-        click.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let weak = Rc::downgrade(self);
-        click.connect_pressed(move |gesture, _, x, y| {
-            if let Some(t) = weak.upgrade() {
-                let state = gesture.current_event_state();
-                if t.context_menu.is_visible() {
-                    return;
+        // Pressing a mouse button would reset a gesture that follows a finger.
+        for touch in [false, true] {
+            let click = gtk::GestureClick::new();
+            click.set_button(0);
+            click.set_touch_only(touch);
+            click.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let weak = Rc::downgrade(self);
+            click.connect_pressed(move |gesture, _, x, y| {
+                if let Some(t) = weak.upgrade() {
+                    let sequence = gesture.current_sequence();
+                    let state = gesture.current_event_state();
+                    if sequence.is_some() != touch || t.context_menu.is_visible() {
+                        return;
+                    }
+                    // Ctrl alone explicitly opens an OSC 8 target. Other clicks
+                    // retain selection and terminal mouse-reporting behavior.
+                    if gesture.current_button() == 1 && link_modifiers(state) && t.open_link(x, y) {
+                        t.stop_selection_drag();
+                        gesture.set_state(gtk::EventSequenceState::Claimed);
+                        return;
+                    }
+                    if gesture.current_button() == 3 && !t.reports_mouse(state) {
+                        gesture.set_state(gtk::EventSequenceState::Claimed);
+                        t.show_context_menu(x, y);
+                        return;
+                    }
+                    if touch && t.reports_mouse(state) {
+                        if t.press_mouse(1, (x, y), state) {
+                            t.touch.replace(sequence);
+                        }
+                        gesture.set_state(gtk::EventSequenceState::Claimed);
+                    }
                 }
-                // Ctrl alone explicitly opens an OSC 8 target. Other clicks
-                // retain selection and terminal mouse-reporting behavior.
-                if gesture.current_button() == 1 && link_modifiers(state) && t.open_link(x, y) {
-                    t.stop_selection_drag();
-                    gesture.set_state(gtk::EventSequenceState::Claimed);
-                    return;
-                }
-                if gesture.current_button() == 3
-                    && (state.contains(gdk::ModifierType::SHIFT_MASK)
-                        || !t.session.borrow().mode(0))
-                {
-                    gesture.set_state(gtk::EventSequenceState::Claimed);
-                    t.show_context_menu(x, y);
-                    return;
-                }
-                if !state.contains(gdk::ModifierType::SHIFT_MASK) && t.session.borrow().mode(0) {
-                    let button = match gesture.current_button() {
-                        1 => 1,
-                        2 => 3,
-                        3 => 2,
-                        8 => 8,
-                        9 => 9,
-                        _ => return,
-                    };
-                    t.mouse_pressed.set(button);
-                    t.mouse_position.set((x, y));
-                    t.area.grab_focus();
-                    t.mouse(0, button, state);
-                    gesture.set_state(gtk::EventSequenceState::Claimed);
-                }
+            });
+            if touch {
+                let weak = Rc::downgrade(self);
+                click.connect_cancel(move |_, sequence| {
+                    if let Some(t) = weak.upgrade()
+                        && sequence.is_some_and(|sequence| t.held_by_touch(sequence))
+                    {
+                        t.release_mouse(1, t.held_modifiers());
+                    }
+                });
             }
-        });
+            self.area.add_controller(click);
+        }
+        // GtkGestureClick follows a single button. Pressing another one, or
+        // moving with a side button held, cancels it without a release. Report
+        // each pointer button from its own events. A second finger ends the
+        // gesture too, so touch is released by the events of its own finger.
+        let buttons = gtk::EventControllerLegacy::new();
+        buttons.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
-        click.connect_released(move |gesture, _, x, y| {
-            if let Some(t) = weak.upgrade()
-                && t.mouse_pressed.get() != 0
+        buttons.connect_event(move |_, event| {
+            let Some(t) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if event.event_type() == gdk::EventType::TouchEnd
+                && t.held_by_touch(&event.event_sequence())
             {
-                t.mouse_position.set((x, y));
-                t.mouse(1, t.mouse_pressed.get(), gesture.current_event_state());
-                t.mouse_pressed.set(0);
+                if let Some(position) = t.event_position(event) {
+                    t.mouse_position.set(position);
+                }
+                t.release_mouse(1, event.modifier_state());
+            }
+            let Some(event) = event.downcast_ref::<gdk::ButtonEvent>() else {
+                return glib::Propagation::Proceed;
+            };
+            let button = match event.button() {
+                1 => 1,
+                2 => 3,
+                3 => 2,
+                8 => 8,
+                9 => 9,
+                _ => return glib::Propagation::Proceed,
+            };
+            let state = event.modifier_state();
+            let Some((x, y)) = t.event_position(event) else {
+                return glib::Propagation::Proceed;
+            };
+            if button == 1 && t.touch.borrow().is_some() {
+                return glib::Propagation::Stop;
+            }
+            if event.event_type() == gdk::EventType::ButtonRelease {
+                if t.mouse_buttons.get() != 0 {
+                    t.mouse_position.set((x, y));
+                }
+                return if t.release_mouse(button, state) {
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                };
+            }
+            if t.context_menu.is_visible()
+                || !t.reports_mouse(state)
+                || (button == 1
+                    && link_modifiers(state)
+                    && t.displayed_links.borrow().target_at(x, y).is_some())
+            {
+                // The context menu cannot take the pointer from a held button.
+                return if button == 2 && t.mouse_buttons.get() != 0 {
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                };
+            }
+            t.press_mouse(button, (x, y), state);
+            glib::Propagation::Stop
+        });
+        self.area.add_controller(buttons);
+        let weak = Rc::downgrade(self);
+        self.area.connect_unmap(move |_| {
+            if let Some(t) = weak.upgrade() {
+                t.release_mouse_buttons();
             }
         });
-        self.area.add_controller(click);
         let motion = gtk::EventControllerMotion::new();
         motion.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
         motion.connect_motion(move |controller, x, y| {
             if let Some(t) = weak.upgrade()
                 && !t.context_menu.is_visible()
+                && t.touch.borrow().is_none()
             {
                 t.mouse_position.set((x, y));
                 let state = controller.current_event_state();
                 t.link_modifiers_changed(link_modifiers(state));
-                if !state.contains(gdk::ModifierType::SHIFT_MASK) && t.session.borrow().mode(0) {
-                    t.mouse(2, t.mouse_pressed.get(), state);
+                if t.reports_mouse(state) {
+                    t.mouse(2, t.held_mouse_button(), state);
                 }
             }
         });
@@ -657,6 +721,16 @@ impl Terminal {
         motion.connect_leave(move |_| {
             if let Some(t) = weak.upgrade() {
                 t.pointer_inside.set(false);
+                // While a primary, middle or secondary button is held, GTK sends
+                // no leave until a popover takes the pointer. After any leave,
+                // the physical releases go elsewhere. The leave also comes just
+                // before the last release outside the pane. A touch makes the pointer
+                // leave too, but its own events report the release.
+                for button in [1, 2, 3, 8, 9] {
+                    if button != 1 || t.touch.borrow().is_none() {
+                        t.release_mouse(button, t.held_modifiers());
+                    }
+                }
                 t.refresh_link_hover();
             }
         });
@@ -799,7 +873,8 @@ impl Terminal {
                 }
                 let session = t.session.borrow();
                 let mouse = session.mode(0);
-                if !mouse && !session.alternate_scroll() {
+                // A key press would dismiss a pane whose program has exited.
+                if session.exited() || !mouse && !session.alternate_scroll() {
                     scroll_steps.set(ScrollSteps::default());
                     return glib::Propagation::Proceed;
                 }

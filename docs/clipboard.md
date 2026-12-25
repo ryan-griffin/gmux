@@ -151,10 +151,11 @@ A targets-only Kitty request is allowed without a content prompt. A request for
 both targets and data still requires permission. Target discovery reads format
 metadata only. Each request can read up to four MIME entries and 4 MiB of decoded
 data, counting repeated requested entries. Listings contain at most 16 valid
-names and 4096 bytes. MIME names are limited to 256 bytes. Unavailable formats
-are omitted. Plain text must be NUL-free UTF-8; other MIME data preserves exact
-bytes. Gmux does not render HTML, decode images, or open files named in clipboard
-data.
+names and 4096 bytes, with plain text first. Programs can also request offered
+formats that did not fit in the listing. MIME names are limited to 256 bytes.
+Unavailable formats are omitted. Plain text must be NUL-free UTF-8; other MIME
+data preserves exact bytes. Gmux does not render HTML, decode images, or open
+files named in clipboard data.
 
 ## Pasting text
 

@@ -134,7 +134,10 @@ pub struct Terminal {
     im: gtk::IMMulticontext,
     password_input: ValueCell<bool>,
     mouse_position: ValueCell<(f64, f64)>,
-    mouse_pressed: ValueCell<i32>,
+    /// Buttons whose press was reported to the program, one bit each.
+    mouse_buttons: ValueCell<u16>,
+    /// The finger holding the primary button, if it is not held by a pointer.
+    touch: RefCell<Option<gdk::EventSequence>>,
     theme: ValueCell<Theme>,
     chrome_colors: ValueCell<Option<([u8; 3], [u8; 3])>>,
     chrome_css: gtk::CssProvider,
@@ -346,7 +349,8 @@ impl Terminal {
             im,
             password_input: ValueCell::new(false),
             mouse_position: ValueCell::new((0.0, 0.0)),
-            mouse_pressed: ValueCell::new(0),
+            mouse_buttons: ValueCell::new(0),
+            touch: RefCell::new(None),
             theme: ValueCell::new(Theme::adwaita(adw::StyleManager::default().is_dark())),
             chrome_colors: ValueCell::new(None),
             chrome_css: gtk::CssProvider::new(),
@@ -548,6 +552,7 @@ impl Terminal {
         }
     }
     fn show_context_menu(&self, x: f64, y: f64) {
+        self.release_mouse_buttons();
         self.area.grab_focus();
         let displayed = self.displayed_links.borrow();
         let frame = displayed.frame;
@@ -602,6 +607,10 @@ impl Terminal {
         }
     }
     fn mouse(&self, action: i32, button: i32, modifiers: gdk::ModifierType) {
+        // A retained pane keeps the mouse mode its program left behind.
+        if self.exited() {
+            return;
+        }
         let (mut x, y) = self.mouse_position.get();
         let (cw, ch) = self.metrics.get();
         {
@@ -629,11 +638,70 @@ impl Terminal {
             action,
             button,
             mods(modifiers),
-            self.mouse_pressed.get() != 0,
+            self.mouse_buttons.get() != 0,
         );
         if let Err(error) = result {
             self.report_error("Could not send mouse input", &error.to_string());
         }
+    }
+    /// Whether the program receives mouse input. Shift keeps it in the terminal.
+    fn reports_mouse(&self, modifiers: gdk::ModifierType) -> bool {
+        !modifiers.contains(gdk::ModifierType::SHIFT_MASK) && self.session.borrow().mode(0)
+    }
+    /// Returns whether the press was reported. A button that touch or a pointer
+    /// already holds is not reported again.
+    fn press_mouse(&self, button: i32, position: (f64, f64), modifiers: gdk::ModifierType) -> bool {
+        let held = self.mouse_buttons.get();
+        if held & 1 << button != 0 {
+            return false;
+        }
+        self.mouse_buttons.set(held | 1 << button);
+        self.mouse_position.set(position);
+        self.area.grab_focus();
+        self.mouse(0, button, modifiers);
+        true
+    }
+    fn held_by_touch(&self, sequence: &gdk::EventSequence) -> bool {
+        self.touch.borrow().as_ref() == Some(sequence)
+    }
+    /// Returns whether the button's press was reported.
+    fn release_mouse(&self, button: i32, modifiers: gdk::ModifierType) -> bool {
+        let held = self.mouse_buttons.get();
+        if held & 1 << button == 0 {
+            return false;
+        }
+        self.mouse(1, button, modifiers);
+        self.mouse_buttons.set(held & !(1 << button));
+        if button == 1 {
+            self.touch.take();
+        }
+        true
+    }
+    /// Finish held buttons before their physical releases go to another widget.
+    fn release_mouse_buttons(&self) {
+        while self.release_mouse(self.held_mouse_button(), self.held_modifiers()) {}
+    }
+    /// Modifiers for a release that is not reported from its own event.
+    fn held_modifiers(&self) -> gdk::ModifierType {
+        gtk::prelude::WidgetExt::display(&self.area)
+            .default_seat()
+            .and_then(|seat| seat.keyboard())
+            .map_or(gdk::ModifierType::empty(), |device| device.modifier_state())
+    }
+    /// The lowest held button, or zero. Motion reports name a single button.
+    fn held_mouse_button(&self) -> i32 {
+        match self.mouse_buttons.get() {
+            0 => 0,
+            held => held.trailing_zeros() as i32,
+        }
+    }
+    fn event_position(&self, event: &impl AsRef<gdk::Event>) -> Option<(f64, f64)> {
+        let native = self.area.native()?;
+        let (x, y) = event.as_ref().position()?;
+        let (left, top) = native.surface_transform();
+        let point = graphene::Point::new((x - left) as f32, (y - top) as f32);
+        let point = native.compute_point(&self.area, &point)?;
+        Some((point.x().into(), point.y().into()))
     }
     pub fn text(&self) -> String {
         self.session.borrow().text()
@@ -827,7 +895,7 @@ impl Terminal {
         self.session.borrow().unread()
     }
     pub fn renderer_geometry(&self) -> serde_json::Value {
-        let (scale, origin) = self.surface_position();
+        let (scale, origin) = self.area.surface_position();
         let (cw, ch) = self.metrics.get();
         let frame = self.session.borrow().snapshot().frame;
         let (cols, rows) = (frame.cols.max(1), frame.rows.max(1));
@@ -1037,7 +1105,7 @@ impl Terminal {
         );
         let mut session = self.session.borrow_mut();
         let exited = session.exited();
-        let (scale, origin) = self.surface_position();
+        let (scale, origin) = self.area.surface_position();
         // PTY size reports and Kitty coordinates use device pixels.
         let [pixel_cw, pixel_ch] = [cw * scale, ch * scale];
         let pixel_geometry = PixelGeometry {
@@ -1100,7 +1168,9 @@ impl Terminal {
             matches,
             focused: self.area.has_focus(),
             exited,
-            text_blink_visible: self.cursor.text.visible(),
+            // Exiting ends the blink. Its phase resets after this snapshot,
+            // where GTK would drop the redraw.
+            text_blink_visible: exited || self.cursor.text.visible(),
         };
         let stats = {
             let mut renderer = self.renderer.borrow_mut();
@@ -1150,27 +1220,6 @@ impl Terminal {
                 ch as i32,
             ));
         }
-    }
-    fn surface_position(&self) -> (f64, (f64, f64)) {
-        self.area
-            .native()
-            .map(|native| {
-                let scale = native
-                    .surface()
-                    .map(|surface| surface.scale())
-                    .unwrap_or(1.0);
-                let origin = self
-                    .area
-                    .compute_point(&native, &graphene::Point::new(0.0, 0.0));
-                let (surface_x, surface_y) = native.surface_transform();
-                let origin = origin
-                    // GTK translates widget drawing into the surface by this
-                    // offset, including the space reserved for window shadows.
-                    .map(|point| (point.x() as f64 + surface_x, point.y() as f64 + surface_y))
-                    .unwrap_or((0.0, 0.0));
-                (scale, origin)
-            })
-            .unwrap_or((1.0, (0.0, 0.0)))
     }
 }
 impl Drop for Terminal {

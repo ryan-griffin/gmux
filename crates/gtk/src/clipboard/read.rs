@@ -106,14 +106,22 @@ impl Desktop {
                 .clipboard_changed(destination, self.epochs[destination as usize].get());
         }
     }
-    fn targets(&self, destination: Destination) -> Vec<String> {
-        let formats = self
-            .clipboard(destination)
+    fn formats(&self, destination: Destination) -> gdk::ContentFormats {
+        self.clipboard(destination)
             .formats()
-            .union_serialize_mime_types();
+            .union_serialize_mime_types()
+    }
+    fn targets(&self, destination: Destination) -> Vec<String> {
+        // Office suites can offer more formats than a listing holds. List plain
+        // text first so programs that request a listed format can still paste.
+        let (plain, other): (Vec<_>, Vec<_>) = self
+            .formats(destination)
+            .mime_types()
+            .into_iter()
+            .partition(|mime| protocol::is_plain(mime));
         let mut result = Vec::new();
         let mut bytes = 0;
-        for mime in formats.mime_types() {
+        for mime in plain.iter().chain(&other) {
             let mime = mime.as_str();
             if !protocol::valid_mime(mime)
                 || !mime.contains('/')
@@ -434,19 +442,23 @@ impl Desktop {
                 self.epochs[request.destination as usize].get(),
             )
         };
-        let available = self.targets(request.destination);
+        let available = if request.list {
+            self.targets(request.destination)
+        } else {
+            vec![]
+        };
         let clipboard = self.clipboard(request.destination);
-        let wanted: Vec<_> =
-            request
-                .mimes
-                .iter()
-                .filter(|m| available.contains(m))
-                .fold(Vec::new(), |mut v, m| {
-                    if !v.contains(m) {
-                        v.push(m.clone());
-                    }
-                    v
-                });
+        let formats = self.formats(request.destination);
+        let wanted: Vec<_> = request
+            .mimes
+            .iter()
+            .filter(|m| formats.contain_mime_type(m))
+            .fold(Vec::new(), |mut v, m| {
+                if !v.contains(m) {
+                    v.push(m.clone());
+                }
+                v
+            });
         let weak = Rc::downgrade(self);
         let pane = Rc::downgrade(terminal);
         let timed = cancel.clone();
@@ -539,7 +551,7 @@ impl Desktop {
                             id: request.id,
                             status: ReadStatus::Success,
                             epoch,
-                            available: if request.list { available } else { vec![] },
+                            available,
                             contents: contents
                                 .iter()
                                 .map(|c| ReadDescriptor {

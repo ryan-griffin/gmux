@@ -101,6 +101,17 @@ with (artifacts / "clipboard-read-ui-smoke.log").open("w") as log, Accessibility
                 assert probe.bytes()[before:] == text.encode()
                 wait_accessible(lambda: not find("Allow Once"))
 
+            with scenario(f"{connection} plain text stays available behind a long format list"):
+                native.set_clipboard_text("LONGOFFER", leading_formats=[f"application/x-test-{i}" for i in range(20)])
+                before = len(probe.bytes())
+                desktop.rpc("action", name="paste")
+                wait_for(lambda: probe.bytes()[before:] == b"LONGOFFER")
+                before = len(probe.bytes())
+                probe.write("\x1b]5522;type=read;Lg==\x1b\\")
+                wait_for(lambda: b"status=DONE" in probe.bytes()[before:])
+                listing = probe.bytes()[before:].split(b"status=DATA", 1)[1].split(b";", 1)[1].split(b"\x1b", 1)[0]
+                assert {"text/plain", "text/plain;charset=utf-8"} < set(base64.b64decode(listing).decode().split()), listing
+
             with scenario(f"{connection} unsafe paste requires a fresh explicit decision"):
                 before = len(probe.bytes())
                 native.set_clipboard_text("first\nsecond")
