@@ -3,6 +3,7 @@ use crate::{
     model::{DaemonId, ExecutionSnapshot, PaneRef, PaneTree, TabRef},
     transport::Metadata,
 };
+use anyhow::Context as _;
 
 mod replies;
 mod targets;
@@ -347,28 +348,23 @@ impl Request {
             Self::Internal(InternalRequest::Busy { panes }) => {
                 (ExecutionRequest::Busy { panes }, false)
             }
-            Self::Internal(InternalRequest::Metadata { pane: id }) => (
-                ExecutionRequest::Metadata {
-                    pane: resolve_pane(id)?,
-                },
-                false,
-            ),
-            Self::Internal(InternalRequest::Copy { pane: id, formats }) => (
-                ExecutionRequest::Copy {
-                    pane: resolve_pane(id)?,
-                    formats,
-                },
-                false,
-            ),
-            Self::Internal(InternalRequest::Read { pane: id }) => (
-                ExecutionRequest::Read {
-                    pane: resolve_pane(id)?,
+            Self::Internal(InternalRequest::Metadata { pane }) => {
+                let pane = resolve_pane(pane)?;
+                (ExecutionRequest::Metadata { pane }, false)
+            }
+            Self::Internal(InternalRequest::Copy { pane, formats }) => {
+                let pane = resolve_pane(pane)?;
+                (ExecutionRequest::Copy { pane, formats }, false)
+            }
+            Self::Internal(InternalRequest::Read { pane }) => {
+                let request = PaneRequest::Read {
+                    pane,
                     ansi: false,
                     start: None,
                     end: None,
-                },
-                false,
-            ),
+                };
+                (request.into_execution(resolve_pane)?, false)
+            }
             Self::Internal(InternalRequest::Hello) => {
                 anyhow::bail!("Hello is part of connection setup")
             }
@@ -383,7 +379,7 @@ impl Request {
     pub fn decode(value: serde_json::Value) -> anyhow::Result<Self> {
         let method = value["method"]
             .as_str()
-            .ok_or_else(|| anyhow::anyhow!("Request requires a method"))?;
+            .context("Request requires a method")?;
         Ok(if Command::supports(method) {
             Self::Layout(serde_json::from_value(value)?)
         } else if matches!(method, "state" | "busy" | "copy" | "scrollback") {
@@ -506,9 +502,7 @@ mod tests {
             ));
             let remote = Request::decode(body.clone())
                 .unwrap()
-                .into_execution(|pane| {
-                    pane.ok_or_else(|| anyhow::anyhow!("Explicit pane required"))
-                });
+                .into_execution(|pane| pane.context("Explicit pane required"));
             assert_eq!(remote.is_ok(), body["method"] == "_execution");
         }
         for method in ["new", "_command", "_execution"] {

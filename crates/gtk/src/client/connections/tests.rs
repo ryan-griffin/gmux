@@ -201,9 +201,14 @@ fn control_and_stream_snapshots_allow_immediate_attachment_without_accepting_sta
     for host in 0..2 {
         let daemon = f.ids[host];
         let (socket, mut peer) = UnixStream::pair().unwrap();
-        let manager =
-            SessionManager::from_stream(ipc::Endpoint::local(), f.hub.wake.clone(), daemon, socket)
-                .unwrap();
+        let manager = SessionManager::from_stream(
+            ipc::Endpoint::local(),
+            f.hub.wake.clone(),
+            daemon,
+            socket,
+            true,
+        )
+        .unwrap();
         f.hub.origins.get_mut(&daemon).unwrap().link =
             Connection::from_session(manager, f.hub.wake.clone());
         let with_metadata = |mut reply: execution::CommandReply, title: &str| {
@@ -261,7 +266,8 @@ fn stream_loss_updates_local_and_remote_status_without_discarding_cached_executi
         let (socket, peer) = UnixStream::pair().unwrap();
         let endpoint = ipc::Endpoint::unix(f.path.join("control"), f.path.join("stream"));
         let manager =
-            SessionManager::from_stream(endpoint, f.hub.wake.clone(), daemon, socket).unwrap();
+            SessionManager::from_stream(endpoint, f.hub.wake.clone(), daemon, socket, true)
+                .unwrap();
         f.hub.origins.get_mut(&daemon).unwrap().link =
             Connection::from_session(manager, f.hub.wake.clone());
         peers.push(peer);
@@ -305,9 +311,14 @@ fn rejected_stream_state_preserves_cached_views_and_the_disconnect_reason() {
     let mut f = Fixture::new(2);
     let daemon = f.ids[1];
     let (socket, mut peer) = UnixStream::pair().unwrap();
-    let manager =
-        SessionManager::from_stream(ipc::Endpoint::local(), f.hub.wake.clone(), daemon, socket)
-            .unwrap();
+    let manager = SessionManager::from_stream(
+        ipc::Endpoint::local(),
+        f.hub.wake.clone(),
+        daemon,
+        socket,
+        true,
+    )
+    .unwrap();
     let link = &mut f.hub.origins.get_mut(&daemon).unwrap().link;
     *link = Connection::from_session(manager, f.hub.wake.clone());
     link.set_auto_reconnect(true);
@@ -822,9 +833,14 @@ fn saves_preserve_assignments_ahead_of_execution_and_prune_only_confirmed_closed
         }
         let daemon = f.ids[host];
         let (socket, _peer) = UnixStream::pair().unwrap();
-        let manager =
-            SessionManager::from_stream(ipc::Endpoint::local(), f.hub.wake.clone(), daemon, socket)
-                .unwrap();
+        let manager = SessionManager::from_stream(
+            ipc::Endpoint::local(),
+            f.hub.wake.clone(),
+            daemon,
+            socket,
+            true,
+        )
+        .unwrap();
         f.hub.origins.get_mut(&daemon).unwrap().link =
             Connection::from_session(manager, f.hub.wake.clone());
         let CommandOutput::Workspace { workspace } = f

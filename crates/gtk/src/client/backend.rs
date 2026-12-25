@@ -5,6 +5,7 @@ use super::{
     model::{DaemonId, DesktopState, ObservedTabs},
     request::RoutedRequest,
 };
+use anyhow::Context as _;
 use gmux_client::ipc;
 use gmux_platform::unix::ipc::{RequestContext, RequestState};
 use std::{
@@ -123,10 +124,8 @@ impl Backend {
         anyhow::ensure!(!self.closed.get(), "Request worker is closed");
         anyhow::ensure!(self.available_requests() > 0, "Request queue is full");
         let id = self.next.get();
-        self.next.set(
-            id.checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("No request IDs remain"))?,
-        );
+        self.next
+            .set(id.checked_add(1).context("No request IDs remain")?);
         if matches!(request, RoutedRequest::Organization(_)) {
             self.organization
                 .client

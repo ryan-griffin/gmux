@@ -1,4 +1,5 @@
 //! State-file reads and durable, serialized atomic writes.
+use anyhow::Context as _;
 use serde::Serialize;
 use std::{
     fs::{File, OpenOptions, TryLockError},
@@ -218,7 +219,6 @@ fn read_daemon_identity_bytes(reader: impl std::io::Read) -> std::io::Result<Opt
 /// Load `daemon-id.json` without blocking on FIFOs, following symlinks, or
 /// reading past 4 KiB. Returns `Ok(None)` only when the file does not exist.
 pub fn load_daemon_identity_at(path: &Path) -> anyhow::Result<Option<DaemonIdentity>> {
-    use anyhow::Context;
     let display = || diagnostic_path(path).display().to_string();
     let file = match OpenOptions::new()
         .read(true)
@@ -271,7 +271,6 @@ pub fn load<T: serde::de::DeserializeOwned + Default>(name: &str) -> anyhow::Res
     load_at(&config_dir().join(name))
 }
 pub fn load_at<T: serde::de::DeserializeOwned + Default>(path: &Path) -> anyhow::Result<T> {
-    use anyhow::Context;
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| {
             format!("Could not load {}. The file is unchanged. Repair it or move it aside to start with defaults", diagnostic_path(path).display())
@@ -306,9 +305,7 @@ fn save_at<T: Serialize + serde::de::DeserializeOwned + Default>(
 
 fn open_state_lock(path: &Path) -> anyhow::Result<File> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("Invalid state path"))?;
+    let name = path.file_name().context("Invalid state path")?;
     let mut lock_name = std::ffi::OsString::from(".");
     lock_name.push(name);
     lock_name.push(".lock");
@@ -407,9 +404,7 @@ pub fn atomic_write_file_at(
         sync::atomic::{AtomicU64, Ordering},
     };
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("Invalid state path"))?;
+    let name = path.file_name().context("Invalid state path")?;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let (temp, mut file) = loop {
         let mut temp_name = std::ffi::OsString::from(".");

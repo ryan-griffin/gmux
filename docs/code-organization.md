@@ -17,7 +17,7 @@ The Cargo workspace separates shared protocol, client behavior, and execution:
   `paths` formats paths against an explicit home directory, and `tcp` applies
   deadlines through standard-library sockets. `unix` contains the current Linux
   integration: control sockets, fd wakeups, cancellation, file locking, atomic
-  writes, machine detection, and identity generation.
+  writes, background workers, machine detection, and identity generation.
 - `gmux-daemon`, at the repository root, owns PTYs, Ghostty and its native bridge,
   server listeners, execution, history prefetch policy, and daemon persistence.
   It exposes the daemon entry points and has no runtime dependency on the client

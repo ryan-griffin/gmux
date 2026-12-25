@@ -1,5 +1,6 @@
 //! Saved destinations and direct execution calls. Opening this catalog starts no daemon.
 use crate::{ipc, network};
+use anyhow::Context as _;
 use gmux_platform::unix::{ipc::RequestContext, storage};
 use gmux_protocol::model::{DaemonId, Machine, MachineKind};
 use gmux_protocol::network::Authentication;
@@ -60,7 +61,7 @@ impl Catalog {
             .remotes
             .iter()
             .find(|r| r.name == name)
-            .ok_or_else(|| anyhow::anyhow!("Connection {name} does not exist"))?;
+            .with_context(|| format!("Connection {name} does not exist"))?;
         anyhow::ensure!(
             expected.is_none_or(|id| id == remote.daemon),
             "Remote connection identity changed"
@@ -468,11 +469,8 @@ fn configure(
                 let original = Catalog::load()?.remote(&connection, daemon)?.clone();
                 let mut remote = original.clone();
                 if let Some(name) = name {
-                    remote.name = name.ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Only the local connection can use this computer's hostname"
-                        )
-                    })?;
+                    remote.name =
+                        name.context("Only the local connection can use this computer's hostname")?;
                 }
                 if let Some(a) = address {
                     remote.address = gmux_protocol::network::with_default_port(&a).into_owned();
@@ -510,7 +508,7 @@ fn configure(
                         .remotes
                         .iter_mut()
                         .find(|r| r.daemon == original.daemon)
-                        .ok_or_else(|| anyhow::anyhow!("Connection was removed while editing"))?;
+                        .context("Connection was removed while editing")?;
                     anyhow::ensure!(
                         *saved == original,
                         "Connection changed while editing; reopen its editor"
@@ -575,11 +573,9 @@ fn set_remote_access(
     .is_none()
     {
         storage::with_state_lock("remote-access.json", |path| {
-            let state = storage::try_lock_daemon_state(path.parent().unwrap())?.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "The daemon state is in use. Check GMUX_SOCKET before changing remote access."
-                )
-            })?;
+            let state = storage::try_lock_daemon_state(path.parent().unwrap())?.context(
+                "The daemon state is in use. Check GMUX_SOCKET before changing remote access.",
+            )?;
             storage::save_locked_at(&state.path().join("remote-access.json"), remote_access)
         })?;
     }

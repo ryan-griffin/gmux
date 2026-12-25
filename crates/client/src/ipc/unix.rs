@@ -216,6 +216,31 @@ mod tests {
         tokio::net::UnixListener::from_std(listener).unwrap()
     }
 
+    async fn accept_request(
+        listener: &tokio::net::UnixListener,
+    ) -> (tokio::net::UnixStream, serde_json::Value) {
+        use tokio::io::AsyncBufReadExt;
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(&mut peer)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        (peer, serde_json::from_str(&line).unwrap())
+    }
+
+    async fn read_limited(
+        client: &mut tokio::net::UnixStream,
+        timeout: Duration,
+    ) -> anyhow::Result<Vec<u8>> {
+        let deadline = Instant::now() + timeout;
+        read_reply(client, 64, deadline, &RequestState::originating()).await
+    }
+
+    fn outcome(error: &anyhow::Error) -> TimeoutOutcome {
+        error.downcast_ref::<RequestTimeout>().unwrap().outcome
+    }
+
     fn monotonic_now_ns() -> u64 {
         let mut time = libc::timespec {
             tv_sec: 0,
@@ -253,10 +278,7 @@ mod tests {
             .await
             .unwrap_err();
             assert!(start.elapsed() < Duration::from_secs(2));
-            assert_eq!(
-                err.downcast_ref::<RequestTimeout>().unwrap().outcome,
-                TimeoutOutcome::NotStarted
-            );
+            assert_eq!(outcome(&err), TimeoutOutcome::NotStarted);
 
             listener.set_nonblocking(true).unwrap();
             let listener = tokio::net::UnixListener::from_std(listener).unwrap();
@@ -271,16 +293,10 @@ mod tests {
                 .await
             });
             tokio::time::timeout(Duration::from_secs(2), async {
-                use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+                use tokio::io::AsyncWriteExt;
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 let _accepted_blocker = listener.accept().await.unwrap();
-                let (mut peer, _) = listener.accept().await.unwrap();
-                let mut line = String::new();
-                tokio::io::BufReader::new(&mut peer)
-                    .read_line(&mut line)
-                    .await
-                    .unwrap();
-                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let (mut peer, request) = accept_request(&listener).await;
                 assert!(
                     request["_gmux_deadline_ns"]
                         .as_u64()
@@ -313,7 +329,7 @@ mod tests {
         };
 
         runtime::block_on(async {
-            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            use tokio::io::AsyncWriteExt;
             let downstream = async_listener(&downstream_socket.0);
 
             // Expired or canceled upstream state fails before sending anything.
@@ -334,10 +350,7 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-                assert_eq!(
-                    err.downcast_ref::<RequestTimeout>().unwrap().outcome,
-                    TimeoutOutcome::NotStarted
-                );
+                assert_eq!(outcome(&err), TimeoutOutcome::NotStarted);
             }
 
             // Overlong upstream deadlines are clamped to RESPONSE_TIMEOUT.
@@ -353,13 +366,7 @@ mod tests {
                 .await
             });
             tokio::time::timeout(Duration::from_secs(2), async {
-                let (mut peer, _) = downstream.accept().await.unwrap();
-                let mut line = String::new();
-                tokio::io::BufReader::new(&mut peer)
-                    .read_line(&mut line)
-                    .await
-                    .unwrap();
-                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let (mut peer, request) = accept_request(&downstream).await;
                 let target_ns = request["_gmux_deadline_ns"].as_u64().unwrap();
                 let after_ns = monotonic_now_ns();
                 assert!(target_ns > before_ns);
@@ -386,13 +393,7 @@ mod tests {
                 exchange_bytes_with_state(&path, &req.body, false, &req.state).await
             });
             tokio::time::timeout(Duration::from_secs(2), async {
-                let (mut peer, _) = downstream.accept().await.unwrap();
-                let mut line = String::new();
-                tokio::io::BufReader::new(&mut peer)
-                    .read_line(&mut line)
-                    .await
-                    .unwrap();
-                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let (mut peer, request) = accept_request(&downstream).await;
                 let target_ns = request["_gmux_deadline_ns"].as_u64().unwrap();
                 assert!(target_ns <= slow_upper_ns);
                 let (_client, reply) = runtime::blocking(move || read_upstream_reply(client)).await;
@@ -418,12 +419,7 @@ mod tests {
                 exchange_bytes_with_state(&path, &req.body, false, &req.state).await
             });
             tokio::time::timeout(Duration::from_secs(2), async {
-                let (mut peer, _) = downstream.accept().await.unwrap();
-                let mut line = String::new();
-                tokio::io::BufReader::new(&mut peer)
-                    .read_line(&mut line)
-                    .await
-                    .unwrap();
+                let (mut peer, _) = accept_request(&downstream).await;
                 drop(client);
                 peer.write_all(b"{\"ok\":true}\n").await.unwrap();
                 assert_eq!(
@@ -462,10 +458,7 @@ mod tests {
             let err = exchange_bytes(&socket.0, &serde_json::json!({"method": "hello"}), true)
                 .await
                 .unwrap_err();
-            assert_eq!(
-                err.downcast_ref::<RequestTimeout>().unwrap().outcome,
-                TimeoutOutcome::Unknown
-            );
+            assert_eq!(outcome(&err), TimeoutOutcome::Unknown);
             server.join().unwrap();
 
             // Write timeout and broken-pipe disconnect classify as Unknown.
@@ -480,10 +473,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert_eq!(
-                err.downcast_ref::<RequestTimeout>().unwrap().outcome,
-                TimeoutOutcome::Unknown
-            );
+            assert_eq!(outcome(&err), TimeoutOutcome::Unknown);
 
             let (mut client, peer) = async_pair();
             // A child forked by another test can briefly hold a copy of this socket.
@@ -495,10 +485,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert_eq!(
-                err.downcast_ref::<RequestTimeout>().unwrap().outcome,
-                TimeoutOutcome::Unknown
-            );
+            assert_eq!(outcome(&err), TimeoutOutcome::Unknown);
 
             // Exact limit including newline succeeds; limit + 1 fails; silence/EOF are Unknown.
             let mut exact = vec![b'a'; 63];
@@ -506,14 +493,9 @@ mod tests {
             let (mut client, mut peer) = async_pair();
             peer.write_all(&exact).unwrap();
             assert_eq!(
-                read_reply(
-                    &mut client,
-                    64,
-                    Instant::now() + Duration::from_secs(1),
-                    &RequestState::originating()
-                )
-                .await
-                .unwrap(),
+                read_limited(&mut client, Duration::from_secs(1))
+                    .await
+                    .unwrap(),
                 exact
             );
 
@@ -522,51 +504,26 @@ mod tests {
             let (mut client, mut peer) = async_pair();
             peer.write_all(&over).unwrap();
             assert_eq!(
-                read_reply(
-                    &mut client,
-                    64,
-                    Instant::now() + Duration::from_secs(1),
-                    &RequestState::originating()
-                )
-                .await
-                .unwrap_err()
-                .to_string(),
+                read_limited(&mut client, Duration::from_secs(1))
+                    .await
+                    .unwrap_err()
+                    .to_string(),
                 "Invalid or oversized reply"
             );
 
             let (mut client, mut peer) = async_pair();
             peer.write_all(b"{\"partial\":").unwrap();
             drop(peer);
-            assert_eq!(
-                read_reply(
-                    &mut client,
-                    64,
-                    Instant::now() + Duration::from_secs(1),
-                    &RequestState::originating()
-                )
+            let err = read_limited(&mut client, Duration::from_secs(1))
                 .await
-                .unwrap_err()
-                .downcast_ref::<RequestTimeout>()
-                .unwrap()
-                .outcome,
-                TimeoutOutcome::Unknown
-            );
+                .unwrap_err();
+            assert_eq!(outcome(&err), TimeoutOutcome::Unknown);
 
             let (mut client, _peer) = async_pair();
-            assert_eq!(
-                read_reply(
-                    &mut client,
-                    64,
-                    Instant::now() + Duration::from_millis(60),
-                    &RequestState::originating()
-                )
+            let err = read_limited(&mut client, Duration::from_millis(60))
                 .await
-                .unwrap_err()
-                .downcast_ref::<RequestTimeout>()
-                .unwrap()
-                .outcome,
-                TimeoutOutcome::Unknown
-            );
+                .unwrap_err();
+            assert_eq!(outcome(&err), TimeoutOutcome::Unknown);
 
             // A receipt identifies the creation when its final reply never arrives.
             let ids = CommittedCreation {

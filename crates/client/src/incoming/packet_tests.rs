@@ -18,13 +18,8 @@ fn packet() -> Packet {
                 directory: PathBuf::from("/tmp"),
                 title: "shell".into(),
                 size: (2, 3),
-                exited: false,
-                unread_sequence: 0,
-                busy: false,
-                command: Default::default(),
-                progress: Default::default(),
-                program_status: None,
                 modes: [false, true, true],
+                ..Default::default()
             },
             scroll_serial: 42,
             frame: Some(Frame {

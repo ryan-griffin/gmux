@@ -1,5 +1,6 @@
 //! Typed stream events: kind-selected JSON followed by cell rows, image pixels, or clipboard bytes.
 use crate::{Cell, Frame};
+use anyhow::Context as _;
 #[cfg(feature = "async")]
 use futures_lite::io::{AsyncBufReadExt, AsyncReadExt};
 use serde::{Deserialize, Serialize};
@@ -343,7 +344,7 @@ macro_rules! packet_reader {
                 Packet::ImageStart(start) => {
                     for image in &mut start.images {
                         let image = std::sync::Arc::get_mut(image)
-                            .ok_or_else(|| anyhow::anyhow!("Shared terminal image before decoding"))?;
+                            .context("Shared terminal image before decoding")?;
                         image.pixels = Vec::with_capacity(image.pixel_len()?);
                     }
                     return Ok(packet);
@@ -691,13 +692,8 @@ mod tests {
                     directory: PathBuf::from("/tmp"),
                     title: "shell".into(),
                     size: (2, 3),
-                    exited: false,
-                    unread_sequence: 0,
-                    busy: false,
-                    command: Default::default(),
-                    progress: Default::default(),
-                    program_status: None,
                     modes: [false, true, true],
+                    ..Default::default()
                 },
                 scroll_serial: 42,
                 frame: Some(Frame {
@@ -721,6 +717,13 @@ mod tests {
             cells: vec![cell, Cell::default()],
         })
     }
+    fn pane(packet: &Packet) -> &PaneUpdate {
+        packet.as_pane().unwrap()
+    }
+    fn pane_mut(packet: &mut Packet) -> &mut PaneUpdate {
+        packet.as_pane_mut().unwrap()
+    }
+
     #[test]
     fn standalone_notifications_fit_at_both_limits_and_charge_both_fields() {
         let title = "\0".repeat(MAX_NOTIFICATION_BYTES / MAX_NOTIFICATIONS - 1);
@@ -763,7 +766,7 @@ mod tests {
             let count = cache_row_limit(cols);
             assert!(count * cols * MAX_CELL_BYTES <= MAX_CACHE_BYTES);
             let mut packet = packet();
-            packet.as_pane_mut().unwrap().header.frame = Some(Frame {
+            pane_mut(&mut packet).header.frame = Some(Frame {
                 cols: cols as u16,
                 rows: 1,
                 scrollback: crate::Scrollback {
@@ -773,24 +776,22 @@ mod tests {
                 },
                 ..Frame::default()
             });
-            packet.as_pane_mut().unwrap().header.rows.clear();
-            packet.as_pane_mut().unwrap().header.row_flags.clear();
-            packet.as_pane_mut().unwrap().header.cache = Some(CachedRows {
+            pane_mut(&mut packet).header.rows.clear();
+            pane_mut(&mut packet).header.row_flags.clear();
+            pane_mut(&mut packet).header.cache = Some(CachedRows {
                 start: 0,
                 row_flags: vec![0; count],
             });
-            packet.as_pane_mut().unwrap().cells = vec![Cell::default(); count * cols];
+            pane_mut(&mut packet).cells = vec![Cell::default(); count * cols];
             let mut bytes = Vec::new();
             packet.encode_into(&mut bytes).unwrap();
             packet.encode_into(&mut bytes).unwrap();
             let mut reader = bytes.as_slice();
             for _ in 0..2 {
                 let decoded = Packet::read(&mut reader).unwrap();
-                assert!(decoded.as_pane().unwrap().cells == packet.as_pane().unwrap().cells);
+                assert!(pane(&decoded).cells == pane(&packet).cells);
                 assert_eq!(
-                    decoded
-                        .as_pane()
-                        .unwrap()
+                    pane(&decoded)
                         .header
                         .cache
                         .as_ref()
@@ -804,16 +805,14 @@ mod tests {
 
             // Short text cannot bypass the reservation for worst-case text.
             // Omit the cell data entirely to prove rejection precedes its read.
-            packet
-                .as_pane_mut()
-                .unwrap()
+            pane_mut(&mut packet)
                 .header
                 .cache
                 .as_mut()
                 .unwrap()
                 .row_flags
                 .push(0);
-            let header = serde_json::to_vec(&packet.as_pane().unwrap().header).unwrap();
+            let header = serde_json::to_vec(&pane(&packet).header).unwrap();
             let size = RECORD_PREFIX_BYTES - 4 + header.len() + (count + 1) * cols;
             let record = Record::new(
                 size,
@@ -850,43 +849,26 @@ mod tests {
     #[test]
     fn cached_rows_round_trip_and_invalid_scroll_storage_is_rejected() {
         let mut packet = packet();
-        packet.as_pane_mut().unwrap().header.generation = 1;
-        packet.as_pane_mut().unwrap().header.cache_origin = 42;
-        packet.as_pane_mut().unwrap().header.cache_valid_before = Some(200);
-        packet.as_pane_mut().unwrap().header.row_shift = -1;
-        packet.as_pane_mut().unwrap().header.rows = vec![0];
-        packet.as_pane_mut().unwrap().header.cache = Some(CachedRows {
+        pane_mut(&mut packet).header.generation = 1;
+        pane_mut(&mut packet).header.cache_origin = 42;
+        pane_mut(&mut packet).header.cache_valid_before = Some(200);
+        pane_mut(&mut packet).header.row_shift = -1;
+        pane_mut(&mut packet).header.rows = vec![0];
+        pane_mut(&mut packet).header.cache = Some(CachedRows {
             start: 196,
             row_flags: vec![0, 1, 0],
         });
-        packet
-            .as_pane_mut()
-            .unwrap()
-            .cells
-            .resize(8, Cell::default());
-        packet.as_pane_mut().unwrap().cells[2] = packet.as_pane().unwrap().cells[0].clone();
+        pane_mut(&mut packet).cells.resize(8, Cell::default());
+        pane_mut(&mut packet).cells[2] = pane(&packet).cells[0].clone();
         let mut bytes = Vec::new();
         packet.encode_into(&mut bytes).unwrap();
         let decoded = Packet::read(&mut &bytes[..]).unwrap();
-        assert_eq!(decoded.as_pane().unwrap().cells.len(), 8);
-        assert!(
-            decoded.as_pane().unwrap().cells[0].blink()
-                && decoded.as_pane().unwrap().cells[2].blink()
-        );
-        assert_eq!(decoded.as_pane().unwrap().header.cache_origin, 42);
+        assert_eq!(pane(&decoded).cells.len(), 8);
+        assert!(pane(&decoded).cells[0].blink() && pane(&decoded).cells[2].blink());
+        assert_eq!(pane(&decoded).header.cache_origin, 42);
+        assert_eq!(pane(&decoded).header.cache_valid_before, Some(200));
         assert_eq!(
-            decoded.as_pane().unwrap().header.cache_valid_before,
-            Some(200)
-        );
-        assert_eq!(
-            decoded
-                .as_pane()
-                .unwrap()
-                .header
-                .cache
-                .as_ref()
-                .unwrap()
-                .row_flags,
+            pane(&decoded).header.cache.as_ref().unwrap().row_flags,
             [0, 1, 0]
         );
         for (shift, start, flags) in [
@@ -897,8 +879,8 @@ mod tests {
             (0, 0, vec![2]),
             (0, 0, vec![0; MAX_CACHE_ROWS + 1]),
         ] {
-            packet.as_pane_mut().unwrap().header.row_shift = shift;
-            packet.as_pane_mut().unwrap().header.cache = Some(CachedRows {
+            pane_mut(&mut packet).header.row_shift = shift;
+            pane_mut(&mut packet).header.cache = Some(CachedRows {
                 start,
                 row_flags: flags,
             });
@@ -966,29 +948,27 @@ mod tests {
     fn malformed_headers_and_payload_lengths_are_rejected() {
         let mut packet = packet();
         for flags in [vec![0, 1], vec![2]] {
-            packet.as_pane_mut().unwrap().header.row_flags = flags;
+            pane_mut(&mut packet).header.row_flags = flags;
             let mut encoded = Vec::new();
             packet.encode_into(&mut encoded).unwrap();
             assert!(Packet::read(&mut &encoded[..]).is_err());
         }
-        packet.as_pane_mut().unwrap().header.row_flags.clear();
+        pane_mut(&mut packet).header.row_flags.clear();
         let mut encoded = Vec::new();
         for rows in [vec![3], vec![1, 1], vec![2, 1], vec![0, 1, 2, 3]] {
-            packet
-                .as_pane_mut()
-                .unwrap()
+            pane_mut(&mut packet)
                 .cells
                 .resize(rows.len() * 2, Cell::default());
-            packet.as_pane_mut().unwrap().header.rows = rows;
+            pane_mut(&mut packet).header.rows = rows;
             encoded.clear();
             packet.encode_into(&mut encoded).unwrap();
             assert!(Packet::read(&mut encoded.as_slice()).is_err());
         }
         // Keep the payload valid so only the grid limits can reject these frames.
-        packet.as_pane_mut().unwrap().header.rows.clear();
-        packet.as_pane_mut().unwrap().cells.clear();
+        pane_mut(&mut packet).header.rows.clear();
+        pane_mut(&mut packet).cells.clear();
         for (cols, rows) in [(0, 3), (2, 0), (1001, 3), (2, 1001), (512, 257)] {
-            let frame = packet.as_pane_mut().unwrap().header.frame.as_mut().unwrap();
+            let frame = pane_mut(&mut packet).header.frame.as_mut().unwrap();
             frame.cols = cols;
             frame.rows = rows;
             encoded.clear();
@@ -996,8 +976,8 @@ mod tests {
             assert!(Packet::read(&mut encoded.as_slice()).is_err());
         }
         packet = self::packet();
-        packet.as_pane_mut().unwrap().header.frame = None;
-        packet.as_pane_mut().unwrap().cells.clear();
+        pane_mut(&mut packet).header.frame = None;
+        pane_mut(&mut packet).cells.clear();
         encoded.clear();
         packet.encode_into(&mut encoded).unwrap();
         assert!(Packet::read(&mut encoded.as_slice()).is_err());
@@ -1046,7 +1026,7 @@ mod tests {
             vec![[3, 4, 0], [0, 1, 0]],
             vec![[0, 1, 0]; MAX_SPANS + 1],
         ] {
-            packet.as_pane_mut().unwrap().header.hyperlinks = Some(Hyperlinks {
+            pane_mut(&mut packet).header.hyperlinks = Some(Hyperlinks {
                 targets: vec!["test:target".into()],
                 spans,
             });
@@ -1060,7 +1040,7 @@ mod tests {
             vec!["x".repeat(MAX_URI_BYTES + 1)],
             vec!["x".repeat(MAX_URI_BYTES); MAX_TARGET_BYTES / MAX_URI_BYTES + 1],
         ] {
-            packet.as_pane_mut().unwrap().header.hyperlinks = Some(Hyperlinks {
+            pane_mut(&mut packet).header.hyperlinks = Some(Hyperlinks {
                 spans: (0..targets.len())
                     .map(|i| [i as u32, i as u32 + 1, i as u32])
                     .collect(),
@@ -1070,7 +1050,7 @@ mod tests {
             packet.encode_into(&mut bytes).unwrap();
             assert!(Packet::read(&mut bytes.as_slice()).is_err());
         }
-        packet.as_pane_mut().unwrap().header.hyperlinks = Some(Hyperlinks {
+        pane_mut(&mut packet).header.hyperlinks = Some(Hyperlinks {
             targets: vec!["test:actual".into()],
             spans: vec![[0, 6, 0]],
         });
@@ -1078,13 +1058,13 @@ mod tests {
         packet.encode_into(&mut bytes).unwrap();
         let decoded = Packet::read(&mut bytes.as_slice()).unwrap();
         assert_eq!(
-            decoded.as_pane().unwrap().header.hyperlinks,
-            packet.as_pane().unwrap().header.hyperlinks
+            pane(&decoded).header.hyperlinks,
+            pane(&packet).header.hyperlinks
         );
-        packet.as_pane_mut().unwrap().header.frame = None;
-        packet.as_pane_mut().unwrap().header.rows.clear();
-        packet.as_pane_mut().unwrap().header.row_flags.clear();
-        packet.as_pane_mut().unwrap().cells.clear();
+        pane_mut(&mut packet).header.frame = None;
+        pane_mut(&mut packet).header.rows.clear();
+        pane_mut(&mut packet).header.row_flags.clear();
+        pane_mut(&mut packet).cells.clear();
         bytes.clear();
         packet.encode_into(&mut bytes).unwrap();
         assert!(Packet::read(&mut bytes.as_slice()).is_err());
@@ -1094,28 +1074,24 @@ mod tests {
     fn link_ranges_address_the_viewport_and_not_appended_cached_rows() {
         use crate::hyperlinks::Hyperlinks;
         let mut packet = packet();
-        packet.as_pane_mut().unwrap().header.generation = 1;
-        packet.as_pane_mut().unwrap().header.cache = Some(CachedRows {
+        pane_mut(&mut packet).header.generation = 1;
+        pane_mut(&mut packet).header.cache = Some(CachedRows {
             start: 0,
             row_flags: vec![0; 10],
         });
-        packet
-            .as_pane_mut()
-            .unwrap()
+        pane_mut(&mut packet)
             .cells
             .extend(vec![Cell::default(); 20]);
-        packet.as_pane_mut().unwrap().header.hyperlinks = Some(Hyperlinks {
+        pane_mut(&mut packet).header.hyperlinks = Some(Hyperlinks {
             targets: vec!["test:viewport".into()],
             spans: vec![[0, 6, 0]],
         });
         let mut bytes = Vec::new();
         packet.encode_into(&mut bytes).unwrap();
         let decoded = Packet::read(&mut bytes.as_slice()).unwrap();
-        assert_eq!(decoded.as_pane().unwrap().cells.len(), 22);
+        assert_eq!(pane(&decoded).cells.len(), 22);
         assert_eq!(
-            decoded
-                .as_pane()
-                .unwrap()
+            pane(&decoded)
                 .header
                 .hyperlinks
                 .as_ref()
@@ -1123,9 +1099,7 @@ mod tests {
                 .target_at(5),
             Some("test:viewport")
         );
-        packet
-            .as_pane_mut()
-            .unwrap()
+        pane_mut(&mut packet)
             .header
             .hyperlinks
             .as_mut()
@@ -1155,9 +1129,7 @@ mod tests {
             bad[text + 2] = invalid;
             assert!(Packet::read(&mut bad.as_slice()).is_err());
         }
-        packet.as_pane_mut().unwrap().cells[0]
-            .set_text("X")
-            .unwrap();
+        pane_mut(&mut packet).cells[0].set_text("X").unwrap();
         let mut plain = Vec::new();
         packet.encode_into(&mut plain).unwrap();
         assert_eq!(plain[text], b'X');
@@ -1218,25 +1190,16 @@ mod tests {
     #[test]
     fn fragmented_and_interrupted_reads_preserve_cells_and_following_packets() {
         let mut packet = packet();
-        packet
-            .as_pane_mut()
-            .unwrap()
-            .header
-            .frame
-            .as_mut()
-            .unwrap()
-            .cols = 73;
-        packet
-            .as_pane_mut()
-            .unwrap()
+        pane_mut(&mut packet).header.frame.as_mut().unwrap().cols = 73;
+        pane_mut(&mut packet)
             .header
             .frame
             .as_mut()
             .unwrap()
             .mouse_shape = u8::MAX;
-        packet.as_pane_mut().unwrap().header.rows = vec![0, 2];
-        packet.as_pane_mut().unwrap().header.row_flags = vec![1, 0];
-        packet.as_pane_mut().unwrap().cells = (0..146)
+        pane_mut(&mut packet).header.rows = vec![0, 2];
+        pane_mut(&mut packet).header.row_flags = vec![1, 0];
+        pane_mut(&mut packet).cells = (0..146)
             .map(|i| {
                 let mut cell = Cell::default();
                 cell.set_text(&if i % 2 == 0 {
@@ -1253,11 +1216,11 @@ mod tests {
                 cell
             })
             .collect();
-        packet.as_pane_mut().unwrap().header.cache = Some(CachedRows {
+        pane_mut(&mut packet).header.cache = Some(CachedRows {
             start: 10,
             row_flags: vec![1, 0],
         });
-        packet.as_pane_mut().unwrap().cells.extend_from_within(..);
+        pane_mut(&mut packet).cells.extend_from_within(..);
         let mut encoded = Vec::new();
         packet.encode_into(&mut encoded).unwrap();
         // Put an empty delta between two payloads to catch packet overconsumption.
@@ -1267,7 +1230,7 @@ mod tests {
         });
         unchanged.encode_into(&mut encoded).unwrap();
         packet.encode_into(&mut encoded).unwrap();
-        let expected_pane = packet.as_pane().unwrap();
+        let expected_pane = pane(&packet);
         for (capacity, chunk) in [
             (1, 1),
             (12, 13),
@@ -1323,10 +1286,10 @@ mod tests {
                         .await
                         .unwrap()
                         .unwrap();
-                    assert!(decoded.as_pane().unwrap().cells == expected.as_pane().unwrap().cells);
+                    assert!(pane(&decoded).cells == pane(expected).cells);
                     assert_eq!(
-                        serde_json::to_value(&decoded.as_pane().unwrap().header).unwrap(),
-                        serde_json::to_value(&expected.as_pane().unwrap().header).unwrap()
+                        serde_json::to_value(&pane(&decoded).header).unwrap(),
+                        serde_json::to_value(&pane(expected).header).unwrap()
                     );
                 }
             });
@@ -1348,16 +1311,16 @@ mod tests {
         let mut encoded = Vec::new();
         packet.encode_into(&mut encoded).unwrap();
         let original = encoded.clone();
-        packet.as_pane_mut().unwrap().header.meta.directory = "/tmp/\0".into();
+        pane_mut(&mut packet).header.meta.directory = "/tmp/\0".into();
         assert!(packet.encode_into(&mut encoded).is_err());
         assert_eq!(encoded, original);
 
-        packet.as_pane_mut().unwrap().header.meta.directory = "/tmp".into();
+        pane_mut(&mut packet).header.meta.directory = "/tmp".into();
         let invalid = offer(&[("text/plain", &vec![b'x'; MAX_PACKET])]);
         assert!(invalid.encode_into(&mut encoded).is_err());
         assert_eq!(encoded, original);
         let decoded = Packet::read(&mut &encoded[..]).unwrap();
-        assert!(decoded.as_pane().unwrap().cells == packet.as_pane().unwrap().cells);
+        assert!(pane(&decoded).cells == pane(&packet).cells);
     }
 
     fn offer(contents: &[(&str, &[u8])]) -> Packet {

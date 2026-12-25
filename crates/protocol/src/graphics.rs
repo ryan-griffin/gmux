@@ -1,4 +1,5 @@
 //! Decoded images and their placements in a single terminal viewport.
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, mem::size_of, sync::Arc};
 
@@ -324,7 +325,7 @@ impl GraphicsUpdate {
                         anyhow::ensure!(!self.replace, "Replacement omitted terminal image pixels");
                         previous
                             .image(placement.image)
-                            .ok_or_else(|| anyhow::anyhow!("Missing terminal image pixels"))?
+                            .context("Missing terminal image pixels")?
                     };
                     bytes += image.pixels.len();
                     anyhow::ensure!(

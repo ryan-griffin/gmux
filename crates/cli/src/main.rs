@@ -1,3 +1,4 @@
+use anyhow::Context as _;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum, parser::ValueSource};
 use gmux_client::{
     cli::{TerminalCommand, print_response},
@@ -186,9 +187,7 @@ impl Auth {
         Ok(match self {
             Self::None => gmux_protocol::network::Authentication::None,
             Self::Token => gmux_protocol::network::Authentication::Token {
-                file: std::path::absolute(
-                    file.ok_or_else(|| anyhow::anyhow!("Token file is required"))?,
-                )?,
+                file: std::path::absolute(file.context("Token file is required")?)?,
             },
         })
     }

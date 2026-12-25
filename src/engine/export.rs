@@ -1,4 +1,5 @@
 use super::{Engine, gmux_engine_export};
+use anyhow::Context as _;
 use anyhow::{Result, bail, ensure};
 use gmux_protocol::transport::MAX_PASTE;
 
@@ -99,7 +100,7 @@ fn styled_text(mut input: &[u8]) -> Result<String> {
                         input = input
                             .strip_prefix(&sequence[..sequence.len() - 1])
                             .and_then(|tail| tail.strip_prefix(b"C"))
-                            .ok_or_else(|| anyhow::anyhow!("Unpaired terminal erase"))?;
+                            .context("Unpaired terminal erase")?;
                     }
                     let reset = !erased && !style.is_empty();
                     if reset {

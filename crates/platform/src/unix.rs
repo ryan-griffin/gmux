@@ -6,3 +6,4 @@ pub mod machine;
 pub mod network;
 pub mod paths;
 pub mod storage;
+pub mod worker;

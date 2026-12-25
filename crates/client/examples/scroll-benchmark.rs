@@ -194,6 +194,7 @@ fn run(cached: bool, rtt: Duration, tcp: bool, long: bool) -> anyhow::Result<ser
         gmux_platform::unix::ipc::Wake::new()?,
         gmux_platform::unix::identity::daemon_id()?,
         client,
+        true,
     )?;
     manager.install_metadata(&[meta], 0);
     let session = manager.attach(1, &Theme::adwaita(true))?;

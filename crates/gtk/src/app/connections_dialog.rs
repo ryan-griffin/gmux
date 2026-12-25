@@ -82,14 +82,7 @@ pub(super) struct ConnectionControls {
 
 fn retry_button(name: &str) -> gtk::Button {
     let label = format!("Retry connection to {name} now");
-    let button = gtk::Button::builder()
-        .icon_name("view-refresh-symbolic")
-        .tooltip_text(&label)
-        .valign(gtk::Align::Center)
-        .build();
-    button.add_css_class("flat");
-    button.update_property(&[gtk::accessible::Property::Label(&label)]);
-    button
+    management::row_button("view-refresh-symbolic", &label)
 }
 
 fn can_retry(status: ConnectionStatus<'_>) -> bool {
@@ -182,13 +175,7 @@ fn authentication_fields(
         .activates_default(true)
         .visible(false)
         .build();
-    let browse = gtk::Button::builder()
-        .icon_name("document-open-symbolic")
-        .tooltip_text("Choose Token File")
-        .valign(gtk::Align::Center)
-        .build();
-    browse.add_css_class("flat");
-    browse.update_property(&[gtk::accessible::Property::Label("Choose Token File")]);
+    let browse = management::row_button("document-open-symbolic", "Choose Token File");
     token.add_suffix(&browse);
     let native = TokenPath::default();
     if let Authentication::Token { file } = initial {
@@ -660,13 +647,7 @@ impl Ui {
             .text(current)
             .activates_default(true)
             .build();
-        let reset = gtk::Button::builder()
-            .icon_name("edit-undo-symbolic")
-            .tooltip_text("Use Hostname")
-            .valign(gtk::Align::Center)
-            .build();
-        reset.add_css_class("flat");
-        reset.update_property(&[gtk::accessible::Property::Label("Use Hostname")]);
+        let reset = management::row_button("edit-undo-symbolic", "Use Hostname");
         name.add_suffix(&reset);
         let entry = name.downgrade();
         let default_name = hostname.to_owned();

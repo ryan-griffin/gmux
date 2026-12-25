@@ -1,4 +1,5 @@
 //! Verify pane snapshots and clipboard traffic over a throttled daemon stream.
+use anyhow::Context as _;
 use gmux_client::{ipc::Endpoint, remote::SessionManager};
 use gmux_protocol::{
     clipboard::{Destination, Event, ReadEvent},
@@ -32,7 +33,8 @@ fn main() -> anyhow::Result<()> {
     let (image_id, text_id, pixels): (u64, u64, usize) =
         (image_id.parse()?, text_id.parse()?, pixels.parse()?);
     let endpoint = Endpoint::unix(control.into(), stream.into());
-    let mut client = SessionManager::connect_at(endpoint, gmux_platform::unix::ipc::Wake::new()?)?;
+    let mut client =
+        SessionManager::connect_at(endpoint, gmux_platform::unix::ipc::Wake::new()?, true)?;
     client.execution_state()?;
     let theme = Theme::adwaita(true);
     let image = client.attach(image_id, &theme)?;
@@ -122,7 +124,7 @@ fn main() -> anyhow::Result<()> {
         );
         let picture = graphics
             .image(graphics.placements[0].image)
-            .ok_or_else(|| anyhow::anyhow!("Missing image generation"))?;
+            .context("Missing image generation")?;
         anyhow::ensure!(
             picture.pixels.len() == pixels
                 && picture

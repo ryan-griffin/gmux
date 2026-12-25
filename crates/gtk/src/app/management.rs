@@ -18,6 +18,18 @@ pub(super) fn show_error(label: &gtk::Label, message: impl std::fmt::Display) {
     label.announce(&message, gtk::AccessibleAnnouncementPriority::High);
 }
 
+/// A flat icon button for the end of a row, labeled for assistive technology.
+pub(super) fn row_button(icon: &str, label: &str) -> gtk::Button {
+    let button = gtk::Button::builder()
+        .icon_name(icon)
+        .tooltip_text(label)
+        .valign(gtk::Align::Center)
+        .build();
+    button.add_css_class("flat");
+    button.update_property(&[gtk::accessible::Property::Label(label)]);
+    button
+}
+
 pub(super) fn list_dialog(
     title: &str,
     content: &adw::ToolbarView,

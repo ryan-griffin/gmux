@@ -1,4 +1,5 @@
 use super::outcome::RequestTimeout;
+use anyhow::Context as _;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -37,15 +38,14 @@ pub fn encode_request(
     }
     let mut bytes = if let Some(deadline) = deadline {
         // Sample in this order so scheduling pauses and serialization can only shorten the deadline.
-        let now_ns =
-            monotonic_now_ns().ok_or_else(|| anyhow::anyhow!("Monotonic clock unavailable"))?;
+        let now_ns = monotonic_now_ns().context("Monotonic clock unavailable")?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(RequestTimeout::not_started().into());
         }
         let target_ns = now_ns
             .checked_add(u64::try_from(remaining.as_nanos())?)
-            .ok_or_else(|| anyhow::anyhow!("Invalid request deadline"))?;
+            .context("Invalid request deadline")?;
         serde_json::to_vec(&RequestEnvelope {
             _gmux_deadline_ns: target_ns,
             body,

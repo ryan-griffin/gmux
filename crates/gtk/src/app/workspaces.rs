@@ -456,14 +456,8 @@ impl Ui {
             folder.connect_changed(move |row| {
                 *selected.borrow_mut() = PathBuf::from(row.text().trim());
             });
-            let reset = gtk::Button::builder()
-                .icon_name("edit-undo-symbolic")
-                .tooltip_text("Use Home Directory")
-                .valign(gtk::Align::Center)
-                .build();
-            reset.add_css_class("flat");
+            let reset = management::row_button("edit-undo-symbolic", "Use Home Directory");
             reset.set_sensitive(folder.text().trim() != "~");
-            reset.update_property(&[gtk::accessible::Property::Label("Use Home Directory")]);
             folder.add_suffix(&reset);
             let weak_reset = reset.downgrade();
             folder.connect_changed(move |row| {
@@ -478,13 +472,7 @@ impl Ui {
                 }
             });
             if Some(machine.daemon) == local {
-                let browse = gtk::Button::builder()
-                    .icon_name("folder-open-symbolic")
-                    .tooltip_text("Choose Directory")
-                    .valign(gtk::Align::Center)
-                    .build();
-                browse.add_css_class("flat");
-                browse.update_property(&[gtk::accessible::Property::Label("Choose Directory")]);
+                let browse = management::row_button("folder-open-symbolic", "Choose Directory");
                 folder.add_suffix(&browse);
                 let parent = self.window.downgrade();
                 let selected = directory.clone();

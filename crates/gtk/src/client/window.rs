@@ -9,6 +9,7 @@ use super::{
     model::{DaemonId, PaneRef, Session, TabFilter, TabRef, WorkspaceCatalog},
     request::RoutedRequest,
 };
+use anyhow::Context as _;
 use std::collections::{HashMap, HashSet};
 mod reconcile;
 pub use reconcile::{Selection, TabSelection};
@@ -80,10 +81,10 @@ impl Controller {
             Command::Tab(TabCommand::Split { pane, .. } | TabCommand::Close { pane })
                 if pane.is_none() =>
             {
-                *pane = Some(active_pane.ok_or_else(|| anyhow::anyhow!("No active terminal"))?);
+                *pane = Some(active_pane.context("No active terminal")?);
             }
             Command::Move { tab, .. } if tab.is_none() => {
-                *tab = Some(active_tab.ok_or_else(|| anyhow::anyhow!("No active tab"))?);
+                *tab = Some(active_tab.context("No active tab")?);
             }
             _ => (),
         }
@@ -92,10 +93,7 @@ impl Controller {
 
     pub fn begin(&mut self, request: RoutedRequest) -> anyhow::Result<(CommandId, RoutedRequest)> {
         anyhow::ensure!(!self.closed, "Window is closed");
-        self.next = self
-            .next
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("No command IDs remain"))?;
+        self.next = self.next.checked_add(1).context("No command IDs remain")?;
         let id = CommandId(self.next);
         use gmux_protocol::control::{Command as E, InternalRequest, Request};
         let (reveal, creating) = match &request {

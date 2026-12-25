@@ -1,5 +1,6 @@
 //! Transient reads from one desktop frontend. Data travels in bounded binary chunks.
 use super::Destination;
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_READ_BYTES: usize = 4 * 1024 * 1024;
@@ -209,7 +210,7 @@ impl ReadResult {
             );
             len = len
                 .checked_add(c.len)
-                .ok_or_else(|| anyhow::anyhow!("Clipboard data length overflow"))?;
+                .context("Clipboard data length overflow")?;
             anyhow::ensure!(len <= MAX_READ_BYTES, "Clipboard read is too large");
         }
         anyhow::ensure!(

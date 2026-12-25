@@ -1,5 +1,6 @@
 //! Explicit local daemon acquisition and completed shutdown, separate from connecting.
 use crate::{ipc::Endpoint, runtime};
+use anyhow::Context as _;
 use gmux_platform::unix::{
     ipc::{Cancellation, RequestContext},
     storage,
@@ -139,9 +140,9 @@ impl Launcher {
                         value["version"] == transport::VERSION,
                         "Incompatible gmux daemon. Stop it with gmux stop before upgrading."
                     );
-                    let quitting = value["quitting"].as_bool().ok_or_else(|| {
-                        anyhow::anyhow!("Daemon handshake requires a quitting status")
-                    })?;
+                    let quitting = value["quitting"]
+                        .as_bool()
+                        .context("Daemon handshake requires a quitting status")?;
                     if !quitting {
                         return Ok(());
                     }
@@ -319,7 +320,7 @@ async fn stop_after_hello_with_timeout(
     let pid = hello["pid"]
         .as_u64()
         .and_then(|pid| i32::try_from(pid).ok())
-        .ok_or_else(|| anyhow::anyhow!("Daemon handshake requires a process ID"))?;
+        .context("Daemon handshake requires a process ID")?;
     // Open before sending Stop to track this process through shutdown, including
     // release of the daemon locks, without looking up its PID again.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
@@ -427,6 +428,16 @@ mod tests {
         .expect("Launched child was not reaped");
     }
 
+    /// Read a request and check that it carries a deadline.
+    async fn read_request(stream: &mut tokio::net::UnixStream) -> serde_json::Value {
+        let mut request = crate::io::read_json(&mut tokio::io::BufReader::new(stream), 4096)
+            .await
+            .unwrap();
+        let deadline = request.as_object_mut().unwrap().remove("_gmux_deadline_ns");
+        assert!(deadline.unwrap().as_u64().unwrap() > 0);
+        request
+    }
+
     #[test]
     fn acquisition_cancels_while_all_blocking_slots_are_occupied() {
         use std::sync::{Arc, Condvar, Mutex};
@@ -505,40 +516,16 @@ mod tests {
             let (exit, exit_requested) = tokio::sync::oneshot::channel();
             let server = runtime::spawn(async move {
                 let (mut hello, _) = listener.accept().await.unwrap();
-                let mut request =
-                    crate::io::read_json(&mut tokio::io::BufReader::new(&mut hello), 4096)
-                        .await
-                        .unwrap();
-                assert!(
-                    request
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("_gmux_deadline_ns")
-                        .and_then(|value| value.as_u64())
-                        .is_some_and(|ns| ns > 0)
-                );
                 assert_eq!(
-                    request,
+                    read_request(&mut hello).await,
                     serde_json::to_value(InternalRequest::<u64, u64>::Hello).unwrap()
                 );
                 crate::io::write_json(&mut hello, &serde_json::json!({"pid":pid}))
                     .await
                     .unwrap();
                 let (mut stop, _) = listener.accept().await.unwrap();
-                let mut request =
-                    crate::io::read_json(&mut tokio::io::BufReader::new(&mut stop), 4096)
-                        .await
-                        .unwrap();
-                assert!(
-                    request
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("_gmux_deadline_ns")
-                        .and_then(|value| value.as_u64())
-                        .is_some_and(|ns| ns > 0)
-                );
                 assert_eq!(
-                    request,
+                    read_request(&mut stop).await,
                     serde_json::json!({"method":"_execution","request":{"method":"stop"}})
                 );
                 crate::io::write_json(&mut stop, &serde_json::json!({"ok":true}))

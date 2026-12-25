@@ -1,5 +1,6 @@
 //! Route client actions to the client-owned socket, independently of the daemon.
 use super::control::Request;
+use anyhow::Context as _;
 use gmux_client::ipc;
 use serde_json::Value;
 
@@ -43,9 +44,7 @@ pub fn call(body: impl serde::Serialize) -> anyhow::Result<Value> {
         .as_object_mut()
         .and_then(|body| body.remove("connection"))
     {
-        let name = connection
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("Invalid connection name"))?;
+        let name = connection.as_str().context("Invalid connection name")?;
         if name != "local" {
             Some(ipc::Endpoint::remote(name.to_owned(), None))
         } else {

@@ -26,23 +26,10 @@ impl Theme {
                 selection_background: rgb(0xffffff),
                 selection_foreground: rgb(0x1c1c1f),
                 palette: [
-                    rgb(0x241f31),
-                    rgb(0xc01c28),
-                    rgb(0x2ec27e),
-                    rgb(0xf5c211),
-                    rgb(0x1e78e4),
-                    rgb(0x9841bb),
-                    rgb(0x0ab9dc),
-                    rgb(0xc0bfbc),
-                    rgb(0x5e5c64),
-                    rgb(0xed333b),
-                    rgb(0x57e389),
-                    rgb(0xf8e45c),
-                    rgb(0x51a1ff),
-                    rgb(0xc061cb),
-                    rgb(0x4fd2fd),
-                    rgb(0xf6f5f4),
-                ],
+                    0x241f31, 0xc01c28, 0x2ec27e, 0xf5c211, 0x1e78e4, 0x9841bb, 0x0ab9dc, 0xc0bfbc,
+                    0x5e5c64, 0xed333b, 0x57e389, 0xf8e45c, 0x51a1ff, 0xc061cb, 0x4fd2fd, 0xf6f5f4,
+                ]
+                .map(rgb),
             }
         } else {
             Self {
@@ -53,23 +40,10 @@ impl Theme {
                 selection_background: rgb(0x1d1d20),
                 selection_foreground: rgb(0xffffff),
                 palette: [
-                    rgb(0x1d1d20),
-                    rgb(0xc01c28),
-                    rgb(0x26a269),
-                    rgb(0xa2734c),
-                    rgb(0x12488b),
-                    rgb(0xa347ba),
-                    rgb(0x2aa1b3),
-                    rgb(0xc2c2c2),
-                    rgb(0x5d5d5d),
-                    rgb(0xf66151),
-                    rgb(0x33d17a),
-                    rgb(0xe9ad0c),
-                    rgb(0x2a7bde),
-                    rgb(0xc061cb),
-                    rgb(0x33c7de),
-                    rgb(0xffffff),
-                ],
+                    0x1d1d20, 0xc01c28, 0x26a269, 0xa2734c, 0x12488b, 0xa347ba, 0x2aa1b3, 0xc2c2c2,
+                    0x5d5d5d, 0xf66151, 0x33d17a, 0xe9ad0c, 0x2a7bde, 0xc061cb, 0x33c7de, 0xffffff,
+                ]
+                .map(rgb),
             }
         }
     }
