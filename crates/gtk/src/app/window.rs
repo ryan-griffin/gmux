@@ -366,6 +366,19 @@ impl Ui {
                 }
             }
         });
+        let weak = Rc::downgrade(&ui);
+        ui.window.connect_visible_dialog_notify(move |window| {
+            // Libadwaita has already returned focus to the widget that had it before the
+            // dialog opened. If that widget is gone, focus is still in the closed dialog.
+            if window.visible_dialog().is_none()
+                && let Some(ui) = weak.upgrade()
+                && ui.focus_widget().is_none_or(|widget| {
+                    !widget.is_mapped() || widget.ancestor(adw::Dialog::static_type()).is_some()
+                })
+            {
+                ui.restore_focus(None);
+            }
+        });
         ui.install_actions();
         let weak = Rc::downgrade(&ui);
         crate::terminal::KeyboardState::install(&ui.window, ui.keyboard.clone(), move |active| {
