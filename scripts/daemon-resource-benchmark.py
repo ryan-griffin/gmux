@@ -147,7 +147,11 @@ def run(args, *, caches=False):
                 assert max(controls + echoes) < 250, (controls, echoes)
                 assert released['resources']['screen_cache_bytes'] <= idle['resources']['screen_cache_bytes']
                 if not caches:
-                    assert pressure['clients'] < attached['clients'], 'No slow consumer was disconnected'
+                    assert pressure['clients'] == attached['clients'], 'A slow viewer was disconnected'
+                    # Superseded frames are never queued, so each viewer holds
+                    # at most the frame its socket has not accepted.
+                    peak = max(s['resources']['output_capacity'] for s in samples)
+                    assert peak < attached['clients'] * 512 * 1024, peak
             samples += [attached, pressure]
             result = dict(workload='view-caches' if caches else 'slow-output', duration=1 if caches else args.duration,
                           idle=idle, attached=attached, pressure=pressure, released=released,

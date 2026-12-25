@@ -490,7 +490,14 @@ mod tests {
                 }),
                 ..PaneHeader::default()
             },
-            cells: vec![cell; usize::from(cols) * usize::from(rows)],
+            // Alternating renditions prevent cells from sharing a run.
+            cells: (0..usize::from(cols) * usize::from(rows))
+                .map(|index| Cell {
+                    fg: [(index % 2) as u8; 3],
+                    flags: (index % 2) as u8,
+                    ..cell.clone()
+                })
+                .collect(),
         });
         let mut wire = Vec::new();
         packet.encode_into(&mut wire).unwrap();

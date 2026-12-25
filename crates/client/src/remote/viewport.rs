@@ -180,13 +180,13 @@ impl Viewport {
             directory_changed: self.meta.directory != packet.header.meta.directory,
             progress_changed: self.meta.progress != packet.header.meta.progress,
             program_status_changed: self.meta.program_status != packet.header.meta.program_status,
-            error: packet.header.error,
+            errors: packet.header.error.into_iter().collect(),
             ..SessionUpdate::default()
         };
         if image_limit_reached {
             update
-                .error
-                .get_or_insert_with(|| "Terminal image memory limit reached".into());
+                .errors
+                .push("Terminal image memory limit reached".into());
         }
         self.meta = packet.header.meta;
         update.unread = Some(self.unread());

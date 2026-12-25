@@ -490,6 +490,18 @@ impl Output {
     pub(super) fn closed(&self) -> bool {
         self.storage.borrow().closed
     }
+    /// Unsent regular records, excluding the image transfer interleaved with them.
+    pub(super) fn records_pending(&self) -> bool {
+        !self.storage.borrow().record_ends.is_empty()
+    }
+    /// An accepted transfer still has pixels to send between regular records.
+    pub(super) fn pixels_pending(&self) -> bool {
+        self.storage
+            .borrow()
+            .graphics
+            .as_ref()
+            .is_some_and(|image| image.ready && image.pending != 0)
+    }
     pub(super) fn images_pending(&self) -> bool {
         self.storage.borrow().graphics.is_some()
     }

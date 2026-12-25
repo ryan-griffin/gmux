@@ -55,10 +55,12 @@ with AppFixture(prefix="gmux-graphemes-") as fixture:
                 check(peer)
             emit("\r\nnext\r\nlast\r\n")
             for peer in peers:
+                # The row leaves the viewport and returns as supplemental history.
+                if not getattr(peer, "saw_long_prefetch", False):
+                    until(peer, lambda h: getattr(peer, "saw_long_prefetch", False))
                 peer.send("scroll-to", row=0, serial=1)
                 until(peer, lambda h: h.get("scroll_serial") == 1 and h.get("frame"))
                 check(peer)
-                assert getattr(peer, "saw_long_prefetch", False)
         with scenario("new subscribers receive complete historical clusters"):
             peers[1].close()
             peers[1] = Client(fixture, pane, address=address)

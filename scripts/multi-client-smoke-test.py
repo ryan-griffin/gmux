@@ -300,18 +300,26 @@ with AppFixture(prefix="gmux-size-owner-") as fixture, (artifacts / "multi-clien
             slow.send("focused", active=True)
             slow.send("resize", cols=512, rows=128)
             expect_size(512, 128)
+            slow.send("clipboard-writes", enabled=True)
             slow.barrier(10)
-            # Reattachment requests full frames without changing the surviving views.
-            # Even empty protocol-37 cells have a 13-byte prefix. Queue twice
-            # the 64 MiB output cap to allow for the kernel's socket buffer.
-            resyncs = 2 * (64 * 1024 * 1024) // (512 * 128 * 13)
-            for serial in range(11, 11 + resyncs):
-                if fixture.rpc("status")["local_clients"] == 2:
-                    break
+            # Reattachment requests full frames. A stopped reader keeps its place
+            # because newer frames replace the ones it has not accepted.
+            for serial in range(11, 31):
                 slow.send("subscribe", panes=[])
                 slow.send("subscribe", panes=[pane])
                 first.barrier(serial)
-                time.sleep(0.025)
+            resources = fixture.rpc("status")["frontend_resources"]
+            assert resources["streams"] == 3 and resources["output_capacity"] < 4 * 1024 * 1024, resources
+            # Clipboard offers are ordered events that cannot be replaced.
+            program = fixture.path / "offers.py"
+            program.write_text(
+                "import base64, os, time\n"
+                "offer = b'\\x1b]52;c;' + base64.b64encode(b'x' * (4 << 20)) + b'\\x07'\n"
+                "for _ in range(18):\n"
+                "    view = memoryview(offer)\n"
+                "    while view:\n"
+                "        view = view[os.write(1, view):]\n")
+            first.send("paste", text=f"python3 {program}", enter=True)
             wait_for(lambda: fixture.rpc("status")["local_clients"] == 2)
             expect_size(55, 13)
             expect_frame(first, 55, 13)

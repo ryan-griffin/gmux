@@ -98,10 +98,10 @@ port. Omitting the port uses `network::DEFAULT_PORT`, which is `7331`. Use
 
 TCP listening is opt-in. The connection begins with one newline-terminated JSON
 handshake. The request limit is 4 KiB and the reply limit is 32 KiB, including
-the newline. The current protocol version is 56.
+the newline. The current protocol version is 57.
 
 ```json
-{"version":56,"channel":"control","token":"shared-token","daemon":"expected-identity"}
+{"version":57,"channel":"control","token":"shared-token","daemon":"expected-identity"}
 ```
 
 Choose `control` or `stream` for `channel`. Omit `token` for a listener configured
@@ -118,12 +118,21 @@ as a `new` or `split` is live, before the reply that follows its save. Direct
 TCP clients do not need a local daemon. TCP provides no encryption; use an
 encrypted private network.
 
+A stream connection continues with an `attach` request, described in
+[terminal streams](#terminal-streams). Clients can send it together with the
+handshake to save a round trip. Both request lines and the handshake reply are
+plain JSON. Everything after them is compressed: each direction is one raw
+DEFLATE stream (RFC 1951) that lasts as long as the connection. Senders flush
+after each batch of commands or records, so receivers can always decode complete
+messages. Control connections and local sockets are not compressed.
+`gmux_protocol::compression` provides both sides of the codec.
+
 The Rust helper `network::call(address, credentials, expected, request)`
 opens an authenticated control connection and returns the execution response.
 Connection setup and the reply share a ten-second deadline, with five-second
 limits on each phase. `network::connect_stream` returns an authenticated TCP
-stream and its connection metadata. It leaves attachment and subscriptions to
-the caller.
+stream and its connection metadata. It leaves attachment, compression, and
+subscriptions to the caller.
 
 ## Execution requests
 
@@ -243,22 +252,22 @@ when no daemon is running, so local execution can be disabled after a failed sta
 
 ## Terminal streams
 
-After a successful TCP stream handshake, send:
+Send this after the TCP stream handshake, or alongside it:
 
 ```json
-{"method":"attach","version":56,"daemon":"returned-identity"}
+{"method":"attach","version":57,"daemon":"returned-identity"}
 {"method":"subscribe","panes":[2]}
 {"method":"resize","pane":2,"cols":80,"rows":24}
 ```
 
 The same commands work on the local `.stream` socket after local identity
-and version discovery. Attachment is required once per connection. Each view
-owns its subscriptions, scroll position, selection, search, and paste assembly.
-The daemon shares terminal output and processes across views. The most recently
-focused view controls a pane's PTY size.
-That view receives `WindowResize` when a program requests a new grid size.
-If it can resize its window, it reports the resulting allocation with
-`resize`.
+and version discovery. Attachment is required once per connection. The daemon's
+first record is the current execution state, so clients need no separate `state`
+request. Each view owns its subscriptions, scroll position, selection, search,
+and paste assembly. The daemon shares terminal output and processes across
+views. The most recently focused view controls a pane's PTY size. That view
+receives `WindowResize` when a program requests a new grid size. If it can
+resize its window, it reports the resulting allocation with `resize`.
 
 A graphical client sends `"window_visible":true` with `subscribe` while its
 window is mapped and neither minimized nor suspended. Resend the subscription
@@ -379,6 +388,12 @@ prefix is followed by UTF-8 JSON and binary cell, image, or clipboard bytes.
 | `9` image offer | `ImageOffer` | `id` and decode allowance in `bytes` | None |
 | `10` pane notifications | `PaneNotifications` | `pane` and `messages` | None |
 | `11` discard staged images | `ImageDiscard` | Image offer `id` | None |
+| `12` pane error | `PaneError` | `pane` and `error` | None |
+
+A pane update carries the latest error for its pane, after the effects of earlier
+commands. If several occur before that update, the others arrive first as pane
+error records. If the pane closes first, they all do. Identical errors that the
+daemon itself repeats are merged.
 
 Pane updates (`notifications`) and standalone alerts (`messages`) carry arrays
 of objects such as `{"title":"Build","body":"Tests passed"}`. Missing text is
@@ -518,17 +533,25 @@ flag per extra row. These cells follow the changed viewport cells in the packet.
 rows preserve the viewport's resolved colors, decorations, graphemes, and wide
 cells. Each packet admits at most 512 supplemental rows and reserves at most
 16 MiB for their encoded cell data, excluding JSON metadata. Each row reserves
-`cols * (13 + 260)` bytes, including the maximum text length in every cell, even
-when the actual text is shorter. Thus a 1,000-column packet admits at most 61
+`cols * (16 + 260)` bytes, including the maximum text length in every cell, even
+when the actual text is shorter. Thus a 1,000-column packet admits at most 60
 supplemental rows. Readers check this limit before allocating or decoding cells.
 These wire limits are independent of client retention and Rust cell layout.
 
-The daemon chooses up to five screens and 49,152 cells within the wire limit.
-It skips prefetch when that window cannot cover a viewport, and sends only
-missing parts as the window moves. Immutable history can be prefetched during
-output.
-Live screen prefetch waits for 100 ms without output. Synchronized-output holds
-suspend prefetching.
+The daemon chooses up to five screens and 49,152 cells within the wire limit. It
+skips prefetch when that window cannot cover a viewport, and sends only missing
+parts as the window moves. Clients that keep history should also store each
+viewport they receive, because the daemon repeats its rows as history only when
+missing rows surround it. The daemon assumes that a client's cache holds at
+least as many rows as that window, and that a new row replaces only rows at
+least that far from it. A view scrolled into history can prefetch immutable rows
+during output. A view that follows output, and rows of the live screen, wait for
+100 ms without output. Synchronized-output holds suspend prefetching.
+
+Viewport updates describe the latest state. While earlier output waits for the
+socket, the daemon builds no new frame for that stream. Once the socket accepts
+it, one frame carries all accumulated changes, and intermediate frames are never
+sent. Notifications, clipboard events, errors, and replies are not skipped.
 
 A frame can carry a replacement `hyperlinks` object with `targets`, an array of
 OSC 8 URI strings, and `spans`, sorted disjoint `[start, end, target_index]`
@@ -612,13 +635,30 @@ number, or zero after acknowledgement. Send that sequence as `through` in
 the boolean `unread` field to indicate whether alerts remain.
 
 For each row listed in the header, there are `frame.cols` cells in column order.
-Each cell starts with a 13-byte prefix: a little-endian `u16` UTF-8 byte length,
-three RGB foreground bytes, three RGB background bytes, one flags byte, one
-decoration byte, and three RGB underline-color bytes. The complete UTF-8 text
-immediately follows, without zero padding or a terminator. Length zero represents
-an empty cell. Lengths above 260, malformed UTF-8, embedded NUL, truncated cells, and trailing
-cell data are rejected. This is stream protocol version 56. Clients must match
-the daemon's version.
+Cells are encoded as runs that share one style and can continue across rows.
+Integers are little-endian. Each run has these parts in order:
+
+| Part | Present | Contents |
+| --- | --- | --- |
+| Tag, 1 byte | Always | Bits 0–1: run kind. Bit 2: colors follow. Bit 3: flags follow. Bits 4–7: cell count from 1 to 15, or zero for a separate count |
+| Count, `u16` | Tag count is zero | Number of cells |
+| Colors, 10 bytes | Bit 2 | Foreground RGB, background RGB, decoration byte, underline RGB |
+| Flags, 1 byte | Bit 3 | Cell flags |
+| Text | Always | Depends on the run kind |
+
+Colors and flags persist until a later run in the record replaces them. They
+start as zeros in each record.
+
+| Kind | Text |
+| --- | --- |
+| 0, ASCII | One byte from 1 to 127 per cell |
+| 1, repeated | One length byte, then up to 15 bytes of UTF-8 text shared by every cell |
+| 2, text | A `u16` length and that much UTF-8 text for each cell |
+
+Length zero represents an empty cell. Lengths above 260, malformed UTF-8,
+embedded NUL, unknown kinds, empty runs, and runs beyond the record's cell count
+are rejected, as are truncated and trailing cell data. This is stream protocol
+version 57. Clients must match the daemon's version.
 
 Flag bits 0-5 mean bold, italic, faint, blink, strike, and invisible.
 Bits 6 and 7 mark wide-character spacer tails and heads. These native layout

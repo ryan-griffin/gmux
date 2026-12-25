@@ -42,12 +42,7 @@ fn setup_deadline_releases_trickling_unauthenticated_connections() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (socket, _) = listener.accept().unwrap();
-    let connection = Arc::new(Connection {
-        socket,
-        cancelled: Arc::new(AtomicBool::new(false)),
-        clients: Weak::new(),
-        id: 0,
-    });
+    let connection = Connection::for_test(socket);
     let server = std::thread::spawn(move || {
         serve(
             connection,
@@ -103,7 +98,9 @@ fn handoff_preserves_pipelined_attach_binary_prefix_and_remote_attribution() {
         .unwrap(),
     );
     bytes.push(b'\n');
-    bytes.extend(prefix);
+    let mut encoder = gmux_protocol::compression::Encoder::default();
+    encoder.write(prefix, &mut bytes).unwrap();
+    encoder.flush(&mut bytes).unwrap();
     peer.write_all(&bytes).unwrap();
     let Incoming::Stream(stream) = incoming.recv_timeout(Duration::from_secs(2)).unwrap() else {
         panic!("expected stream")
@@ -288,7 +285,16 @@ fn tcp_output_drains_exact_bytes_under_backpressure_after_half_close() {
     owner.id = id;
     owner.admit_remote(stream).unwrap();
     let frontend = owner.frontends.values_mut().next().unwrap();
-    let payload: Vec<_> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+    // Compression must not let the payload fit in the socket buffers.
+    let mut noise = 1u32;
+    let payload: Vec<_> = (0..1024 * 1024)
+        .map(|_| {
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            noise as u8
+        })
+        .collect();
     frontend.queue_encoded(&payload).unwrap();
     peer.shutdown(Shutdown::Write).unwrap();
     assert!(frontend.requests().unwrap().is_empty());
@@ -316,7 +322,15 @@ fn tcp_output_drains_exact_bytes_under_backpressure_after_half_close() {
     // Closing the owner releases the socket after its final successful write.
     owner.frontends.clear();
     peer.read_to_end(&mut received).unwrap();
-    assert_eq!(received, payload);
+    let mut decoded = vec![0; payload.len() + 64 * 1024];
+    let (consumed, produced) = gmux_protocol::compression::Decoder::default()
+        .read(&received, &mut decoded)
+        .unwrap();
+    assert_eq!(consumed, received.len());
+    let mut output = &decoded[..produced];
+    let state = transport::Packet::read(&mut output).unwrap();
+    assert!(matches!(state, transport::Packet::Execution(_)));
+    assert!(output == payload);
 }
 #[test]
 fn failed_handoff_and_aggregate_rejection_return_the_tcp_slot() {

@@ -11,7 +11,7 @@ use gmux_protocol::{
 };
 use serde_json::Value;
 use std::{net::TcpStream, path::PathBuf, time::Instant};
-use tokio::io::{AsyncReadExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 
 /// Setup was rejected and needs a settings change or an explicit retry.
 #[derive(Debug)]
@@ -55,6 +55,38 @@ pub(crate) async fn connect_async(
     expected: Option<DaemonId>,
     deadline: Instant,
 ) -> anyhow::Result<(tokio::net::TcpStream, ConnectionInfo)> {
+    open(address, credentials, channel, expected, None, deadline).await
+}
+
+/// Connect a terminal stream, sending its attach request with the handshake.
+/// The daemon reads the request only after accepting the handshake.
+pub(crate) async fn attach_async(
+    address: &str,
+    credentials: &Credentials,
+    daemon: DaemonId,
+    attach: &transport::StreamRequest,
+    deadline: Instant,
+) -> anyhow::Result<tokio::net::TcpStream> {
+    let (stream, _) = open(
+        address,
+        credentials,
+        Channel::Stream,
+        Some(daemon),
+        Some(attach),
+        deadline,
+    )
+    .await?;
+    Ok(stream)
+}
+
+async fn open(
+    address: &str,
+    credentials: &Credentials,
+    channel: Channel,
+    expected: Option<DaemonId>,
+    attach: Option<&transport::StreamRequest>,
+    deadline: Instant,
+) -> anyhow::Result<(tokio::net::TcpStream, ConnectionInfo)> {
     runtime::deadline(deadline.min(Instant::now() + TIMEOUT), async {
         let address = with_default_port(address);
         let mut failure = None;
@@ -79,7 +111,7 @@ pub(crate) async fn connect_async(
             gmux_platform::unix::network::configure_liveness(&stream)?;
         }
         let mut stream = stream;
-        authenticate(&mut stream, credentials, channel, expected)
+        authenticate(&mut stream, credentials, channel, expected, attach)
             .await
             .map(|info| (stream, info))
     })
@@ -123,18 +155,19 @@ async fn authenticate(
     credentials: &Credentials,
     channel: Channel,
     expected: Option<DaemonId>,
+    attach: Option<&transport::StreamRequest>,
 ) -> anyhow::Result<ConnectionInfo> {
-    io::write_json(
-        stream,
-        &Handshake {
-            version: transport::VERSION,
-            receipts: matches!(channel, Channel::Control),
-            channel,
-            token: credentials.token.clone(),
-            daemon: expected,
-        },
-    )
-    .await?;
+    let mut request = transport::command_bytes(&Handshake {
+        version: transport::VERSION,
+        receipts: matches!(channel, Channel::Control),
+        channel,
+        token: credentials.token.clone(),
+        daemon: expected,
+    })?;
+    if let Some(attach) = attach {
+        request.extend(transport::command_bytes(attach)?);
+    }
+    stream.write_all(&request).await?;
     let value = read_handshake_async(stream).await?;
     check_error(&value).map_err(ConnectionRejected::from_error)?;
     let hello: ConnectionInfo =
@@ -451,40 +484,44 @@ mod tests {
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap().to_string();
-            let server = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                read_json(
-                    &mut BufReader::new(stream.try_clone().unwrap()),
-                    MAX_HANDSHAKE,
-                )
-                .unwrap();
-                let mut reply = serde_json::to_value(ConnectionInfo {
-                    version: transport::VERSION,
-                    daemon,
-                    home_directory: "/tmp".into(),
-                    machine_kind: gmux_protocol::model::MachineKind::Unknown,
-                    hostname: "server".into(),
-                })
-                .unwrap();
-                match failure {
-                    Some("authentication") => {
-                        reply = serde_json::json!({"error":"Authentication failed"})
-                    }
-                    Some("older-version") => reply["version"] = (transport::VERSION - 1).into(),
-                    Some("newer-version") => reply["version"] = (transport::VERSION + 1).into(),
-                    Some("identity") => {
-                        reply["daemon"] = serde_json::to_value(
-                            gmux_platform::unix::identity::daemon_id().unwrap(),
-                        )
-                        .unwrap()
-                    }
-                    _ => (),
+            let mut reply = serde_json::to_value(ConnectionInfo {
+                version: transport::VERSION,
+                daemon,
+                home_directory: "/tmp".into(),
+                machine_kind: gmux_protocol::model::MachineKind::Unknown,
+                hostname: "server".into(),
+            })
+            .unwrap();
+            match failure {
+                Some("authentication") => {
+                    reply = serde_json::json!({"error":"Authentication failed"})
                 }
-                write_json(&mut stream, &reply).unwrap();
+                Some("older-version") => reply["version"] = (transport::VERSION - 1).into(),
+                Some("newer-version") => reply["version"] = (transport::VERSION + 1).into(),
+                Some("identity") => {
+                    reply["daemon"] =
+                        serde_json::to_value(gmux_platform::unix::identity::daemon_id().unwrap())
+                            .unwrap()
+                }
+                _ => (),
+            }
+            let server = std::thread::spawn(move || {
+                for _ in 0..if failure.is_some() { 2 } else { 1 } {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    read_json(
+                        &mut BufReader::new(stream.try_clone().unwrap()),
+                        MAX_HANDSHAKE,
+                    )
+                    .unwrap();
+                    write_json(&mut stream, &reply).unwrap();
+                }
             });
-            let result =
-                ipc::Endpoint::tcp(address, Credentials::default(), Some(daemon)).connect_stream();
+            let endpoint = ipc::Endpoint::tcp(address, Credentials::default(), Some(daemon));
+            let result = endpoint.connect_stream();
             if failure.is_some() {
+                assert!(result.err().unwrap().is::<ConnectionRejected>());
+                // The attach request sent alongside must not hide the reason.
+                let result = runtime::block_on(endpoint.open_session(daemon, false));
                 assert!(result.err().unwrap().is::<ConnectionRejected>());
             } else {
                 let ipc::Stream::Tcp(stream) = result.unwrap() else {

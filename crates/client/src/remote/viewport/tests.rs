@@ -700,6 +700,7 @@ fn streamed_oversized_packet_disconnects_after_applying_earlier_packets() {
         gmux_platform::unix::ipc::Wake::new().unwrap(),
         gmux_platform::unix::identity::daemon_id().unwrap(),
         socket.into(),
+        Default::default(),
         true,
     )
     .unwrap();
@@ -999,13 +1000,7 @@ fn state_from_another_daemon_stops_recovery_without_replacing_the_local_view() {
     ));
     assert!(connection.next_retry().is_none());
     assert!(update.state.is_none());
-    assert!(
-        update.panes[&1]
-            .error
-            .as_ref()
-            .unwrap()
-            .contains("different daemon")
-    );
+    assert!(update.panes[&1].errors[0].contains("different daemon"));
 }
 
 #[test]
@@ -1071,6 +1066,29 @@ fn unattached_notifications_arrive_in_order_without_empty_metadata_updates() {
     assert!(!manager.sessions.contains_key(&2));
     assert!(!manager.metadata.contains_key(&2));
     assert!(manager.poll().is_empty());
+}
+
+#[test]
+fn errors_received_together_are_all_reported() {
+    let (mut manager, sender, session) = manager();
+    let meta = session.borrow().viewport.meta.clone();
+    let pane = meta.id;
+    sender
+        .send(Ok(Packet::PaneError(gmux_protocol::transport::PaneError {
+            pane,
+            error: "first".into(),
+        })))
+        .unwrap();
+    send_pane(
+        &sender,
+        PaneHeader {
+            meta,
+            error: Some("second".into()),
+            ..PaneHeader::default()
+        },
+        vec![],
+    );
+    assert_eq!(manager.poll()[&pane].errors, ["first", "second"]);
 }
 
 #[test]

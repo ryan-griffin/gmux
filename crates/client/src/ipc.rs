@@ -494,6 +494,52 @@ impl Endpoint {
                 .map_err(Into::into)
         }))
     }
+    /// Open an attached session and its initial execution state. A TCP daemon
+    /// needs one connection, with the attach request sent alongside the handshake.
+    pub(crate) async fn open_session(
+        &self,
+        daemon: gmux_protocol::model::DaemonId,
+        graphics: bool,
+    ) -> anyhow::Result<(
+        io::Socket,
+        io::Buffered,
+        gmux_protocol::control::CommandReply,
+    )> {
+        let attach = gmux_protocol::transport::StreamRequest::connection(
+            gmux_protocol::transport::StreamCommand::Attach {
+                version: gmux_protocol::transport::VERSION,
+                daemon,
+                remote: false,
+                graphics,
+            },
+        );
+        let deadline = || Instant::now() + gmux_protocol::network::TIMEOUT;
+        match self {
+            Self::Tcp {
+                address,
+                credentials,
+                ..
+            } => {
+                let mut socket = io::Socket::Tcp(
+                    crate::network::attach_async(address, credentials, daemon, &attach, deadline())
+                        .await?,
+                );
+                let (state, buffered) = runtime::deadline(deadline(), socket.read_state()).await?;
+                Ok((socket, buffered, state))
+            }
+            Self::Saved { name, daemon: pin } => {
+                let endpoint = Self::resolve_async(name, *pin).await?;
+                Box::pin(endpoint.open_session(daemon, graphics)).await
+            }
+            Self::Unix { .. } => {
+                let mut socket = self.connect_stream_async().await?;
+                runtime::deadline(deadline(), io::write_json(&mut socket.split().1, &attach))
+                    .await?;
+                let state = self.state_async(None).await?;
+                Ok((socket, io::Buffered::default(), state))
+            }
+        }
+    }
     pub(crate) async fn connect_stream_async(&self) -> anyhow::Result<io::Socket> {
         match self {
             Self::Unix { stream, .. } => Ok(io::Socket::Unix(connect_unix(stream).await?)),

@@ -112,6 +112,19 @@ fn creation_timestamp(previous: u64, now: SystemTime) -> u64 {
     (micros.min(u64::MAX as u128) as u64).max(previous.saturating_add(1))
 }
 
+/// Errors waiting for the next broadcast, in order. Conditions such as a full
+/// PTY can repeat on every poll, so each pane keeps one copy of a message.
+#[derive(Default)]
+struct PaneErrors(Vec<(u64, String)>);
+impl PaneErrors {
+    fn insert(&mut self, pane: u64, error: String) {
+        let entry = (pane, error);
+        if !self.0.contains(&entry) {
+            self.0.push(entry);
+        }
+    }
+}
+
 struct Daemon {
     sessions: HashMap<u64, TerminalSession>,
     reapers: std::rc::Rc<crate::session::Reapers>,
@@ -136,7 +149,7 @@ struct Daemon {
     acknowledged_exits: Vec<u64>,
     password_poll: Option<Instant>,
     notifications: HashMap<u64, NotificationQueue>,
-    errors: HashMap<u64, String>,
+    errors: PaneErrors,
     unread: HashMap<u64, u64>,
     alert_sequence: u64,
     quitting: bool,
@@ -202,7 +215,7 @@ impl Daemon {
             acknowledged_exits: Vec::new(),
             password_poll: None,
             notifications: HashMap::new(),
-            errors: HashMap::new(),
+            errors: PaneErrors::default(),
             unread: HashMap::new(),
             alert_sequence: 0,
             quitting: false,
@@ -315,7 +328,7 @@ impl Daemon {
         self.state.scrollback.remove(&id);
         self.unread.remove(&id);
         self.notifications.remove(&id);
-        self.errors.remove(&id);
+        self.broadcast_errors();
         self.changed.remove(&id);
         self.metadata_changed.remove(&id);
         for frontend in self.frontends.values_mut() {
@@ -440,7 +453,7 @@ impl Daemon {
             acknowledged_exits: Vec::new(),
             password_poll: None,
             notifications: HashMap::new(),
-            errors: HashMap::new(),
+            errors: PaneErrors::default(),
             unread: HashMap::new(),
             alert_sequence: 0,
             quitting: false,
@@ -572,8 +585,15 @@ mod tests {
         let mut frontend = Frontend::new(socket, &resources::OutputBudget::default());
         frontend.attached = true;
         let packet = |text| {
-            let mut cell = Cell::default();
-            cell.set_text_bytes(&[text]).unwrap();
+            // Alternating colors keep cells out of shared runs.
+            let cells = (0..80 * 24)
+                .map(|index| {
+                    let mut cell = Cell::default();
+                    cell.set_text_bytes(&[text]).unwrap();
+                    cell.fg = [(index % 2) as u8; 3];
+                    cell
+                })
+                .collect();
             Packet::Pane(gmux_protocol::transport::PaneUpdate {
                 header: PaneHeader {
                     meta: Metadata {
@@ -597,7 +617,7 @@ mod tests {
                     rows: (0..24).collect(),
                     ..PaneHeader::default()
                 },
-                cells: vec![cell; 80 * 24],
+                cells,
             })
         };
         let mut expected = Vec::new();

@@ -303,6 +303,7 @@ fn serve(
             Setup::Control(Control::new(connection.clone(), prefix, hello.receipts))
         }
         Channel::Stream => {
+            gmux_platform::unix::network::limit_unsent_output(stream)?;
             reader.get_mut().deadline = Some(Instant::now() + TIMEOUT);
             let value = read_json(&mut reader, MAX_REQUEST)?;
             let mut request: transport::StreamRequest = serde_json::from_value(value)?;
@@ -347,6 +348,15 @@ pub(super) struct Connection {
     id: u64,
 }
 impl Connection {
+    #[cfg(test)]
+    pub(super) fn for_test(socket: TcpStream) -> Arc<Self> {
+        Arc::new(Self {
+            socket,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            clients: Weak::new(),
+            id: 0,
+        })
+    }
     pub(super) fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }

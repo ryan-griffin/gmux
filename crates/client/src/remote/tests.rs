@@ -118,7 +118,7 @@ fn heartbeat_replies_keep_idle_streams_alive_without_waking_the_ui() {
         ipc::Endpoint::local(),
         wake.clone(),
         gmux_platform::unix::identity::daemon_id().unwrap(),
-        socket.into(),
+        (socket.into(), Default::default()),
         Duration::from_millis(10),
         Duration::from_secs(1),
     )
@@ -173,7 +173,7 @@ fn an_open_socket_without_daemon_replies_times_out() {
         ipc::Endpoint::local(),
         gmux_platform::unix::ipc::Wake::new().unwrap(),
         gmux_platform::unix::identity::daemon_id().unwrap(),
-        socket.into(),
+        (socket.into(), Default::default()),
         Duration::from_millis(20),
         Duration::from_millis(200),
     )

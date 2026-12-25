@@ -3,6 +3,7 @@ pub mod activity;
 pub mod bidi;
 pub mod cells;
 pub mod clipboard;
+pub mod compression;
 pub mod control;
 pub mod directory;
 pub mod glyphs;

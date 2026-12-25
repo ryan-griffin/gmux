@@ -151,13 +151,19 @@ for CPU. On hybrid CPUs, pin comparison runs to the same core with `taskset`.
 The long fixture is 193 UTF-8 bytes per occupied cell.
 
 On x86-64, cells occupy 40 bytes before overflow text. The probe's ASCII and
-short-combining packets each retain 193,032 bytes; wire sizes are 68,050 and
-77,650 bytes. The long fixture retains a conservative 1,229,832 bytes and sends
-989,650 bytes. Retention includes each cell's overflow allocation even if
+short-combining packets each retain 192,856 bytes; their uniform rows encode to
+871 and 873 bytes. The long fixture retains a conservative 1,229,656 bytes and
+sends 936,869 bytes. Retention includes each cell's overflow allocation even if
 other snapshots share it. The common case has no per-cell text allocation;
 unchanged overflow text reuses its allocation across dirty-row rewrites.
 Native extraction and wire decoding handle empty and single-byte ASCII values
 directly; other values pass through the UTF-8, NUL and byte-limit checks.
+
+Cells travel as styled runs, so cost depends on how often the style changes. For
+a full 200 × 50 frame, encoding, a Unix socket transfer, and decoding on one core
+take about 45 µs when blank, 62 µs for ASCII, 99 µs with a new color every six
+cells, and 173 µs with a new color in every cell. Wide characters cost the most,
+at 267 µs, because each alternates with a flagged spacer cell.
 
 Owned overflow values and validated variable-length decoding cost more CPU
 than fixed byte-buffer copies. Measure both packet CPU time and Unix/TCP
@@ -879,6 +885,62 @@ process, samples after 250 ms, and samples again 250 ms after dropping the
 managers. Peer sockets remain open until process exit. These totals include
 allocator retention and the shared I/O runtime; they do not represent the full
 GTK application or active terminal rendering. One I/O thread serves all streams.
+
+## Remote connections compared with SSH
+
+```sh
+cargo build --locked --release -p gmux -p gmux-daemon -p gmux-client \
+  --example remote-benchmark --bins
+python3 scripts/remote-comparison-benchmark.py --binary target/release/gmux \
+  --client target/release/examples/remote-benchmark \
+  --output artifacts/remote-comparison.json
+```
+
+This Linux benchmark runs gmux and the installed OpenSSH over identical emulated
+links in private user and network namespaces. It needs `sshd`, `ssh`, `ip`, `tc`
+with netem, and unprivileged user namespaces, and leaves system services and
+configuration alone. `ssh` uses OpenSSH defaults. `ssh-fast` disables keystroke
+timing obfuscation, a privacy feature that delays echoes and adds traffic.
+`ssh-fast-C` also enables compression. The table compares gmux with the best of
+the three for each measurement. Each value is the median of three runs of the
+command, with 25 keystrokes in each run. Each pair is gmux, then best SSH:
+
+| Measurement | LAN, 0.5 ms, 1 Gbit/s | 40 ms, 20 Mbit/s | 100 ms, 2 Mbit/s |
+| --- | --- | --- | --- |
+| Connect to prompt, ms | 9 / 102 | 168 / 567 | 415 / 1,317 |
+| Keystroke echo, median ms | 1.1 / 0.7 | 40.8 / 40.4 | 101.4 / 101.1 |
+| Received per keystroke, bytes | 107 / 116 | 104 / 112 | 107 / 105 |
+| Sent per keystroke, bytes | 150 / 175 | 147 / 175 | 150 / 172 |
+| Ctrl+C during a flood, ms | 12 / 6 | 45 / 249 | 109 / 2,440 |
+| Print a long log, ms | 25 / 19 | 64 / 280 | 126 / 2,389 |
+| Received for a full-screen program, KiB | 59 / 147 | 59 / 147 | 59 / 147 |
+| Server CPU, full-screen program for 2 s, ms | 42 / 4 | 39 / 4 | 38 / 6 |
+| Server CPU, flood for 2 s, ms | 1,335 / 1,426 | 1,390 / 139 | 1,579 / 71 |
+| Server private memory, MiB | 11.7 / 4.4 | 11.7 / 5.4 | 11.7 / 5.7 |
+
+Byte counts include TCP/IP headers and acknowledgements. Connecting to gmux
+attaches to a running pane, while the SSH time includes starting its client and a
+remote shell. Echo takes one round trip in either system. SSH forwards every byte
+for the local terminal to interpret, while gmux emulates the terminal on the
+server and sends its screen. That accounts for its higher server CPU and memory,
+which also holds scrollback. A slow link holds back a flood over SSH, but gmux
+keeps reading it. The benchmark's SSH client does not emulate or draw output, so
+its client CPU excludes work that a real terminal performs. CPU times vary with
+other load on the machine.
+
+On a LAN, SSH echoes slightly sooner, and shows the prompt after Ctrl+C or a short
+log several milliseconds sooner, because gmux emulates output and paces frames to
+the display. Encryption is not comparable: gmux relies on a private network or
+tunnel.
+
+The table covers text. Image pixels share the same stream compression, whose cost
+depends on their content. For 32 KiB image chunks on one core, flat interface
+colors encode at about 1,100 MB/s to 1% of their size. Photo-like and random
+pixels are mostly stored, at about 400 MB/s. Compressing the photo-like fixture
+would save 30%, but at about 50 MB/s, below the rate of a 1 Gbit/s link.
+
+Compare revisions with the same client example built for each protocol version.
+Use `--profiles` and `--systems` to run a subset.
 
 ## Direct remote transport dispatch
 

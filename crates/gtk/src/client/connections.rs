@@ -763,11 +763,10 @@ impl Connections {
             for id in panes {
                 let pane = PaneRef { daemon, id };
                 self.attached.remove(&pane);
-                updates
-                    .entry(pane)
-                    .or_insert_with(SessionUpdate::default)
-                    .error
-                    .get_or_insert_with(|| format!("Connection to {name} lost"));
+                let errors = &mut updates.entry(pane).or_default().errors;
+                if errors.is_empty() {
+                    errors.push(format!("Connection to {name} lost"));
+                }
             }
         }
         updates

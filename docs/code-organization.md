@@ -39,7 +39,8 @@ Stream replies use `transport::Packet`, whose variants carry pane updates,
 image chunks, execution snapshots, Git metadata, and clipboard events.
 `PaneHeader` holds fields that can change together in a pane update, including
 Find state and selection. `transport/record.rs` selects the payload from framing
-before deserialization and audits JSON allocation bounds. `transport/memory.rs`
+before deserialization and audits JSON allocation bounds.
+`transport/cell_runs.rs` encodes and incrementally decodes cells. `transport/memory.rs`
 charges retained capacities for each variant. The client reserves decode credit
 before parsing and keeps it with worker closures through cancellation. Daemon
 output admission encodes these same variants within the existing queue limits.
@@ -204,7 +205,8 @@ TCP connections. The client uses async socket I/O and deadlines; the daemon uses
 and stream channels. Short-lived workers authenticate and validate Attach with
 absolute deadlines. A bounded, wakeable dispatch queue transfers the socket,
 typed Attach, and any read-ahead bytes to the existing frontend owner loop.
-`src/daemon/connection.rs` provides Unix/TCP socket I/O for the same frontend
+`src/daemon/connection.rs` provides Unix/TCP socket I/O, including TCP stream
+compression from `crates/protocol/src/compression.rs`, for the same frontend
 parser, output budget, viewport encoder, and fair work queues.
 
 `src/daemon/network/control.rs` runs one nonblocking control reactor per enabled

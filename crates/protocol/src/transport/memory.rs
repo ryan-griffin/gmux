@@ -27,6 +27,7 @@ impl Packet {
             Self::WindowResize(_) | Self::ImageOffer(_) | Self::ImageDiscard(_) => {
                 return size_of::<Self>();
             }
+            Self::PaneError(error) => return size_of::<Self>() + error.error.capacity(),
             Self::PaneNotifications(notifications) => {
                 return size_of::<Self>()
                     + notifications.messages.capacity() * size_of::<Notification>()

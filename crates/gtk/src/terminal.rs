@@ -653,7 +653,7 @@ impl Terminal {
                     session.progress(),
                 ));
         }
-        if let Some(error) = &update.error {
+        for error in &update.errors {
             self.report_error("Terminal operation failed", error);
         }
         if update.changed {

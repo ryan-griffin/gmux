@@ -1,11 +1,15 @@
 //! Admission metadata is checked before allocating the JSON header or payload.
-use super::{CELL_PREFIX_BYTES, MAX_PACKET, Packet, PaneHeader, PaneUpdate};
+use super::{MAX_PACKET, Packet, PaneHeader, PaneUpdate};
 
 pub const RECORD_PREFIX_BYTES: usize = 20;
 pub(super) const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
 const STANDARD_DECODE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_IMAGE_DECODE_BYTES: usize = crate::graphics::MAX_PIXEL_BYTES + 4 * 1024 * 1024;
 pub const MAX_DECODE_BYTES: usize = 96 * 1024 * 1024;
+/// The largest viewport plus supplemental history. Runs can encode many cells
+/// in a few bytes, so framing bounds the count independently of payload size.
+const MAX_RECORD_CELLS: usize =
+    crate::viewport::MAX_CELLS + super::MAX_CACHE_BYTES / super::MAX_CELL_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -21,13 +25,14 @@ pub enum RecordKind {
     ImageOffer = 9,
     PaneNotifications = 10,
     ImageDiscard = 11,
+    PaneError = 12,
 }
 impl RecordKind {
     pub(super) fn header_limit(self) -> usize {
         match self {
             Self::Clipboard | Self::ClipboardRead => crate::clipboard::MAX_HEADER_BYTES,
             Self::WindowResize | Self::ImageOffer | Self::ImageDiscard => 256,
-            Self::Pane | Self::Execution | Self::Git => MAX_HEADER_BYTES,
+            Self::Pane | Self::Execution | Self::Git | Self::PaneError => MAX_HEADER_BYTES,
             Self::ImageStart => 256 * 1024,
             Self::PaneNotifications => {
                 6 * super::MAX_NOTIFICATION_BYTES + 32 * super::MAX_NOTIFICATIONS + 64
@@ -87,6 +92,7 @@ impl Record {
             9 => RecordKind::ImageOffer,
             10 => RecordKind::PaneNotifications,
             11 => RecordKind::ImageDiscard,
+            12 => RecordKind::PaneError,
             _ => anyhow::bail!("Unknown record kind"),
         };
         Self::new(values[0], values[1], kind, values[3], values[4])
@@ -128,7 +134,7 @@ impl Record {
             "Invalid JSON decode allowance"
         );
         anyhow::ensure!(
-            self.cells <= self.payload_size() / CELL_PREFIX_BYTES,
+            self.cells <= MAX_RECORD_CELLS && (self.cells == 0 || self.payload_size() != 0),
             "Invalid record cell count"
         );
         match self.kind {
@@ -143,6 +149,7 @@ impl Record {
             | RecordKind::ImageOffer
             | RecordKind::ImageDiscard
             | RecordKind::PaneNotifications
+            | RecordKind::PaneError
             | RecordKind::WindowResize => anyhow::ensure!(
                 self.cells == 0 && self.payload_size() == 0,
                 "Unexpected binary payload"
@@ -180,11 +187,12 @@ impl Record {
         self.size - (RECORD_PREFIX_BYTES - 4) - self.header
     }
     /// Includes JSON input and scratch, all typed header allocations, exact cell
-    /// vector storage, overflow text and Arc headers, and queue transfer overhead.
+    /// vector storage, overflow text with Arc headers and allocation rounding, and
+    /// queue transfer overhead.
     pub fn decode_bytes(self) -> usize {
         self.json
             + self.payload_size()
-            + self.cells * (size_of::<crate::Cell>() + 2 * size_of::<usize>())
+            + self.cells * (size_of::<crate::Cell>() + 3 * size_of::<usize>())
     }
     /// Decode event metadata using the framed kind. Pane cells remain empty
     /// until read_body; clipboard buffers are allocated only after descriptors
@@ -257,6 +265,7 @@ impl Record {
                 notifications.validate()?;
                 Packet::PaneNotifications(notifications)
             }
+            RecordKind::PaneError => Packet::PaneError(super::PaneError::deserialize(&mut de)?),
             RecordKind::ImageChunk => unreachable!(),
         };
         de.end()?;

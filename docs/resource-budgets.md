@@ -24,8 +24,8 @@ socket write. Input cannot bypass an earlier paste on the same stream.
 Stream records start with five little-endian u32 values: the remaining
 wire length, JSON header length, record kind, JSON decode allowance, and cell
 count. Kinds distinguish pane updates, execution snapshots, Git metadata, clipboard
-writes/clears, clipboard reads, window resize requests, image offers, image
-starts, and image chunks.
+writes/clears, clipboard reads, window resize requests, notifications, pane
+errors, and image offers, starts, chunks, and discards.
 A four-byte zero remains a heartbeat acknowledgement and needs no reservation.
 Readers validate the fixed framing before allocating the header. JSON headers
 are limited to 16 MiB, image start headers to 256 KiB, clipboard headers to
@@ -35,7 +35,7 @@ viewports with text and search highlights. Image start records have up to
 36 MiB, including pixel capacity. Other records have up to 64 MiB.
 
 Admission charges each record for its validated JSON allowance, cell vector,
-overflow text and Arc counters, binary clipboard and image payloads, and queue transfer
+overflow text with Arc counters and allocation rounding, binary clipboard and image payloads, and queue transfer
 storage. Encoded length alone does not bound decoded storage. Before typed JSON
 parsing, an allocation-free scan checks a conservative bound for the current
 stream payload schemas. It charges encoded strings, escape scratch, typed
@@ -46,7 +46,9 @@ Clipboard-read envelopes also decode directly into typed fields. Unknown
 cross-kind fields are rejected. The clipboard deserializer checks descriptor
 lengths against the framed payload before allocating binary buffers, without a
 separate JSON traversal.
-Cell counts must match validated viewport rows before cell allocation. Changes
+Cell counts must match validated viewport rows before cell allocation. Runs can
+describe many cells in a few bytes, so framing also limits records to the
+largest viewport plus the supplemental history limit. Changes
 to payload types must preserve or revise the allocation-bound audit in
 `crates/protocol/src/transport/record.rs`.
 
@@ -58,14 +60,18 @@ record admission. Exhausting the small pool still backpressures small readers.
 The reservation keeps its original pool when it shrinks, so transferring a bulk
 record to a queue never consumes small-record headroom.
 
+The execution state that starts a TCP session uses the same pools. Clients reject
+any other first record before allocating its header.
+
 A stream has at most one record decoding or awaiting local admission beyond its
 queued packets. Headers larger than 8 KiB and clipboard records needing more
 than 64 KiB of decode credit parse on the existing application worker pool, with
-at most four workers across the process. Large packet storage accounting and clipboard content validation also use that pool. Waiting workers
-retain decode credit. Ordinary small headers parse directly. Cell decoding reads
-incrementally from the socket buffer, yielding at most every 8 KiB, without
-buffering or copying the complete binary record. Each stream awaits its own
-decode and enqueue before starting another record.
+at most four workers across the process. Large packet storage accounting and
+clipboard content validation also use that pool. Waiting workers retain decode
+credit. Ordinary small headers parse directly. Cell decoding reads incrementally
+from the socket buffer, yielding at most every 8 KiB, without buffering or
+copying the complete binary record. Each stream awaits its own decode and
+enqueue before starting another record.
 
 After decoding, the reservation shrinks to retained capacity and transfers to
 the queue without acquiring shared storage again. The UI keeps it until it
@@ -116,16 +122,17 @@ synchronous eviction completes.
 
 These allowances are not an RSS cap. They exclude allocator bookkeeping and
 retained allocator arenas, queue bookkeeping, each socket reader's 8 KiB buffer,
-canonical per-view viewport/state snapshots, UI-owned clipboard contents, and kernel socket buffers. Decode credit covers JSON input
-and scratch while a record is processing. An admitted record has a 30 second
-decode/read deadline, plus time for image payloads at 128 KiB/s. Waiting for
-admission or queue space suspends the reader;
-writers and heartbeats continue independently. Deadlines can cancel a worker's
-caller but do not interrupt a running parse. The bound limits that parse's input,
-nesting, and storage. Admission limits are conservative and can reject records
-whose eventual retained storage would fit. Small-pool saturation and per-stream
-ordering can still delay updates. These limits do not guarantee latency against
-unlimited connections or CPU saturation.
+TCP compression state and buffers, canonical per-view viewport/state snapshots,
+UI-owned clipboard contents, and kernel socket buffers. Decode credit covers
+JSON input and scratch while a record is processing. An admitted record has a 30
+second decode/read deadline, plus time for image payloads at 128 KiB/s. Waiting
+for admission or queue space suspends the reader; writers and heartbeats
+continue independently. Deadlines can cancel a worker's caller but do not
+interrupt a running parse. The bound limits that parse's input, nesting, and
+storage. Admission limits are conservative and can reject records whose eventual
+retained storage would fit. Small-pool saturation and per-stream ordering can
+still delay updates. These limits do not guarantee latency against unlimited
+connections or CPU saturation.
 
 GTK rendering scenes, glyph caches, terminal history, and daemon allocations also
 sit outside these client allowances. Each daemon applies its own limits below.
@@ -166,6 +173,24 @@ an accepted packet to admit a later reply. Partial writes, viewport
 deltas, clipboard offers, clipboard clears, and heartbeat replies keep their
 stream order until disconnection. Clipboard reads from disconnected recipients
 are cancelled by the daemon's existing clipboard maintenance.
+
+The daemon builds a viewport frame only after the stream's previous records reach
+the socket. Image pixels do not hold frames back. A slow or stopped reader
+therefore holds at most one unsent frame, and its next frame carries the latest
+state. Ordered events, such as notifications and clipboard offers, still
+accumulate and can exhaust the output allowance. A TCP peer that accepts no data
+for 30 seconds is disconnected by its liveness timeout; a stopped local reader
+stays connected.
+
+Each TCP stream keeps compression state for both directions, about 450 KiB per
+connection in the daemon. This is outside the output allowance. Clients keep the
+same codec state for each TCP stream. Decoders write into bounded buffers, so
+highly compressed input cannot expand without limit. Each input turn reads at
+most 16 KiB of compressed data, even if it decodes to nothing. Compression runs
+on the daemon's owner thread, bounded by each stream's 64 KiB output turn. Large
+pixel writes that do not shrink by half are stored uncompressed, with one in 16
+retried. TCP streams also limit unsent data in the kernel to about 16 KiB, so
+stale frames do not queue there on slow links.
 
 After decoding or rejecting a command, each frontend reuses up to 128 KiB of
 command buffer capacity. Each pane retains up to 64 KiB per drained buffer

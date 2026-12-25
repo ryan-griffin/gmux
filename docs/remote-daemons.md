@@ -38,6 +38,11 @@ whitespace, optionally followed by a newline. Configuration stores file paths,
 never token contents. Token files must be regular files; symlinks to regular files
 are accepted.
 
+Terminal streams are compressed in both directions. When output arrives faster
+than the connection can carry it, Gmux skips to the latest screen instead of
+sending every intermediate one, so Ctrl+C and other input stay responsive.
+The skipped output remains in scrollback, within its limit.
+
 `gmux serve` runs in the foreground. Add `--background` to detach it and return
 once it is ready:
 
@@ -217,10 +222,11 @@ control requests and reply writes have five-second deadlines; idle authenticated
 connections have no application idle timeout. Control completions have a bounded
 twenty-second server wait, while client helpers retain their shorter end-to-end
 deadline. Streams retain TCP keepalive and user-timeout settings. On write
-half-close, the daemon processes complete buffered commands and drains accepted
-replies before closing, bounded by five seconds for stream output. Revocation
-cancels setup, queued handoffs, and commands that have not started. A command
-already executing or saving completes its effects even if its client disconnects.
+half-close, the daemon processes complete buffered commands, drains accepted
+replies, and sends one last frame with any remaining results before closing,
+bounded by five seconds for stream output. Revocation cancels setup, queued
+handoffs, and commands that have not started. A command already executing or
+saving completes its effects even if its client disconnects.
 
 See [daemon API](daemon-api.md) for protocol details and
 [client library](code-organization.md#client-library) for Rust integration.

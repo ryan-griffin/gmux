@@ -4,13 +4,29 @@ use std::{io::Read, os::fd::AsRawFd};
 /// Detect broken paths even on idle terminal streams, without userspace timers.
 /// TCP_USER_TIMEOUT also bounds unacknowledged writes and zero-window stalls.
 pub fn configure_liveness(stream: &impl AsRawFd) -> std::io::Result<()> {
-    for (level, option, value) in [
-        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1i32),
-        (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 15),
-        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 5),
-        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3),
-        (libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, 30_000),
-    ] {
+    set_options(
+        stream,
+        &[
+            (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+            (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 15),
+            (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 5),
+            (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3),
+            (libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, 30_000),
+        ],
+    )
+}
+
+/// Keep output that the connection cannot send yet in userspace, where newer
+/// terminal state can replace it. Data in flight is unaffected.
+pub fn limit_unsent_output(stream: &impl AsRawFd) -> std::io::Result<()> {
+    set_options(
+        stream,
+        &[(libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, 16 * 1024)],
+    )
+}
+
+fn set_options(stream: &impl AsRawFd, options: &[(i32, i32, i32)]) -> std::io::Result<()> {
+    for &(level, option, value) in options {
         let result = unsafe {
             libc::setsockopt(
                 stream.as_raw_fd(),
