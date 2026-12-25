@@ -67,6 +67,17 @@ pub(super) struct Broker {
     cooldown: HashMap<u64, Instant>,
     rates: HashMap<u64, (f64, Instant)>,
 }
+impl Broker {
+    /// The pane's read, if this frontend still owes it data.
+    fn active_read(&mut self, pane: u64, frontend: u64, id: u64) -> Option<&mut Pending> {
+        self.pending.get_mut(&pane).filter(|read| {
+            read.frontend == frontend
+                && read.request.id == id
+                && !read.responding
+                && read.deadline > Instant::now()
+        })
+    }
+}
 
 impl Frontend {
     fn queue_read(&mut self, pane: u64, event: ReadEvent) -> anyhow::Result<()> {
@@ -307,7 +318,7 @@ impl Daemon {
                     && p.epoch == epoch
                     && epoch == frontend.clipboard_epochs[p.destination as usize]
             })
-            .ok_or_else(|| anyhow::anyhow!("Expired desktop paste"))?;
+            .context("Expired desktop paste")?;
         anyhow::ensure!(
             frontend.is_visible(pane) && text.len() <= clipboard::MAX_READ_BYTES,
             "Invalid desktop paste"
@@ -451,31 +462,13 @@ impl Daemon {
                 }
             }
             StreamCommand::ClipboardReadResult { result } => {
-                let Some(p) = self.clipboard.pending.get(&pane) else {
+                let Some(p) = self.clipboard.active_read(pane, frontend_id, result.id) else {
                     return Ok(true);
                 };
-                if p.frontend != frontend_id
-                    || p.request.id != result.id
-                    || p.responding
-                    || p.deadline <= Instant::now()
-                {
-                    return Ok(true);
-                }
+                anyhow::ensure!(p.result.is_none(), "Stale clipboard result");
                 let total = result.byte_len()?;
                 let used: usize = self.clipboard.pending.values().map(|p| p.reserved).sum();
-                let p = self
-                    .clipboard
-                    .pending
-                    .get_mut(&pane)
-                    .ok_or_else(|| anyhow::anyhow!("Expired clipboard read"))?;
-                anyhow::ensure!(
-                    p.frontend == frontend_id
-                        && p.request.id == result.id
-                        && p.result.is_none()
-                        && !p.responding
-                        && p.deadline > Instant::now(),
-                    "Stale clipboard result"
-                );
+                let p = &self.clipboard.pending[&pane];
                 anyhow::ensure!(
                     result
                         .contents
@@ -523,20 +516,10 @@ impl Daemon {
                     *size == bytes.len() && *size <= clipboard::READ_CHUNK,
                     "Invalid clipboard chunk"
                 );
-                let Some(p) = self.clipboard.pending.get_mut(&pane) else {
+                let Some(p) = self.clipboard.active_read(pane, frontend_id, *id) else {
                     return Ok(true);
                 };
-                if p.frontend != frontend_id
-                    || p.request.id != *id
-                    || p.responding
-                    || p.deadline <= Instant::now()
-                {
-                    return Ok(true);
-                }
-                let result = p
-                    .result
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("Missing clipboard descriptors"))?;
+                let result = p.result.as_ref().context("Missing clipboard descriptors")?;
                 anyhow::ensure!(
                     p.data.len() + size <= result.byte_len()?,
                     "Excess clipboard data"
@@ -544,20 +527,10 @@ impl Daemon {
                 p.data.extend_from_slice(bytes);
             }
             StreamCommand::ClipboardReadEnd { id } => {
-                let Some(p) = self.clipboard.pending.get_mut(&pane) else {
+                let Some(p) = self.clipboard.active_read(pane, frontend_id, *id) else {
                     return Ok(true);
                 };
-                if p.frontend != frontend_id
-                    || p.request.id != *id
-                    || p.responding
-                    || p.deadline <= Instant::now()
-                {
-                    return Ok(true);
-                }
-                let result = p
-                    .result
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("Missing clipboard descriptors"))?;
+                let result = p.result.as_ref().context("Missing clipboard descriptors")?;
                 anyhow::ensure!(
                     p.data.len() == result.byte_len()?,
                     "Incomplete clipboard data"

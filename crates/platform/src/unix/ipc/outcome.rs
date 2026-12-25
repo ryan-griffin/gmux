@@ -1,3 +1,4 @@
+use anyhow::Context as _;
 use gmux_protocol::model::DaemonId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -44,7 +45,7 @@ pub fn parse_receipt(line: &[u8]) -> anyhow::Result<Option<CommittedCreation>> {
     };
     let created = created
         .strip_suffix(b"}\n")
-        .ok_or_else(|| anyhow::anyhow!("Invalid creation receipt"))?;
+        .context("Invalid creation receipt")?;
     Ok(Some(serde_json::from_slice(created)?))
 }
 

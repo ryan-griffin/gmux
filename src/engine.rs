@@ -1,4 +1,5 @@
 use crate::scrollback::MAX_PANE_BYTES;
+use anyhow::Context as _;
 use gmux_protocol::{
     glyphs::Glyphs,
     model::CursorStyle,
@@ -840,7 +841,7 @@ impl Engine {
         let raw = NonNull::new(unsafe {
             gmux_engine_view_new(self.raw.as_ptr(), resources.raw.as_ptr())
         })
-        .ok_or_else(|| anyhow::anyhow!("Terminal view admission limit reached"))?;
+        .context("Terminal view admission limit reached")?;
         let graphics = Rc::new(std::cell::RefCell::new(graphics::Snapshot::new(
             resources.graphics_hold.clone(),
         )));
@@ -1023,8 +1024,7 @@ impl Engine {
         events: Box<Events>,
         size: (u16, u16),
     ) -> anyhow::Result<Self> {
-        let raw = NonNull::new(raw)
-            .ok_or_else(|| anyhow::anyhow!("Could not initialize libghostty-vt"))?;
+        let raw = NonNull::new(raw).context("Could not initialize libghostty-vt")?;
         unsafe {
             gmux_engine_read_callback(raw.as_ptr(), Some(clipboard_read));
             gmux_engine_glyph_hold_callback(raw.as_ptr(), Some(glyph_hold));
@@ -1246,8 +1246,7 @@ impl Engine {
             .end
             .checked_sub(range.start)
             .filter(|count| *count <= gmux_protocol::transport::cache_row_limit(cols) as u64)
-            .ok_or_else(|| anyhow::anyhow!("Invalid scrollback cache range"))?
-            as usize;
+            .context("Invalid scrollback cache range")? as usize;
         anyhow::ensure!(
             range.end <= self.frame.scrollback.total,
             "Invalid scrollback cache range"
@@ -1509,7 +1508,7 @@ impl Engine {
     }
     pub fn paste(&mut self, text: &str) -> anyhow::Result<Vec<u8>> {
         self.encode_paste(text, true)?
-            .ok_or_else(|| anyhow::anyhow!("Ghostty rejected approved paste"))
+            .context("Ghostty rejected approved paste")
     }
     pub(crate) fn encode_paste(
         &mut self,

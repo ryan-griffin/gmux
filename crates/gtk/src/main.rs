@@ -17,6 +17,7 @@ mod terminal;
 mod terminal_canvas;
 
 use crate::client::control::PublicRequest;
+use anyhow::Context as _;
 type LayoutCommand = crate::client::control::Command<u64, u64>;
 use crate::client::model;
 use clap::{Parser, Subcommand, parser::ValueSource};
@@ -165,14 +166,14 @@ fn workspace_directories(
             parts
                 .next()
                 .filter(|path| !path.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("Expected CONNECTION=PATH"))?,
+                .context("Expected CONNECTION=PATH")?,
         );
         let connection = choices
             .iter()
             .find(|connection| {
                 connection["name"] == name || (name == "local" && connection["local"] == true)
             })
-            .ok_or_else(|| anyhow::anyhow!("Connection {name} is not configured"))?;
+            .with_context(|| format!("Connection {name} is not configured"))?;
         directories.insert(
             serde_json::from_value(connection["daemon"].clone())?,
             if connection["local"] == true {

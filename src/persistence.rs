@@ -1,12 +1,8 @@
 //! Ordered disk writes outside the daemon's PTY owner thread.
 use crate::scrollback::{Checkpoint, Refresh};
-use gmux_platform::unix::storage;
-use std::{
-    cell::Cell,
-    collections::VecDeque,
-    sync::{Arc, Condvar, Mutex, mpsc},
-    thread::JoinHandle,
-};
+use anyhow::Context as _;
+use gmux_platform::unix::{ipc::Wake, storage, worker};
+use std::{cell::Cell, collections::VecDeque};
 
 mod execution;
 mod ids;
@@ -50,99 +46,57 @@ struct Job {
     save: Save,
     mode: SaveMode,
 }
-#[derive(Default)]
-struct Jobs {
-    queue: VecDeque<Job>,
-    closed: bool,
-}
 pub(crate) struct Worker {
-    jobs: Arc<(Mutex<Jobs>, Condvar)>,
-    completed: mpsc::Receiver<(u64, SaveResult)>,
+    jobs: worker::Worker<VecDeque<Job>, (u64, SaveResult)>,
     next: Cell<u64>,
-    thread: Option<JoinHandle<()>>,
 }
 impl Worker {
-    pub(crate) fn new(wake: gmux_platform::unix::ipc::Wake) -> Self {
+    pub(crate) fn new(wake: Wake) -> Self {
         Self::with_save(wake, Save::write)
     }
     pub(crate) fn with_save(
-        wake: gmux_platform::unix::ipc::Wake,
+        wake: Wake,
         save: impl Fn(Save) -> anyhow::Result<Option<String>> + Send + 'static,
     ) -> Self {
-        let jobs = Arc::new((Mutex::new(Jobs::default()), Condvar::new()));
-        let worker = jobs.clone();
-        let (sender, completed) = mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            loop {
-                let job = {
-                    let (lock, ready) = &*worker;
-                    let mut jobs = lock.lock().unwrap();
-                    while jobs.queue.is_empty() && !jobs.closed {
-                        jobs = ready.wait(jobs).unwrap();
-                    }
-                    let Some(job) = jobs.queue.pop_front() else {
-                        break;
-                    };
-                    job
-                };
-                let result = save(job.save).map_err(|error| error.to_string());
-                if sender.send((job.id, result)).is_err() {
-                    break;
-                }
-                wake.notify();
-            }
-        });
+        let run = move |job: Job| {
+            let result = save(job.save).map_err(|error| error.to_string());
+            Some((job.id, result))
+        };
         Self {
-            jobs,
-            completed,
+            jobs: worker::Worker::new(wake, VecDeque::pop_front, run),
             next: Cell::new(1),
-            thread: Some(thread),
         }
     }
     pub(crate) fn submit(&self, save: Save, mode: SaveMode) -> anyhow::Result<u64> {
-        let (lock, ready) = &*self.jobs;
-        let mut jobs = lock.lock().unwrap();
-        anyhow::ensure!(!jobs.closed, "Persistence worker is closed");
-        if mode == SaveMode::Automatic
-            && let Some(last) = jobs.queue.back_mut()
-            && last.mode == SaveMode::Automatic
-            && std::mem::discriminant(&last.save) == std::mem::discriminant(&save)
-        {
-            last.save = save;
-            return Ok(last.id);
-        }
-        anyhow::ensure!(jobs.queue.len() < 32, "Persistence queue is full");
-        let id = self.next.get();
-        self.next.set(
-            id.checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("No save IDs remain"))?,
-        );
-        jobs.queue.push_back(Job { id, save, mode });
-        ready.notify_one();
-        Ok(id)
+        self.jobs.submit(|queue| {
+            if mode == SaveMode::Automatic
+                && let Some(last) = queue.back_mut()
+                && last.mode == SaveMode::Automatic
+                && std::mem::discriminant(&last.save) == std::mem::discriminant(&save)
+            {
+                last.save = save;
+                return Ok(last.id);
+            }
+            anyhow::ensure!(queue.len() < 32, "Persistence queue is full");
+            let id = self.next.get();
+            self.next
+                .set(id.checked_add(1).context("No save IDs remain")?);
+            queue.push_back(Job { id, save, mode });
+            Ok(id)
+        })
     }
     pub(crate) fn results(&self) -> impl Iterator<Item = (u64, SaveResult)> + '_ {
-        self.completed.try_iter()
+        self.jobs.results.try_iter()
     }
     pub(crate) fn finish(&mut self) {
-        let (lock, ready) = &*self.jobs;
-        lock.lock().unwrap().closed = true;
-        ready.notify_one();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.finish();
+        self.jobs.finish();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::{sync::mpsc, time::Duration};
 
     #[test]
     fn saved_execution_preserves_disk_fields_and_projects_only_client_topology() {

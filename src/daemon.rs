@@ -184,27 +184,21 @@ impl Daemon {
                 .sync(wanted);
         }
     }
-    fn new(kitty_media: Option<crate::engine::kitty_media::Loader>) -> anyhow::Result<Self> {
-        let limits =
-            storage::load::<gmux_protocol::retention::ScrollbackLimits>("daemon-settings.json")?
-                .resolve()?;
-        let (saved, max_restored_id) = load_execution()?;
-        let ids = IdAllocator::open(max_restored_id)?;
-        let id = ids.daemon_id();
-        let mut daemon = Self {
+    fn with_ids(ids: IdAllocator) -> Self {
+        Self {
+            clipboard: Default::default(),
             sessions: HashMap::new(),
             reapers: Default::default(),
-            kitty_media,
+            kitty_media: None,
             graphics_budget: Default::default(),
-            limits,
-            id,
+            limits: Default::default(),
+            id: ids.daemon_id(),
             ids,
             remote_access: Default::default(),
-            state: SavedExecution::default(),
+            state: Default::default(),
             frontends: HashMap::new(),
             output_budget: Default::default(),
             view_resources: Default::default(),
-            clipboard: Default::default(),
             next_frontend: 0,
             focus_serial: 0,
             update_cursor: 0,
@@ -225,6 +219,18 @@ impl Daemon {
             checkpointed: false,
             git: None,
             git_dirty: false,
+        }
+    }
+    fn new(kitty_media: Option<crate::engine::kitty_media::Loader>) -> anyhow::Result<Self> {
+        let limits =
+            storage::load::<gmux_protocol::retention::ScrollbackLimits>("daemon-settings.json")?
+                .resolve()?;
+        let (saved, max_restored_id) = load_execution()?;
+        let ids = IdAllocator::open(max_restored_id)?;
+        let mut daemon = Self {
+            kitty_media,
+            limits,
+            ..Self::with_ids(ids)
         };
         let mut checkpoint_bytes = 0;
         let mut checkpoint_panes = 0;
@@ -312,7 +318,7 @@ impl Daemon {
     fn resolve_pane(&self, pane: Option<u64>) -> anyhow::Result<u64> {
         let id = pane
             .or_else(|| (self.sessions.len() == 1).then(|| *self.sessions.keys().next().unwrap()))
-            .ok_or_else(|| anyhow::anyhow!("Specify a pane when more than one terminal exists"))?;
+            .context("Specify a pane when more than one terminal exists")?;
         anyhow::ensure!(self.sessions.contains_key(&id), "Pane {id} does not exist");
         Ok(id)
     }
@@ -429,41 +435,7 @@ impl Daemon {
 impl Daemon {
     fn empty_for_test() -> Self {
         let id = gmux_platform::unix::identity::daemon_id().unwrap();
-        Self {
-            clipboard: Default::default(),
-            sessions: HashMap::new(),
-            reapers: Default::default(),
-            kitty_media: None,
-            graphics_budget: Default::default(),
-            limits: Default::default(),
-            id,
-            ids: IdAllocator::for_test(id, 0, 64),
-            remote_access: Default::default(),
-            state: Default::default(),
-            frontends: HashMap::new(),
-            output_budget: Default::default(),
-            view_resources: Default::default(),
-            next_frontend: 0,
-            focus_serial: 0,
-            update_cursor: 0,
-            flush_cursor: 0,
-            revision: 0,
-            changed: HashSet::new(),
-            metadata_changed: HashSet::new(),
-            acknowledged_exits: Vec::new(),
-            password_poll: None,
-            notifications: HashMap::new(),
-            errors: PaneErrors::default(),
-            unread: HashMap::new(),
-            alert_sequence: 0,
-            quitting: false,
-            snapshots: 0,
-            sent_rows: 0,
-            started: Instant::now(),
-            checkpointed: false,
-            git: None,
-            git_dirty: false,
-        }
+        Self::with_ids(IdAllocator::for_test(id, 0, 64))
     }
 }
 
@@ -517,13 +489,7 @@ mod tests {
                     directory: PathBuf::from("/tmp"),
                     title: "shell".into(),
                     size: (512, 256),
-                    exited: false,
-                    unread_sequence: 1,
-                    busy: false,
-                    command: Default::default(),
-                    progress: Default::default(),
-                    program_status: None,
-                    modes: [false; 3],
+                    ..Default::default()
                 },
                 frame: Some(Frame {
                     cols: 512,
@@ -601,13 +567,7 @@ mod tests {
                         directory: PathBuf::from("/tmp"),
                         title: "shell".into(),
                         size: (80, 24),
-                        exited: false,
-                        unread_sequence: 0,
-                        busy: false,
-                        command: Default::default(),
-                        progress: Default::default(),
-                        program_status: None,
-                        modes: [false; 3],
+                        ..Default::default()
                     },
                     frame: Some(Frame {
                         cols: 80,

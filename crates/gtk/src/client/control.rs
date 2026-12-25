@@ -2,6 +2,7 @@
 use crate::client::model::{
     DaemonId, PaneRef, Session, TabRef, WorkspaceCatalog, workspace_directories,
 };
+use anyhow::Context as _;
 use gmux_protocol::directory;
 pub type PaneRequest = gmux_protocol::control::PaneRequest<PaneRef>;
 pub type TabCommand = gmux_protocol::control::TabCommand<PaneRef, TabRef>;
@@ -185,7 +186,7 @@ impl Request {
     pub fn decode(mut value: serde_json::Value) -> anyhow::Result<Self> {
         let method = value["method"]
             .as_str()
-            .ok_or_else(|| anyhow::anyhow!("Request requires a method"))?;
+            .context("Request requires a method")?;
         Ok(if Command::<u64, u64>::supports(method) {
             if let Some(fields) = value.as_object_mut() {
                 fields.remove("window");

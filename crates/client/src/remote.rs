@@ -1,5 +1,6 @@
 //! Frontend handles contain cached viewports; terminal engines live in the daemon.
 use crate::{incoming, ipc, runtime};
+use anyhow::Context as _;
 use gmux_protocol::{
     control::InternalRequest,
     model::{CursorStyle, ExecutionSnapshot},
@@ -510,9 +511,7 @@ async fn read_packets(
         .await?;
         let record = transport::Record::decode(framing)?;
         if let Some(bytes) = record.image_chunk_size() {
-            let staged_transfer = staged
-                .as_mut()
-                .ok_or_else(|| anyhow::anyhow!("Unexpected image chunk"))?;
+            let staged_transfer = staged.as_mut().context("Unexpected image chunk")?;
             runtime::deadline(deadline, staged_transfer.read_chunk(&mut reader, bytes)).await?;
             chunks_received += 1;
             sender.finish_image_chunk(chunks_received);
@@ -535,7 +534,7 @@ async fn read_packets(
             Ok(if streaming {
                 offer
                     .take()
-                    .ok_or_else(|| anyhow::anyhow!("Missing terminal image offer"))?
+                    .context("Missing terminal image offer")?
                     .take(bytes)?
             } else {
                 sender.reserve_decode(bytes).await?
@@ -605,9 +604,7 @@ async fn read_packets(
                     .as_ref()
                     .is_some_and(|g| !g.images.is_empty()) =>
             {
-                let transfer = staged
-                    .take()
-                    .ok_or_else(|| anyhow::anyhow!("Missing terminal image transfer"))?;
+                let transfer = staged.take().context("Missing terminal image transfer")?;
                 Some(transfer.finish(update)?)
             }
             _ => None,
@@ -677,14 +674,6 @@ impl SessionManager {
     /// Connect to an existing daemon without starting a local process or reading
     /// its execution files. Remote tunnels can supply their own endpoint.
     pub fn connect_at(
-        endpoint: ipc::Endpoint,
-        wake: gmux_platform::unix::ipc::Wake,
-    ) -> anyhow::Result<Self> {
-        Self::connect_at_with_graphics(endpoint, wake, true)
-    }
-
-    /// Connect to an existing daemon with control over image delivery.
-    pub fn connect_at_with_graphics(
         mut endpoint: ipc::Endpoint,
         wake: gmux_platform::unix::ipc::Wake,
         graphics: bool,
@@ -697,22 +686,13 @@ impl SessionManager {
         let daemon = serde_json::from_value(hello["daemon"].clone())?;
         endpoint.pin(daemon);
         let socket = endpoint.connect_stream()?;
-        Self::from_stream_with_graphics(endpoint, wake, daemon, socket, graphics)
+        Self::from_stream(endpoint, wake, daemon, socket, graphics)
     }
     pub fn endpoint(&self) -> &ipc::Endpoint {
         &self.endpoint
     }
-    pub fn from_stream(
-        endpoint: ipc::Endpoint,
-        wake: gmux_platform::unix::ipc::Wake,
-        daemon: gmux_protocol::model::DaemonId,
-        socket: impl Into<ipc::Stream>,
-    ) -> anyhow::Result<Self> {
-        Self::from_stream_with_graphics(endpoint, wake, daemon, socket, true)
-    }
-
     /// Attach a viewport consumer with or without image delivery.
-    pub fn from_stream_with_graphics(
+    pub fn from_stream(
         endpoint: ipc::Endpoint,
         wake: gmux_platform::unix::ipc::Wake,
         daemon: gmux_protocol::model::DaemonId,
@@ -1019,7 +999,7 @@ impl SessionManager {
         let meta = self
             .metadata
             .remove(&id)
-            .ok_or_else(|| anyhow::anyhow!("Missing daemon metadata for pane {id}"))?;
+            .with_context(|| format!("Missing daemon metadata for pane {id}"))?;
         let handle = Rc::new(RefCell::new(RemoteSession {
             connection: self.connection.clone(),
             git: self.git.remove(&id),
@@ -1489,21 +1469,24 @@ impl RemoteSession {
     pub fn find_state(&self) -> &gmux_protocol::search::FindState {
         self.viewport.find_state()
     }
+    fn selection_command(&self, command: impl FnOnce(u64) -> StreamCommand) -> anyhow::Result<()> {
+        let serial = self.viewport.next_selection_serial();
+        self.command(command(serial))?;
+        self.viewport.selection_enqueued(serial, true);
+        Ok(())
+    }
     pub fn select(
         &self,
         start: (u16, u32),
         end: (u16, u32),
         mode: gmux_protocol::transport::SelectionMode,
     ) -> anyhow::Result<()> {
-        let serial = self.viewport.next_selection_serial();
-        self.command(StreamCommand::Select {
+        self.selection_command(|serial| StreamCommand::Select {
             start,
             end,
             mode,
             serial,
-        })?;
-        self.viewport.selection_enqueued(serial, true);
-        Ok(())
+        })
     }
     pub fn copy(&self, formats: gmux_protocol::clipboard::Formats) -> anyhow::Result<()> {
         self.command(StreamCommand::Copy { formats })
@@ -1533,15 +1516,12 @@ impl RemoteSession {
         anchored: bool,
         copy: Option<gmux_protocol::clipboard::Formats>,
     ) -> anyhow::Result<()> {
-        let serial = self.viewport.next_selection_serial();
-        self.command(StreamCommand::SelectOutput {
+        self.selection_command(|serial| StreamCommand::SelectOutput {
             point,
             anchored,
             copy,
             serial,
-        })?;
-        self.viewport.selection_enqueued(serial, true);
-        Ok(())
+        })
     }
     pub fn prompt(&mut self, previous: bool) -> anyhow::Result<()> {
         self.send_scroll()?;
@@ -1551,10 +1531,7 @@ impl RemoteSession {
         Ok(())
     }
     pub fn select_all(&self) -> anyhow::Result<()> {
-        let serial = self.viewport.next_selection_serial();
-        self.command(StreamCommand::SelectAll { serial })?;
-        self.viewport.selection_enqueued(serial, true);
-        Ok(())
+        self.selection_command(|serial| StreamCommand::SelectAll { serial })
     }
     pub fn adjust_selection(
         &mut self,

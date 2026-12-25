@@ -4,6 +4,7 @@ use super::{
     model::*,
     request::RoutedRequest,
 };
+use anyhow::Context as _;
 use gmux_client::ipc;
 use gmux_platform::unix::{
     ipc::{CommittedCreation, RequestContext, RequestTimeout},
@@ -196,16 +197,7 @@ impl Store {
                 mut directories,
                 tab,
             } => {
-                if let Some(directory) = directory {
-                    directories.insert(
-                        local.ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Local execution is not enabled; use a connection directory"
-                            )
-                        })?,
-                        directory,
-                    );
-                }
+                add_local_directory(local, directory, &mut directories)?;
                 validate_directories(local, &mut directories)?;
                 drop_home_directories(local, &mut directories);
                 let name = state.catalog.validate_name(&name, None)?;
@@ -235,7 +227,7 @@ impl Store {
                     .workspaces
                     .iter_mut()
                     .find(|w| w.id == workspace)
-                    .ok_or_else(|| anyhow::anyhow!("Workspace no longer exists"))?;
+                    .context("Workspace no longer exists")?;
                 // Saved directories may have disappeared since. Check only the new ones.
                 let unchanged = match directories {
                     Some(_) => BTreeMap::new(),
@@ -243,16 +235,7 @@ impl Store {
                 };
                 let mut directories = directories.unwrap_or_default();
                 directories.extend(directory_updates);
-                if let Some(directory) = directory {
-                    directories.insert(
-                        local.ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Local execution is not enabled; use a connection directory"
-                            )
-                        })?,
-                        directory,
-                    );
-                }
+                add_local_directory(local, directory, &mut directories)?;
                 validate_directories(local, &mut directories)?;
                 if let Some(name) = name {
                     definition.name = name;
@@ -308,7 +291,7 @@ impl Store {
                     .workspaces
                     .iter()
                     .find(|w| w.id == id)
-                    .ok_or_else(|| anyhow::anyhow!("Workspace {id} does not exist"))
+                    .with_context(|| format!("Workspace {id} does not exist"))
             })
             .transpose()?
             .and_then(|w| w.directories.get(&destination));
@@ -449,6 +432,18 @@ fn validate_tab(tab: &DesktopTab) -> anyhow::Result<()> {
     );
     validate_layout(tab.reference, &tab.layout)
 }
+fn add_local_directory(
+    local: Option<DaemonId>,
+    directory: Option<PathBuf>,
+    directories: &mut BTreeMap<DaemonId, PathBuf>,
+) -> anyhow::Result<()> {
+    if let Some(directory) = directory {
+        let local = local.context("Local execution is not enabled; use a connection directory")?;
+        directories.insert(local, directory);
+    }
+    Ok(())
+}
+
 fn validate_directories(
     local: Option<DaemonId>,
     directories: &mut BTreeMap<DaemonId, PathBuf>,

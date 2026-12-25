@@ -4,6 +4,7 @@ use crate::persistence::{SaveMode, SaveResult};
 use gmux_platform::unix::ipc::CommittedCreation;
 use gmux_protocol::control::*;
 use gmux_protocol::directory::Directory;
+use std::path::Path;
 
 enum Cancellation {
     /// Local Unix IPC request: transitions Pending -> Started atomically before
@@ -404,6 +405,19 @@ impl Daemon {
             tabs,
         })
     }
+    fn spawn_session(&mut self, pane: u64, tab: u64, directory: &Path) -> anyhow::Result<()> {
+        let session = TerminalSession::spawn(
+            pane,
+            tab,
+            directory.to_path_buf(),
+            CursorStyle::default(),
+            &Theme::adwaita(true),
+            None,
+            self.limits,
+        )?;
+        self.insert_session(session);
+        Ok(())
+    }
     fn control(
         &mut self,
         request: ExecutionRequest,
@@ -443,16 +457,7 @@ impl Daemon {
                     AllocResult::Exhausted => anyhow::bail!("No IDs remain"),
                 };
                 let pane = tab + 1;
-                let session = TerminalSession::spawn(
-                    pane,
-                    tab,
-                    directory.clone(),
-                    CursorStyle::default(),
-                    &Theme::adwaita(true),
-                    None,
-                    self.limits,
-                )?;
-                self.insert_session(session);
+                self.spawn_session(pane, tab, &directory)?;
                 let name = name.filter(|n| !n.trim().is_empty());
                 let created_at = creation_timestamp(
                     self.state
@@ -491,7 +496,7 @@ impl Daemon {
                     .tabs
                     .iter()
                     .find(|t| t.layout.contains(target))
-                    .ok_or_else(|| anyhow::anyhow!("Pane has no tab"))?;
+                    .context("Pane has no tab")?;
                 anyhow::ensure!(
                     tab.layout.ids().len() < 24,
                     "A tab can have at most 24 panes"
@@ -510,16 +515,7 @@ impl Daemon {
                 };
                 self.sessions.get_mut(&target).unwrap().refresh_directory();
                 let directory = self.sessions[&target].directory().to_path_buf();
-                let session = TerminalSession::spawn(
-                    pane,
-                    tab_id,
-                    directory.clone(),
-                    CursorStyle::default(),
-                    &Theme::adwaita(true),
-                    None,
-                    self.limits,
-                )?;
-                self.insert_session(session);
+                self.spawn_session(pane, tab_id, &directory)?;
                 let tab = self.state.tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
                 tab.layout.split(target, pane, down);
                 tab.directories.insert(pane, directory);
@@ -544,7 +540,7 @@ impl Daemon {
                     .tabs
                     .iter()
                     .find(|t| t.id == tab)
-                    .ok_or_else(|| anyhow::anyhow!("Tab {tab} does not exist"))?
+                    .with_context(|| format!("Tab {tab} does not exist"))?
                     .layout
                     .ids();
                 for pane in panes {
@@ -562,7 +558,7 @@ impl Daemon {
                     .tabs
                     .iter_mut()
                     .find(|t| t.id == tab)
-                    .ok_or_else(|| anyhow::anyhow!("Tab {tab} does not exist"))?;
+                    .with_context(|| format!("Tab {tab} does not exist"))?;
                 tab.name = name.to_owned();
                 tab.custom_name = true;
                 return Ok(ControlStep::Done(self.execution_mutation(
@@ -575,11 +571,11 @@ impl Daemon {
                     .tabs
                     .iter_mut()
                     .find(|t| t.id == tab)
-                    .ok_or_else(|| anyhow::anyhow!("Tab {tab} does not exist"))?;
+                    .with_context(|| format!("Tab {tab} does not exist"))?;
                 let session = self
                     .sessions
                     .get_mut(&tab.layout.ids()[0])
-                    .ok_or_else(|| anyhow::anyhow!("The tab's pane has been closed"))?;
+                    .context("The tab's pane has been closed")?;
                 session.refresh_directory();
                 tab.name = session.title();
                 tab.custom_name = false;
@@ -840,6 +836,10 @@ mod tests {
         }
     }
 
+    fn idle_worker() -> Worker {
+        Worker::with_save(gmux_platform::unix::ipc::Wake::new().unwrap(), |_| Ok(None))
+    }
+
     #[test]
     fn live_revision_precedes_save_completion_and_reply_delivery() {
         let mut daemon = daemon();
@@ -883,8 +883,7 @@ mod tests {
     fn submission_failure_keeps_live_execution_but_does_not_apply_settings() {
         let mut daemon = daemon();
         let limits = daemon.limits;
-        let mut worker =
-            Worker::with_save(gmux_platform::unix::ipc::Wake::new().unwrap(), |_| Ok(None));
+        let mut worker = idle_worker();
         worker.finish();
         let (rename, reply) = request(json!({"method":"rename", "tab":1, "name":"Live"}));
         assert!(start_control(rename, &mut daemon, &worker).is_none());
@@ -951,8 +950,7 @@ mod tests {
     #[test]
     fn expired_request_is_dropped_but_started_save_completes() {
         let mut daemon = daemon();
-        let mut worker =
-            Worker::with_save(gmux_platform::unix::ipc::Wake::new().unwrap(), |_| Ok(None));
+        let mut worker = idle_worker();
 
         let (reply, rx) = mpsc::sync_channel(1);
         assert!(
@@ -995,8 +993,7 @@ mod tests {
     fn cancelled_waiting_new_skips_allocation_and_spawn_on_retry() {
         let mut daemon = Daemon::empty_for_test();
         daemon.ids = IdAllocator::for_test(daemon.id, 64, 64);
-        let worker =
-            Worker::with_save(gmux_platform::unix::ipc::Wake::new().unwrap(), |_| Ok(None));
+        let worker = idle_worker();
         let directory = std::env::temp_dir();
 
         // Local New stays Pending across NeedRefill and skips allocation/spawn after expiry.
@@ -1062,8 +1059,7 @@ mod tests {
     fn new_and_split_record_committed_ids_only_after_topology_insert() {
         let mut daemon = Daemon::empty_for_test();
         daemon.ids = IdAllocator::for_test(daemon.id, 64, 64);
-        let worker =
-            Worker::with_save(gmux_platform::unix::ipc::Wake::new().unwrap(), |_| Ok(None));
+        let worker = idle_worker();
         let directory = std::env::temp_dir();
 
         let (new_req, _new_rx) = request(json!({"method":"new", "directory": directory}));

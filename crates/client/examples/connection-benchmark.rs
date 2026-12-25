@@ -39,6 +39,7 @@ fn main() -> anyhow::Result<()> {
             wake.clone(),
             daemon,
             socket,
+            true,
         )?);
         peers.push(peer);
     }

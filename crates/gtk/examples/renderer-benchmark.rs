@@ -11,6 +11,7 @@ mod render;
 #[path = "../src/renderer.rs"]
 mod renderer;
 
+use anyhow::Context as _;
 use clap::Parser;
 use gmux_protocol::{
     Cell, Frame,
@@ -148,9 +149,7 @@ fn main() -> anyhow::Result<()> {
         .title("Gmux renderer benchmark")
         .build();
     window.present();
-    let gpu = window
-        .renderer()
-        .ok_or_else(|| anyhow::anyhow!("Window has no renderer"))?;
+    let gpu = window.renderer().context("Window has no renderer")?;
     let context = window.pango_context();
     let font = pango::FontDescription::from_string(&options.font);
     let measure = pango::Layout::new(&context);

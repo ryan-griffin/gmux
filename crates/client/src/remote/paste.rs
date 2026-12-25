@@ -1,3 +1,4 @@
+use anyhow::Context as _;
 use gmux_protocol::clipboard::{DELIVERY_TIMEOUT, Destination, ReadEvent};
 use std::{
     cell::{Cell, RefCell},
@@ -24,7 +25,7 @@ impl Pastes {
             .serial
             .get()
             .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("Paste sequence exhausted"))?;
+            .context("Paste sequence exhausted")?;
         self.serial.set(serial);
         Ok(serial)
     }

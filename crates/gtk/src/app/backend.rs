@@ -6,6 +6,7 @@ use crate::client::{
     request::RoutedRequest,
     window::{CommandId, Controller, Selection, TabSelection, Update},
 };
+use anyhow::Context as _;
 
 impl Selection {
     fn capture(ui: &Ui) -> Self {
@@ -654,7 +655,7 @@ impl Ui {
         let bounds = self
             .window
             .compute_bounds(&self.window)
-            .ok_or_else(|| anyhow::anyhow!("Window has not rendered yet"))?;
+            .context("Window has not rendered yet")?;
         anyhow::ensure!(
             self.window.is_mapped() && bounds.width() > 0.0 && bounds.height() > 0.0,
             "Window has not rendered yet"
@@ -686,13 +687,8 @@ impl Ui {
             }
             snapshot.render_frame(&style, 0.0, 0.0, width, height);
         }
-        let node = snapshot
-            .to_node()
-            .ok_or_else(|| anyhow::anyhow!("Window has not rendered yet"))?;
-        let renderer = self
-            .window
-            .renderer()
-            .ok_or_else(|| anyhow::anyhow!("Window has no renderer"))?;
+        let node = snapshot.to_node().context("Window has not rendered yet")?;
+        let renderer = self.window.renderer().context("Window has no renderer")?;
         renderer.render_texture(&node, None).save_to_png(path)?;
         Ok(())
     }

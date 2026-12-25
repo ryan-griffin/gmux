@@ -92,9 +92,7 @@ impl SentGraphics {
             .images
             .iter()
             .filter(|image| self.keys.binary_search(&image.key).is_err())
-            .map(|source| {
-                read_image(*source).ok_or_else(|| anyhow::anyhow!("Missing terminal image pixels"))
-            })
+            .map(|source| read_image(*source).context("Missing terminal image pixels"))
             .collect()
     }
 
@@ -1211,10 +1209,7 @@ impl Daemon {
                 return Ok(());
             }
             StreamCommand::PasteData { text } => {
-                let mut paste = frontend
-                    .paste
-                    .take()
-                    .ok_or_else(|| anyhow::anyhow!("No paste is in progress"))?;
+                let mut paste = frontend.paste.take().context("No paste is in progress")?;
                 anyhow::ensure!(
                     paste.pane == id
                         && text.len() <= transport::PASTE_CHUNK
@@ -1226,10 +1221,7 @@ impl Daemon {
                 return Ok(());
             }
             StreamCommand::PasteEnd => {
-                let paste = frontend
-                    .paste
-                    .take()
-                    .ok_or_else(|| anyhow::anyhow!("No paste is in progress"))?;
+                let paste = frontend.paste.take().context("No paste is in progress")?;
                 anyhow::ensure!(
                     paste.pane == id && paste.text.len() == paste.size,
                     "Incomplete paste"

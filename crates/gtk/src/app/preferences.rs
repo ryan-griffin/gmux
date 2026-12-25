@@ -1,9 +1,6 @@
 //! Preferences and terminal settings.
 use super::*;
-use std::{
-    sync::{Arc, Condvar, Mutex, mpsc},
-    thread,
-};
+use gmux_platform::unix::worker::Worker;
 
 /// One settings snapshot and ordered writer for the entire application.
 pub(super) struct AppPreferences {
@@ -48,7 +45,7 @@ impl AppPreferences {
                 let Some(preferences) = weak.upgrade() else {
                     return glib::ControlFlow::Break;
                 };
-                for (confirmed, result) in preferences.writer.results.try_iter() {
+                for (confirmed, result) in preferences.writer.0.results.try_iter() {
                     if confirmed {
                         preferences.finish_save(result);
                     } else if let Err(error) = result {
@@ -138,7 +135,7 @@ impl Drop for AppPreferences {
         {
             // The main loop may stop before the save completes. Flush other
             // preference changes with its outcome before the writer shuts down.
-            for (confirmed, result) in &self.writer.results {
+            for (confirmed, result) in &self.writer.0.results {
                 if confirmed {
                     if result.is_ok() {
                         self.settings.borrow_mut().local_daemon_enabled =
@@ -157,69 +154,35 @@ impl Drop for AppPreferences {
     }
 }
 
-#[derive(Default)]
-struct PendingSettings {
-    snapshot: Option<(Settings, bool)>,
-    closed: bool,
-}
-
-struct SettingsWriter {
-    pending: Arc<(Mutex<PendingSettings>, Condvar)>,
-    results: mpsc::Receiver<(bool, Result<(), String>)>,
-    worker: Option<thread::JoinHandle<()>>,
-}
+/// Keeps the in-flight save and only the latest pending snapshot. Confirmed
+/// saves always report their result; others report only failures.
+struct SettingsWriter(Worker<Option<(Settings, bool)>, SaveResult>);
+/// Whether the save was confirmed, and its outcome.
+type SaveResult = (bool, Result<(), String>);
 
 impl SettingsWriter {
     fn new(wake: gmux_platform::unix::ipc::Wake) -> Self {
-        let pending = Arc::new((Mutex::new(PendingSettings::default()), Condvar::new()));
-        let writing = pending.clone();
-        let (results, receiver) = mpsc::channel();
-        let worker = thread::spawn(move || {
-            loop {
-                let (settings, confirmed) = {
-                    let (lock, ready) = &*writing;
-                    let mut pending = lock.lock().unwrap();
-                    while pending.snapshot.is_none() && !pending.closed {
-                        pending = ready.wait(pending).unwrap();
-                    }
-                    let Some(settings) = pending.snapshot.take() else {
-                        break;
-                    };
-                    settings
-                };
-                let result = storage::save("settings.json", &settings)
-                    .map_err(|error| format!("Could not save preferences: {error}"));
-                if confirmed || result.is_err() {
-                    let _ = results.send((confirmed, result));
-                    wake.notify();
-                }
-            }
-        });
-        Self {
-            pending,
-            results: receiver,
-            worker: Some(worker),
-        }
+        Self(Worker::new(wake, Option::take, |(settings, confirmed)| {
+            let result = storage::save("settings.json", &settings)
+                .map_err(|error| format!("Could not save preferences: {error}"));
+            (confirmed || result.is_err()).then_some((confirmed, result))
+        }))
     }
     fn persist(&self, settings: Settings, confirmed: bool) {
-        let (lock, ready) = &*self.pending;
-        let mut pending = lock.lock().unwrap();
-        // Keep the in-flight save and only the latest pending snapshot.
-        pending.snapshot = Some((settings, confirmed));
-        ready.notify_one();
+        let _ = self.0.submit(|pending| {
+            *pending = Some((settings, confirmed));
+            Ok(())
+        });
     }
 }
 
 impl Drop for SettingsWriter {
     fn drop(&mut self) {
         // Finish queued saves before exiting, including after the last window closes.
-        let (lock, ready) = &*self.pending;
-        lock.lock().unwrap().closed = true;
-        ready.notify_one();
-        if self.worker.take().unwrap().join().is_err() {
+        if !self.0.finish() {
             eprintln!("Preferences writer stopped unexpectedly");
         }
-        for (_, result) in self.results.try_iter() {
+        for (_, result) in self.0.results.try_iter() {
             if let Err(error) = result {
                 eprintln!("{error}");
             }
@@ -263,6 +226,23 @@ fn appearance_index(settings: &Settings) -> u32 {
 }
 
 impl Ui {
+    /// Save a row's edit, ignoring the notifications `refresh` causes.
+    fn edits_setting<W: 'static, F: Fn(&mut Settings, &W) + 'static>(
+        self: &Rc<Self>,
+        updating: &Rc<Cell<bool>>,
+        edit: F,
+    ) -> impl Fn(&W) + 'static + use<W, F> {
+        let ui = Rc::downgrade(self);
+        let updating = updating.clone();
+        move |row| {
+            if !updating.get()
+                && let Some(ui) = ui.upgrade()
+            {
+                edit(&mut ui.settings.borrow_mut(), row);
+                ui.save_settings();
+            }
+        }
+    }
     pub(super) fn preferences(self: &Rc<Self>) {
         if let Some(controls) = self.preferences_dialog.borrow().as_ref() {
             controls.dialog.present(Some(&self.window));
@@ -280,33 +260,23 @@ impl Ui {
             .model(&themes)
             .selected(appearance_index(&self.settings.borrow()))
             .build();
-        let weak = Rc::downgrade(self);
-        let syncing = updating.clone();
-        theme.connect_selected_notify(move |row| {
-            if !syncing.get()
-                && let Some(ui) = weak.upgrade()
-            {
-                ui.settings.borrow_mut().appearance =
-                    ["system", "light", "dark"][row.selected() as usize].into();
-                ui.save_settings();
-            }
-        });
+        theme.connect_selected_notify(self.edits_setting(
+            &updating,
+            |settings, row: &adw::ComboRow| {
+                settings.appearance = ["system", "light", "dark"][row.selected() as usize].into()
+            },
+        ));
         appearance.add(&theme);
         let pane_titles = adw::SwitchRow::builder()
             .title("Pane Title Bars")
             .subtitle("Show a title and close button above each pane")
             .active(self.settings.borrow().show_pane_titles)
             .build();
-        let weak = Rc::downgrade(self);
-        let syncing = updating.clone();
-        pane_titles.connect_active_notify(move |row| {
-            if !syncing.get()
-                && let Some(ui) = weak.upgrade()
-            {
-                ui.settings.borrow_mut().show_pane_titles = row.is_active();
-                ui.save_settings();
-            }
-        });
+        pane_titles.connect_active_notify(
+            self.edits_setting(&updating, |settings, row: &adw::SwitchRow| {
+                settings.show_pane_titles = row.is_active()
+            }),
+        );
         appearance.add(&pane_titles);
         let cursor = adw::ComboRow::builder()
             .title("Default Cursor Style")
@@ -319,17 +289,14 @@ impl Ui {
             ]))
             .selected(self.settings.borrow().cursor_style as u32)
             .build();
-        let weak = Rc::downgrade(self);
-        let syncing = updating.clone();
-        cursor.connect_selected_notify(move |row| {
-            if !syncing.get()
-                && let Some(ui) = weak.upgrade()
-                && let Some(style) = model::CursorStyle::ALL.get(row.selected() as usize)
-            {
-                ui.settings.borrow_mut().cursor_style = *style;
-                ui.save_settings();
-            }
-        });
+        cursor.connect_selected_notify(self.edits_setting(
+            &updating,
+            |settings, row: &adw::ComboRow| {
+                if let Some(style) = model::CursorStyle::ALL.get(row.selected() as usize) {
+                    settings.cursor_style = *style;
+                }
+            },
+        ));
         appearance.add(&cursor);
         page.add(&appearance);
         let font_group = adw::PreferencesGroup::new();
@@ -346,16 +313,11 @@ impl Ui {
             .build();
         font_row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
         custom_font.add_row(&font_row);
-        let weak = Rc::downgrade(self);
-        let syncing = updating.clone();
-        custom_font.connect_enable_expansion_notify(move |row| {
-            if !syncing.get()
-                && let Some(ui) = weak.upgrade()
-            {
-                ui.settings.borrow_mut().use_system_font = !row.enables_expansion();
-                ui.save_settings();
-            }
-        });
+        custom_font.connect_enable_expansion_notify(
+            self.edits_setting(&updating, |settings, row: &adw::ExpanderRow| {
+                settings.use_system_font = !row.enables_expansion()
+            }),
+        );
         let weak = Rc::downgrade(self);
         font_row.connect_activated(move |row| {
             if let Some(ui) = weak.upgrade() {
@@ -394,16 +356,11 @@ impl Ui {
             .subtitle("Send alerts from unattended terminals to the desktop")
             .active(self.settings.borrow().desktop_notifications)
             .build();
-        let weak = Rc::downgrade(self);
-        let syncing = updating.clone();
-        desktop.connect_active_notify(move |row| {
-            if !syncing.get()
-                && let Some(ui) = weak.upgrade()
-            {
-                ui.settings.borrow_mut().desktop_notifications = row.is_active();
-                ui.save_settings();
-            }
-        });
+        desktop.connect_active_notify(
+            self.edits_setting(&updating, |settings, row: &adw::SwitchRow| {
+                settings.desktop_notifications = row.is_active()
+            }),
+        );
         notifications.add(&desktop);
         page.add(&notifications);
         dialog.add(&page);

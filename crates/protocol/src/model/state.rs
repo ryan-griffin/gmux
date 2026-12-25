@@ -1,4 +1,5 @@
 //! Daemon identity and client-facing execution topology.
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::PathBuf};
 
@@ -213,9 +214,7 @@ macro_rules! reference_text {
         impl std::str::FromStr for $reference {
             type Err = anyhow::Error;
             fn from_str(text: &str) -> Result<Self, Self::Err> {
-                let (daemon, id) = text
-                    .split_once(':')
-                    .ok_or_else(|| anyhow::anyhow!("Expected daemon:id"))?;
+                let (daemon, id) = text.split_once(':').context("Expected daemon:id")?;
                 Ok(Self {
                     daemon: daemon.parse()?,
                     id: id.parse()?,

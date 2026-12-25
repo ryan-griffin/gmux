@@ -51,17 +51,6 @@ impl Hyperlinks {
         }
     }
 
-    /// Resolve a point in the displayed grid without clamping into margins.
-    pub fn target_at_point(
-        &self,
-        grid: (u16, u16),
-        metrics: (f64, f64),
-        point: (f64, f64),
-    ) -> Option<&str> {
-        let span = self.span_at_point(grid, metrics, point)?;
-        self.targets.get(span[2] as usize).map(String::as_str)
-    }
-
     /// Return the captured contiguous span, including wide-cell continuations.
     /// URI table indices do not encode OSC 8 logical link IDs.
     pub fn span_at_point(

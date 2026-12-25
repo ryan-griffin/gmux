@@ -1,3 +1,4 @@
+use anyhow::Context as _;
 use gmux_protocol::directory::Directory;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -264,7 +265,7 @@ impl WorkspaceCatalog {
         self.last_id = last
             .checked_add(1)
             .filter(|id| *id < u64::MAX)
-            .ok_or_else(|| anyhow::anyhow!("No workspace IDs remain"))?;
+            .context("No workspace IDs remain")?;
         Ok(self.last_id)
     }
     /// Keep the first valid definition for each ID without rewriting the file.

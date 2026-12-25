@@ -1,5 +1,6 @@
 //! Tabs, pane layout, and focus.
 use super::*;
+use anyhow::Context as _;
 
 impl Ui {
     pub(super) fn display_directory(&self, pane: PaneRef, path: &Path) -> String {
@@ -555,10 +556,9 @@ impl Ui {
                 .borrow()
                 .iter()
                 .find_map(|w| w.panes.get(&id).cloned())
-                .ok_or_else(|| anyhow::anyhow!("Pane {id} does not exist"))
+                .with_context(|| format!("Pane {id} does not exist"))
         } else {
-            self.active_pane()
-                .ok_or_else(|| anyhow::anyhow!("No active terminal"))
+            self.active_pane().context("No active terminal")
         }
     }
     pub(super) fn split_pane(self: &Rc<Self>, id: PaneRef, down: bool) {
@@ -574,7 +574,7 @@ impl Ui {
             .iter()
             .find(|w| w.panes.contains_key(&id))
             .map(|w| w.id)
-            .ok_or_else(|| anyhow::anyhow!("Pane {id} does not exist"))?;
+            .with_context(|| format!("Pane {id} does not exist"))?;
         let focused = self.focus_widget();
         self.sessions.borrow_mut().close(id);
         let was_active = self.active.get() == Some(tab);

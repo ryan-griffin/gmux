@@ -1,14 +1,13 @@
 //! Persistent daemon identity coupled with durable monotonic tab/pane ID reservation.
+use anyhow::Context as _;
+use gmux_platform::unix::ipc::Wake;
 use gmux_platform::unix::storage::{
     self, DAEMON_IDENTITY_FILE as FILE_NAME, DaemonIdentity, MAX_ENTITY_ID as MAX_ID,
     load_daemon_identity_at as load_identity_at,
 };
+use gmux_platform::unix::worker::Worker;
 use gmux_protocol::model::DaemonId;
-use std::{
-    path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, mpsc},
-    thread::JoinHandle,
-};
+use std::path::{Path, PathBuf};
 
 /// Reserve enough IDs per sync to keep routine creations off the disk path
 /// while keeping restart gaps small and readable.
@@ -231,7 +230,7 @@ impl IdAllocator {
             .next_id
             .checked_add(count.saturating_sub(1))
             .filter(|&last| last <= MAX_ID)
-            .ok_or_else(|| anyhow::anyhow!("No IDs remain"))?;
+            .context("No IDs remain")?;
         if self.in_flight.is_some_and(|target| target >= needed) {
             return Ok(());
         }
@@ -285,92 +284,45 @@ impl IdAllocator {
     }
 }
 
-#[derive(Default)]
-struct Pending {
-    target: Option<u64>,
-    closed: bool,
-}
+type Reservation = (u64, Result<u64, String>);
 
 /// Dedicated background writer for `daemon-id.json` so durable ID refills
 /// never run on the PTY owner thread or stall behind `execution.json` locks.
-pub(crate) struct IdWorker {
-    pending: Arc<(Mutex<Pending>, Condvar)>,
-    completed: mpsc::Receiver<(u64, Result<u64, String>)>,
-    thread: Option<JoinHandle<()>>,
-}
+/// Pending refills coalesce into the highest target.
+pub(crate) struct IdWorker(Worker<Option<u64>, Reservation>);
 
 impl IdWorker {
-    pub(crate) fn new(
-        path: PathBuf,
-        daemon: DaemonId,
-        wake: gmux_platform::unix::ipc::Wake,
-    ) -> Self {
+    pub(crate) fn new(path: PathBuf, daemon: DaemonId, wake: Wake) -> Self {
         Self::with_reserve(wake, move |target| reserve_ids_at(&path, daemon, target))
     }
 
     fn with_reserve(
-        wake: gmux_platform::unix::ipc::Wake,
+        wake: Wake,
         reserve: impl Fn(u64) -> anyhow::Result<u64> + Send + 'static,
     ) -> Self {
-        let pending = Arc::new((Mutex::new(Pending::default()), Condvar::new()));
-        let worker = pending.clone();
-        let (sender, completed) = mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            loop {
-                let target = {
-                    let (lock, ready) = &*worker;
-                    let mut state = lock.lock().unwrap();
-                    while state.target.is_none() && !state.closed {
-                        state = ready.wait(state).unwrap();
-                    }
-                    if state.closed {
-                        break;
-                    }
-                    let Some(target) = state.target.take() else {
-                        break;
-                    };
-                    target
-                };
-                let result = reserve(target).map_err(|error| error.to_string());
-                if sender.send((target, result)).is_err() {
-                    break;
-                }
-                wake.notify();
-            }
-        });
-        Self {
-            pending,
-            completed,
-            thread: Some(thread),
-        }
+        Self(Worker::new(wake, Option::take, move |target| {
+            Some((target, reserve(target).map_err(|error| error.to_string())))
+        }))
     }
 
     fn submit(&self, target: u64) -> anyhow::Result<()> {
-        let (lock, ready) = &*self.pending;
-        let mut state = lock.lock().unwrap();
-        anyhow::ensure!(!state.closed, "ID reservation worker is closed");
-        state.target = Some(state.target.map_or(target, |cur| cur.max(target)));
-        ready.notify_one();
-        Ok(())
+        self.0.submit(|pending| {
+            *pending = (*pending).max(Some(target));
+            Ok(())
+        })
     }
 
-    pub(crate) fn results(&self) -> impl Iterator<Item = (u64, Result<u64, String>)> + '_ {
-        self.completed.try_iter()
+    pub(crate) fn results(&self) -> impl Iterator<Item = Reservation> + '_ {
+        self.0.results.try_iter()
     }
 
     fn close(&self) {
-        let (lock, ready) = &*self.pending;
-        let mut state = lock.lock().unwrap();
-        state.closed = true;
-        state.target = None;
-        ready.notify_one();
+        self.0.close(|pending| *pending = None);
     }
 
     pub(crate) fn finish(&mut self) {
         self.close();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.0.finish();
     }
 }
 
@@ -383,7 +335,7 @@ impl Drop for IdWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::{sync::mpsc, time::Duration};
 
     fn test_directory() -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -593,7 +545,8 @@ mod tests {
         );
         worker.submit(16).unwrap();
         let result = worker
-            .completed
+            .0
+            .results
             .recv_timeout(Duration::from_secs(2))
             .unwrap();
         assert!(result.1.is_err());
@@ -650,7 +603,8 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(
             worker
-                .completed
+                .0
+                .results
                 .recv_timeout(Duration::from_secs(3))
                 .unwrap()
                 .0,
@@ -658,7 +612,8 @@ mod tests {
         );
         assert_eq!(
             worker
-                .completed
+                .0
+                .results
                 .recv_timeout(Duration::from_secs(3))
                 .unwrap()
                 .0,

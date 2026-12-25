@@ -1,6 +1,7 @@
 //! Execution endpoints and ordered request workers.
 mod unix;
 use crate::{io, runtime};
+use anyhow::Context as _;
 use gmux_platform::unix::ipc::{
     Cancellation, CommittedCreation, RequestContext, RequestState, RequestTimeout, Wake,
     companion_path, socket_path,
@@ -338,9 +339,7 @@ impl Endpoint {
             });
         }
         let (request, output_only) = request.into_execution(|pane| {
-            pane.ok_or_else(|| {
-                anyhow::anyhow!("Remote pane requests require an explicit pane field")
-            })
+            pane.context("Remote pane requests require an explicit pane field")
         })?;
         let reply = self.execute_inner(&request, context).await?;
         Ok(if output_only {
@@ -478,21 +477,7 @@ impl Endpoint {
         Client::for_endpoint(self.clone(), wake)
     }
     pub fn connect_stream(&self) -> anyhow::Result<Stream> {
-        self.connect_stream_inner(None)
-    }
-    pub fn connect_stream_cancellable(
-        &self,
-        cancellation: &Cancellation,
-    ) -> anyhow::Result<Stream> {
-        self.connect_stream_inner(Some(cancellation))
-    }
-    fn connect_stream_inner(&self, cancellation: Option<&Cancellation>) -> anyhow::Result<Stream> {
-        runtime::block_on(runtime::cancellable(cancellation, async {
-            self.connect_stream_async()
-                .await?
-                .into_std()
-                .map_err(Into::into)
-        }))
+        runtime::block_on(async { Ok(self.connect_stream_async().await?.into_std()?) })
     }
     /// Open an attached session and its initial execution state. A TCP daemon
     /// needs one connection, with the attach request sent alongside the handshake.
@@ -857,10 +842,8 @@ impl<R: Send + 'static, Q: Send + 'static> Client<R, Q> {
 impl<R: Send + 'static> Client<R> {
     pub fn request(&self, request: impl serde::Serialize) -> anyhow::Result<u64> {
         let id = self.next.get();
-        self.next.set(
-            id.checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("No request IDs remain"))?,
-        );
+        self.next
+            .set(id.checked_add(1).context("No request IDs remain")?);
         self.request_with_id(id, serde_json::to_value(request)?)?;
         Ok(id)
     }

@@ -8,6 +8,7 @@ use super::{
         ObservedDaemon, ObservedTabs, PaneRef, Session, TabRef, TabState, confirmed_closed,
     },
 };
+use anyhow::Context as _;
 use gmux_client::{ipc, remote::SessionHandle};
 use gmux_protocol::{control as execution, session::SessionUpdate, theme::Theme};
 use std::{
@@ -243,22 +244,20 @@ impl Connections {
     }
     pub fn connection_id(&self, name: &str) -> anyhow::Result<DaemonId> {
         if name == "local" {
-            return self
-                .local
-                .ok_or_else(|| anyhow::anyhow!("Local execution is not enabled"));
+            return self.local.context("Local execution is not enabled");
         }
         self.origins
             .values()
             .find(|o| o.machine.name == name)
             .map(|o| o.machine.daemon)
-            .ok_or_else(|| anyhow::anyhow!("Connection {name} does not exist"))
+            .with_context(|| format!("Connection {name} does not exist"))
     }
     fn selected_daemon(&self, connection: Option<&str>) -> anyhow::Result<DaemonId> {
         connection
             .map(|name| self.connection_id(name))
             .transpose()?
             .or(self.primary)
-            .ok_or_else(|| anyhow::anyhow!("No connection is selected"))
+            .context("No connection is selected")
     }
     pub fn external_pane(&self, connection: Option<&str>, id: u64) -> anyhow::Result<PaneRef> {
         let daemon = self.selected_daemon(connection)?;
@@ -446,10 +445,7 @@ impl Connections {
             .organization
             .execution_result(reply.daemon, reply.result);
         let daemon = reply.daemon;
-        let origin = self
-            .origins
-            .get_mut(&daemon)
-            .ok_or_else(|| anyhow::anyhow!("Unknown daemon"))?;
+        let origin = self.origins.get_mut(&daemon).context("Unknown daemon")?;
         // A new tab absent from this topology has already closed.
         if let CommandOutput::New { pane, .. } = &result.output {
             origin.observed_id = origin.observed_id.max(pane.id);
@@ -568,7 +564,7 @@ impl Connections {
             .origins
             .get_mut(&reference.daemon)
             .and_then(|o| o.link.manager_mut())
-            .ok_or_else(|| anyhow::anyhow!("Connection is disconnected"))?;
+            .context("Connection is disconnected")?;
         manager.set_clipboard_writes(true)?;
         manager.set_clipboard_reads(true)?;
         let handle = manager.attach(reference.id, theme)?;
@@ -866,7 +862,7 @@ impl Connections {
                 let daemon = selected
                     .get()
                     .or(self.primary)
-                    .ok_or_else(|| anyhow::anyhow!("No connection is selected"))?;
+                    .context("No connection is selected")?;
                 RoutedRequest::Execution {
                     target: self.target(daemon)?,
                     request,
@@ -879,7 +875,7 @@ impl Connections {
         let origin = self
             .origins
             .get(&daemon)
-            .ok_or_else(|| anyhow::anyhow!("Connection no longer exists"))?;
+            .context("Connection no longer exists")?;
         Ok(if Some(daemon) == self.local {
             Target::Local(daemon)
         } else {
@@ -929,7 +925,7 @@ impl Connections {
             Command::Tab(TabCommand::Split { pane, .. } | TabCommand::Close { pane })
                 if pane.is_none() =>
             {
-                let active = active_pane.ok_or_else(|| anyhow::anyhow!("No active pane"))?;
+                let active = active_pane.context("No active pane")?;
                 anyhow::ensure!(
                     selected.is_none_or(|d| d == active.daemon),
                     "Specify a pane on the selected connection"
@@ -938,7 +934,7 @@ impl Connections {
                 destination.set(Some(active.daemon));
             }
             Command::Move { tab, .. } if tab.is_none() => {
-                let active = active_tab.ok_or_else(|| anyhow::anyhow!("No active tab"))?;
+                let active = active_tab.context("No active tab")?;
                 anyhow::ensure!(
                     selected.is_none_or(|d| d == active.daemon),
                     "Specify a tab on the selected connection"
@@ -971,11 +967,9 @@ impl Connections {
                 let workspace = workspace.flatten();
                 *directory = self.store.starting_directory(
                     workspace,
-                    daemon.ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Enable the Local Daemon or add a connection in Manage Connections"
-                        )
-                    })?,
+                    daemon.context(
+                        "Enable the Local Daemon or add a connection in Manage Connections",
+                    )?,
                     directory.take(),
                 )?;
                 assigned = workspace;
@@ -993,8 +987,7 @@ impl Connections {
         }
         let request = match command.into_execution() {
             Ok(command) => RoutedRequest::Execution {
-                target: self
-                    .target(daemon.ok_or_else(|| anyhow::anyhow!("No connection is selected"))?)?,
+                target: self.target(daemon.context("No connection is selected")?)?,
                 request: execution::Request::Internal(execution::InternalRequest::Command {
                     command: command.map_ids(&mut |pane| Ok(pane.id), &mut |tab| Ok(tab.id))?,
                 }),

@@ -7,6 +7,7 @@ use crate::{
     scrollback::PaneCheckpoint,
     title::{ForegroundProcess, PaneTitle},
 };
+use anyhow::Context as _;
 use gmux_protocol::{
     model::CursorStyle,
     session::SessionUpdate,
@@ -418,7 +419,7 @@ impl TerminalSession {
         let fd = pair
             .master
             .as_raw_fd()
-            .ok_or_else(|| anyhow::anyhow!("PTY has no file descriptor"))?;
+            .context("PTY has no file descriptor")?;
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         anyhow::ensure!(
             flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0,
@@ -516,10 +517,7 @@ impl TerminalSession {
 
     fn queue_input(&self, bytes: &[u8], enter: bool, reply: bool) -> anyhow::Result<()> {
         anyhow::ensure!(!self.exited, "This terminal's process has exited");
-        let pty = self
-            .pty
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Session is closed"))?;
+        let pty = self.pty.as_ref().context("Session is closed")?;
         let mut pending = pty.pending.borrow_mut();
         let mut after = self.after_response.borrow_mut();
         let queued = pending.len() + after.len() + self.read_reservation.get();
@@ -605,10 +603,7 @@ impl TerminalSession {
                 self.clipboard_queued.get() == 0,
                 "A previous clipboard reply is queued"
             );
-            let pty = self
-                .pty
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("Session is closed"))?;
+            let pty = self.pty.as_ref().context("Session is closed")?;
             anyhow::ensure!(
                 pty.pending.borrow().len() + self.after_response.borrow().len() + reservation
                     <= USER_INPUT_LIMIT,

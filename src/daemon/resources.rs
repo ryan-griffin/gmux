@@ -608,7 +608,7 @@ impl Output {
             .graphics
             .as_mut()
             .filter(|image| image.id == id && image.offer.is_empty() && !image.ready)
-            .ok_or_else(|| anyhow::anyhow!("Invalid terminal image acceptance"))?;
+            .context("Invalid terminal image acceptance")?;
         image.ready = true;
         image.deadline = Instant::now()
             + transport::RESPONSE_TIMEOUT
