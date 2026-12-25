@@ -1,7 +1,7 @@
 //! Optional, daemon-local repository metadata. Nothing is saved with execution.
 use super::{
     BranchCache, BranchWorker, Jobs, WORKERS,
-    watches::{Change, Watches},
+    watches::{Change, REFTABLE, Watches},
 };
 use gmux_protocol::transport::GitMetadata;
 use serde::Serialize;
@@ -17,8 +17,16 @@ const RETRY: Duration = Duration::from_secs(30);
 struct Pane {
     directory: PathBuf,
     head: Option<PathBuf>,
+    refs: Option<PathBuf>,
     branch: String,
     requested: bool,
+}
+impl Pane {
+    /// Directories that can record the current branch, in either ref format.
+    fn stores(&self) -> impl Iterator<Item = &Path> {
+        let repository = self.head.as_deref().and_then(Path::parent);
+        repository.into_iter().chain(self.refs.as_deref())
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -118,6 +126,7 @@ impl Service {
                 Pane {
                     directory,
                     head: None,
+                    refs: None,
                     branch: String::new(),
                     requested: true,
                 }
@@ -161,19 +170,21 @@ impl Service {
                     lost,
                 } => {
                     for (&id, pane) in &self.panes {
+                        let repository = pane.head.as_deref().and_then(Path::parent);
                         if lost
                             && (pane.directory.starts_with(&directory)
-                                || pane
-                                    .head
-                                    .as_ref()
-                                    .is_some_and(|path| path.starts_with(&directory)))
+                                || repository.is_some_and(|path| path.starts_with(&directory)))
                             || !head && pane.directory.starts_with(&directory)
                         {
                             invalidated.insert(id);
-                        } else if head
-                            && pane.head.as_ref().and_then(|path| path.parent())
-                                == Some(directory.as_path())
+                        } else if head && pane.stores().any(|path| path == directory)
+                            || lost
+                                && pane
+                                    .refs
+                                    .as_ref()
+                                    .is_some_and(|path| path.starts_with(&directory))
                         {
+                            // Keep watching for lost refs to come back.
                             heads.insert(pane.head.clone().unwrap());
                         } else if head
                             && pane.head.is_none()
@@ -194,6 +205,7 @@ impl Service {
         for id in invalidated {
             let pane = self.panes.get_mut(&id).unwrap();
             pane.head = None;
+            pane.refs = None;
             if !pane.branch.is_empty() {
                 self.revision += 1;
             }
@@ -223,13 +235,9 @@ impl Service {
             let head = branch.head.clone().or_else(|| pane.head.clone());
             let (branch, shared_changed) = match head {
                 Some(head) => {
-                    let previous = self
-                        .cache
-                        .0
-                        .get(&head)
-                        .map(|(_, branch)| branch.name.clone());
+                    let previous = self.cache.0.get(&head).map(|(_, branch)| branch.clone());
                     let branch = self.cache.resolve(&head, job.generation, branch);
-                    let changed = previous.as_deref() != Some(branch.name.as_str());
+                    let changed = previous.as_ref() != Some(&branch);
                     (branch, changed)
                 }
                 None => (branch, false),
@@ -259,6 +267,7 @@ impl Service {
                 pane.branch.clone_from(&branch.name);
                 if branch.head.is_some() {
                     pane.head.clone_from(&branch.head);
+                    pane.refs.clone_from(&branch.refs);
                 }
                 pane.requested = succeeded;
             }
@@ -267,11 +276,21 @@ impl Service {
         let retry = self.next_retry().is_some_and(|at| Instant::now() >= at);
         if retry {
             self.retry_at = Instant::now() + RETRY;
+            // The path to external refs can lead elsewhere without an event, such
+            // as through a replaced symlink. Watch what it leads to now.
+            if let Some(watches) = &mut self.watches {
+                for refs in self.panes.values().filter_map(|pane| pane.refs.as_deref()) {
+                    watches.remove(refs);
+                    watches.remove(&refs.join(REFTABLE));
+                }
+            }
             let mut queried = HashSet::new();
             jobs.extend(
                 self.panes
                     .iter()
-                    .filter(|(_, pane)| !pane.requested || self.missing_watches)
+                    .filter(|(_, pane)| {
+                        !pane.requested || pane.refs.is_some() || self.missing_watches
+                    })
                     .filter(|(_, pane)| {
                         queried.insert(pane.head.as_ref().unwrap_or(&pane.directory).clone())
                     })
@@ -298,11 +317,13 @@ impl Service {
             .filter_map(|pane| pane.head.as_deref())
             .collect();
         self.cache.retain_heads(&heads);
+        let stores: HashSet<_> = self.panes.values().flat_map(Pane::stores).collect();
         let mut wanted: HashSet<_> = self
             .panes
             .values()
-            .flat_map(|pane| pane.directory.ancestors())
-            .chain(heads.iter().filter_map(|head| head.parent()))
+            .flat_map(|pane| std::iter::once(&pane.directory).chain(&pane.refs))
+            .flat_map(|directory| directory.ancestors())
+            .chain(stores.iter().copied())
             .collect();
         let Some(watches) = &mut self.watches else {
             self.missing_watches = true;
@@ -314,13 +335,14 @@ impl Service {
             .filter(|path| watches.add(path))
             .map(|path| path.to_path_buf())
             .collect();
-        self.missing_watches = wanted.iter().any(|path| !watches.contains(path));
         // Git creates .git before its HEAD. Watch existing candidate directories
         // even while discovery returns no repository; absent candidates need
         // neither watches nor retries. Parent watches cover their creation.
-        let repositories: Vec<_> = wanted
+        // Reftable storage is optional too, but must be watched if present.
+        let optional: Vec<_> = wanted
             .iter()
             .map(|path| path.join(".git"))
+            .chain(stores.iter().map(|store| store.join(REFTABLE)))
             .filter(|path| {
                 if watches.add(path) {
                     installed.insert(path.clone());
@@ -328,16 +350,38 @@ impl Service {
                 watches.contains(path)
             })
             .collect();
-        wanted.extend(repositories.iter().map(PathBuf::as_path));
+        // Panes with external refs always retry, so other panes need not join them.
+        self.missing_watches = self
+            .panes
+            .values()
+            .filter(|pane| pane.refs.is_none())
+            .any(|pane| {
+                let mut directories = pane.directory.ancestors().chain(pane.stores());
+                directories.any(|path| !watches.contains(path))
+                    || pane.stores().any(|store| {
+                        let refs = store.join(REFTABLE);
+                        !watches.contains(&refs) && refs.is_dir()
+                    })
+            });
+        wanted.extend(optional.iter().map(PathBuf::as_path));
         watches.retain(&wanted);
-        self.retry_needed = self.missing_watches || self.panes.values().any(|pane| !pane.requested);
+        self.retry_needed = self.missing_watches
+            || self
+                .panes
+                .values()
+                .any(|pane| !pane.requested || pane.refs.is_some());
         // Recheck after installing repository watches to close the lookup gap.
-        let mut jobs: Vec<_> = heads
-            .iter()
-            .filter(|head| {
-                head.parent()
-                    .is_some_and(|parent| installed.contains(parent))
+        let mut jobs: Vec<_> = self
+            .panes
+            .values()
+            .filter(|pane| {
+                pane.stores().any(|store| {
+                    installed.contains(store) || installed.contains(&store.join(REFTABLE))
+                })
             })
+            .filter_map(|pane| pane.head.as_deref())
+            .collect::<HashSet<_>>()
+            .into_iter()
             .flat_map(|head| self.head_job(head))
             .collect();
         jobs.extend(
@@ -345,7 +389,7 @@ impl Service {
                 .iter()
                 .filter(|(_, pane)| {
                     pane.head.is_none()
-                        && repositories.iter().any(|path| {
+                        && optional.iter().any(|path| {
                             installed.contains(path)
                                 && path
                                     .parent()
@@ -358,5 +402,38 @@ impl Service {
     }
     pub(crate) fn next_retry(&self) -> Option<Instant> {
         self.retry_needed.then_some(self.retry_at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_external_refs_do_not_repeat_lookups_in_other_repositories() {
+        let root = std::env::temp_dir().join(format!("gmux-branch-{}", std::process::id()));
+        let wake = gmux_platform::unix::ipc::Wake::new().unwrap();
+        let mut service = Service::new(wake.clone());
+        service.worker = BranchWorker::with_lookup(wake, |_| None);
+        for (id, name, refs) in [
+            (1, "ordinary", None),
+            (2, "external", Some(root.join("missing/refs"))),
+        ] {
+            let directory = root.join(name);
+            std::fs::create_dir_all(directory.join(".git")).unwrap();
+            let pane = Pane {
+                head: Some(directory.join(".git/HEAD")),
+                directory,
+                refs,
+                branch: "main".into(),
+                requested: true,
+            };
+            service.panes.insert(id, pane);
+        }
+        service.sync_watches();
+        service.retry_at = Instant::now();
+        service.poll();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(service.stats().lookups, 1);
     }
 }

@@ -27,6 +27,8 @@ const MAX_OUTPUT: usize = 64 * 1024;
 struct Branch {
     pub name: String,
     pub head: Option<PathBuf>,
+    /// Holds the refs and the real HEAD when they are stored outside the repository.
+    pub refs: Option<PathBuf>,
 }
 
 /// Order completed lookups by request generation, including missing HEADs.
@@ -34,10 +36,13 @@ struct Branch {
 struct BranchCache(HashMap<PathBuf, (u64, Branch)>);
 impl BranchCache {
     fn resolve(&mut self, head: &Path, generation: u64, mut branch: Branch) -> Branch {
-        if let Some((newer, branch)) = self.0.get(head)
-            && *newer > generation
-        {
-            return branch.clone();
+        if let Some((newer, previous)) = self.0.get(head) {
+            if *newer > generation {
+                return previous.clone();
+            }
+            if branch.head.is_none() {
+                branch.refs.clone_from(&previous.refs);
+            }
         }
         // Keep the parent watch through deletion so creation can wake us again.
         branch.head = Some(head.to_path_buf());
@@ -187,6 +192,8 @@ fn git_command(directory: &Path) -> Command {
         "GIT_NAMESPACE",
         "GIT_OBJECT_DIRECTORY",
         "GIT_PREFIX",
+        "GIT_REFERENCE_BACKEND",
+        "GIT_REF_STORAGE_FORMAT",
         "GIT_REPLACE_REF_BASE",
         "GIT_SHALLOW_FILE",
         "GIT_WORK_TREE",
@@ -200,6 +207,7 @@ fn lookup(directory: &Path, cancel: Option<&gmux_platform::unix::ipc::Wake>) -> 
     let output = bounded_output(
         git_command(directory).args([
             "rev-parse",
+            "--show-ref-format",
             "--path-format=absolute",
             "--git-path",
             "HEAD",
@@ -210,14 +218,21 @@ fn lookup(directory: &Path, cancel: Option<&gmux_platform::unix::ipc::Wake>) -> 
         cancel,
     )
     .ok()?;
-    let stdout = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
-    // Split from the end because directory names can contain newlines.
-    let Some(split) = stdout.iter().rposition(|&byte| byte == b'\n') else {
+    let mut stdout = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    let mut full_name: &[u8] = b"";
+    if output.status.success() {
+        if let Some(split) = stdout.iter().rposition(|&byte| byte == b'\n') {
+            (stdout, full_name) = (&stdout[..split], &stdout[split + 1..]);
+        }
+    } else {
+        // Git repeats a HEAD it cannot resolve, unless reading the refs failed.
+        stdout = stdout.strip_suffix(b"\nHEAD").unwrap_or(stdout);
+    }
+    let Some((head, refs)) = ref_storage(stdout) else {
         return Some(Branch::default());
     };
-    let head = Some(PathBuf::from(OsString::from_vec(stdout[..split].to_vec())));
     let name = if output.status.success() {
-        stdout[split + 1..]
+        full_name
             .strip_prefix(b"refs/heads/")
             .map(|name| String::from_utf8_lossy(name).into_owned())
             .unwrap_or_default()
@@ -235,7 +250,43 @@ fn lookup(directory: &Path, cancel: Option<&gmux_platform::unix::ipc::Wake>) -> 
             String::new()
         }
     };
-    Some(Branch { name, head })
+    Some(Branch {
+        name,
+        head: Some(head),
+        refs,
+    })
+}
+
+/// Split a ref format and the absolute path of HEAD, each on its own line. Git
+/// reports refs kept in another directory as `<format>://<path>`. Both paths can
+/// contain newlines, so look for a HEAD that exists.
+fn ref_storage(output: &[u8]) -> Option<(PathBuf, Option<PathBuf>)> {
+    let path = |bytes: &[u8]| PathBuf::from(OsString::from_vec(bytes.to_vec()));
+    let line = output.iter().position(|&byte| byte == b'\n')?;
+    let Some(start) = output[..line].windows(3).position(|bytes| bytes == b"://") else {
+        return Some((path(&output[line + 1..]), None));
+    };
+    let splits = || {
+        (line..output.len() - 1)
+            .filter(|&split| output[split..].starts_with(b"\n/"))
+            .map(|split| (path(&output[split + 1..]), split))
+    };
+    let (head, split) = splits()
+        .find(|(head, _)| head.exists())
+        .or(splits().next())?;
+    let refs = external_refs(&head, &path(&output[start + 3..split]));
+    Some((head, refs))
+}
+
+/// A linked worktree has its own refs below the shared external directory.
+fn external_refs(head: &Path, path: &Path) -> Option<PathBuf> {
+    let repository = head.parent()?;
+    if !repository.join("commondir").exists() {
+        return Some(repository.join(path));
+    }
+    let common = repository.parent()?.parent()?;
+    let worktree = repository.strip_prefix(common).ok()?;
+    Some(common.join(path).join(worktree))
 }
 
 #[derive(Clone)]
@@ -455,6 +506,7 @@ mod tests {
             Some(Branch {
                 name: directory.display().to_string(),
                 head: None,
+                refs: None,
             })
         });
         worker.refresh_subset(vec![
@@ -565,12 +617,29 @@ mod tests {
     }
 
     #[test]
+    fn ref_storage_paths_can_contain_newlines() {
+        let parse = |output: &str| ref_storage(output.as_bytes());
+        for format in ["files", "reftable", "--show-ref-format"] {
+            assert_eq!(
+                parse(&format!("{format}\n/a/HEAD\nb\n/c/.git/HEAD")),
+                Some(("/a/HEAD\nb\n/c/.git/HEAD".into(), None))
+            );
+        }
+        assert_eq!(
+            parse("reftable:///refs/HEAD\nb\n/a\nb/.git/HEAD"),
+            Some(("/a\nb/.git/HEAD".into(), Some("/refs/HEAD\nb".into())))
+        );
+        assert_eq!(parse("fatal"), None);
+    }
+
+    #[test]
     fn old_results_cannot_revert_newer_branches_or_a_missing_head() {
         let head = Path::new("repo/.git/HEAD");
         let mut cache = BranchCache::default();
         let named = |name: &str| Branch {
             name: name.into(),
             head: Some(head.into()),
+            refs: None,
         };
         assert_eq!(cache.resolve(head, 2, named("new")).name, "new");
         assert_eq!(cache.resolve(head, 1, named("old")).name, "new");

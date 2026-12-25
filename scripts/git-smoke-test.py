@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import time
 
@@ -103,6 +104,71 @@ with (artifacts / "git-smoke.log").open("w") as log, AppFixture() as owner, AppF
             git(worktree, "checkout", "-b", "worktree-updated")
             branch(local, "worktree-updated", pane=linked_pane, directory=worktree)
             assert settled(owner)["repositories"] == 2
+
+        with scenario("other ref formats and locations follow branch switches in repositories and worktrees"):
+            external = owner.path / "external-refs"
+            external.mkdir()
+            multiline = owner.path / "external\nrefs"
+            multiline.mkdir()
+            formats = ["reftable", f"reftable://{external}", "reftable://inner", "files://inner",
+                       f"files://{multiline}"]
+            for index, ref_format in enumerate(formats):
+                refs = owner.path / f"refs-{index}"
+                refs.mkdir()
+                try:
+                    git(refs, "init", "--initial-branch=refs", f"--ref-format={ref_format}")
+                except subprocess.CalledProcessError:
+                    # Older Git releases cannot keep refs in another directory.
+                    assert "://" in ref_format
+                    continue
+                git(refs, "-c", "user.name=Gmux Test", "-c", "user.email=test@example.invalid",
+                    "commit", "--allow-empty", "-m", "fixture")
+                refs_worktree = owner.path / f"refs-{index}-worktree"
+                git(refs, "worktree", "add", "-b", "refs-worktree", str(refs_worktree))
+                for path, name in ((refs, "refs"), (refs_worktree, "refs-worktree")):
+                    refs_pane = owner.rpc("new", directory=str(path))["pane"]
+                    local.send("git-subscribe", panes=[pane, nested_pane, linked_pane, refs_pane])
+                    branch(local, name, pane=refs_pane, directory=path)
+                    settled(owner)
+                    git(path, "switch", "-c", name + "-updated")
+                    branch(local, name + "-updated", pane=refs_pane, directory=path)
+                    owner.rpc("close", pane=refs_pane)
+                if ref_format.startswith("reftable"):
+                    # Refs that go away and come back, as from a backup, are followed again.
+                    refs_pane = owner.rpc("new", directory=str(refs))["pane"]
+                    local.send("git-subscribe", panes=[pane, nested_pane, linked_pane, refs_pane])
+                    branch(local, "refs-updated", pane=refs_pane, directory=refs)
+                    settled(owner)
+                    store = external if ref_format.endswith(str(external)) else refs / ".git" / \
+                        ref_format.removeprefix("reftable").removeprefix("://")
+                    (store / "reftable").rename(store / "lost")
+                    branch(local, "", pane=refs_pane, directory=refs)
+                    settled(owner)
+                    (store / "lost").rename(store / "reftable")
+                    branch(local, "refs-updated", pane=refs_pane, directory=refs)
+                    settled(owner)
+                    git(refs, "switch", "-c", "refs-restored")
+                    branch(local, "refs-restored", pane=refs_pane, directory=refs)
+                    owner.rpc("close", pane=refs_pane)
+                if ref_format.endswith(str(external)):
+                    # A copy put in place of the ref directory is followed, not the original.
+                    copied_pane = owner.rpc("new", directory=str(refs_worktree))["pane"]
+                    local.send("git-subscribe", panes=[pane, nested_pane, linked_pane, copied_pane])
+                    branch(local, "refs-worktree-updated", pane=copied_pane, directory=refs_worktree)
+                    settled(owner)
+                    original = external.rename(owner.path / "original-refs")
+                    branch(local, "", pane=copied_pane, directory=refs_worktree)
+                    settled(owner)
+                    shutil.copytree(original, external)
+                    # Look the branch up now instead of waiting for the retry.
+                    next((refs / ".git/worktrees").glob("*/HEAD")).touch()
+                    branch(local, "refs-worktree-updated", pane=copied_pane, directory=refs_worktree)
+                    settled(owner)
+                    git(refs_worktree, "switch", "-c", "refs-copied")
+                    branch(local, "refs-copied", pane=copied_pane, directory=refs_worktree)
+                    owner.rpc("close", pane=copied_pane)
+            local.send("git-subscribe", panes=[pane, nested_pane, linked_pane])
+            local.barrier(5)
 
         with scenario("CWD changes, repository creation and removal clear and restore metadata"):
             directory = owner.path / "later-repository"
