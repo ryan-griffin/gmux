@@ -222,6 +222,68 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
         fixture.rpc("filter", window=first, value="all")
         fixture.rpc("focus", window=first, pane=pane)
 
+    def type_text(text):
+        for char in text:
+            native.key(ord(char), True)
+            native.key(ord(char), False)
+
+    with scenario("shared changes keep typing in the tab search and leave its narrow sidebar open"), WaylandInput() as native:
+        split = fixture.rpc("split", window=first, pane=pane)
+        fixture.rpc("resize", window=first, width=500, height=600)
+        wait_for(lambda: state(first)["sidebar_collapsed"]
+                 and fixture.rpc("renderer-info", window=first)["window_size"] == [500, 600])
+        # Crossing the breakpoint hides the content for a frame, then restores its focus.
+        time.sleep(.3)
+        fixture.rpc("action", window=first, name="search-tabs")
+        wait_for(lambda: fixture.rpc("renderer-info", window=first)["window_active"])
+        query = ""
+        changes = [("rename", dict(tab=other["tab"], name="Changed elsewhere")),
+                   ("rename", dict(tab=tab, name="Renamed elsewhere")), ("close", dict(pane=split["pane"]))]
+        for text, (method, change) in zip("ren", changes):
+            type_text(text)
+            query += text
+            wait_for(lambda: state(first)["tab_search"] == query, message=f"The search did not receive {text!r}")
+            fixture.rpc(method, client=False, **change)
+            wait_for(lambda: all(t["name"] == change["name"] for t in state(first)["tabs"] if t["id"] == change["tab"])
+                     if method == "rename" else
+                     len(next(t for t in state(first)["tabs"] if t["id"] == tab)["panes"]) == 1)
+            assert state(first)["sidebar_visible"], "A shared change closed the sidebar"
+        type_text("a")
+        wait_for(lambda: state(first)["tab_search"] == "rena", message="A closed pane moved focus or selected the query")
+        fixture.rpc("search-tabs", window=first, query="")
+        fixture.rpc("rename", window=first, tab=other["tab"], name="Project")
+        fixture.rpc("resize", window=first, width=1120, height=740)
+        wait_for(lambda: not state(first)["sidebar_collapsed"])
+        fixture.rpc("focus", window=first, pane=pane)
+
+    with scenario("a terminal keeps receiving input when its tab's other panes change"), WaylandInput() as native:
+        typed = fixture.rpc("new", window=first, name="Typing")
+        def type_and_check(text):
+            type_text(text)
+            wait_for(lambda: text in fixture.rpc("read", pane=typed["pane"])["text"],
+                     message=f"The focused terminal did not receive {text!r}")
+        wait_for(lambda: fixture.rpc("renderer-info", window=first, pane=typed["pane"])["viewport"]["focused"])
+        wait_for(lambda: fixture.rpc("renderer-info", window=first)["window_active"])
+        fixture.rpc("send", pane=typed["pane"], text="stty echo; printf 'ECHO %s\\n' ON; exec cat", enter=True)
+        wait_for(lambda: "ECHO ON" in fixture.rpc("read", pane=typed["pane"])["text"])
+        type_and_check("before")
+        def panes():
+            return len(next(t for t in state(first)["tabs"] if t["id"] == typed["tab"])["panes"])
+        for index, how in enumerate(("close", "exit")):
+            split = fixture.rpc("split", client=False, pane=typed["pane"])
+            wait_for(lambda: panes() == 2)
+            time.sleep(.2)  # GTK moves focus off a reparented widget after the change
+            type_and_check(f"split{'ab'[index]}")
+            if how == "close":
+                fixture.rpc("close", client=False, pane=split["pane"])
+            else:
+                fixture.rpc("send", pane=split["pane"], text="exit", enter=True)
+            wait_for(lambda: panes() == 1)
+            time.sleep(.2)
+            type_and_check(how)
+        fixture.rpc("close-tab", window=first, tab=typed["tab"])
+        fixture.rpc("focus", window=first, pane=pane)
+
     with scenario("split topology syncs while the selected pane and zoom stay local"):
         split = fixture.rpc("split", window=first, pane=pane)
         wait_for(lambda: len(next(t for t in state(second)["tabs"] if t["id"] == tab)["panes"]) == 2)

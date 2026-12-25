@@ -103,7 +103,7 @@ impl Ui {
             self.switch(id);
         }
     }
-    fn visible_selection(&self) -> Option<TabRef> {
+    pub(super) fn visible_selection(&self) -> Option<TabRef> {
         let tabs = self.tabs.borrow();
         tabs.iter()
             .filter(|tab| Some(tab.id) == self.active.get())
@@ -213,7 +213,11 @@ impl Ui {
                 "No Tabs".into()
             });
             self.empty.set_description(Some(&if workspace {
-                format!("Open a tab to start a terminal in {title}")
+                // AdwStatusPage parses its description, but not its title, as markup.
+                format!(
+                    "Open a tab to start a terminal in {}",
+                    glib::markup_escape_text(&title)
+                )
             } else {
                 "Open a tab to start a terminal".into()
             }));
@@ -656,7 +660,13 @@ impl Ui {
             };
             editor.begin(None);
             let editor = editor.clone();
-            ui.command(command, move |_, result| editor.finish(result.map(|_| ())));
+            ui.command(command, move |ui, result| {
+                let moved = tab.is_some() && result.is_ok();
+                editor.finish(result.map(|_| ()));
+                if moved {
+                    ui.return_to_terminal();
+                }
+            });
         });
         dialog.present(Some(&self.window));
         if let Some(button) = default_button.upgrade() {

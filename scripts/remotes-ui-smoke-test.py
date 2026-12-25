@@ -104,7 +104,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
 
     def type_text(text):
         for char in text:
-            key(Gdk.unicode_to_keyval(ord(char)))
+            key(Gdk.KEY_Return if char == "\r" else Gdk.unicode_to_keyval(ord(char)))
 
     def fill(name, text):
         obj = widget(name, "text")
@@ -205,6 +205,131 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         assert not find("Workspaces", "dialog")
         created = next(w["id"] for w in local.rpc("list")["workspaces"] if w["name"] == "Palette workspace")
         local.rpc("workspace-remove", workspace=created)
+
+        local.rpc("action", name="palette")
+        widget("Commands", "dialog")
+        # Enter runs the command for the whole query, without waiting for typing to pause.
+        type_text("add workspace\r")
+        widget("Add Workspace", "dialog")
+        click("Cancel", "button")
+        wait_accessible(lambda: not find("Add Workspace", "dialog"))
+
+    with scenario("names and paths in the empty page and error toasts are not parsed as markup"):
+        directory = local.path / "R&D"
+        directory.mkdir()
+        created = local.rpc("workspace-add", name="R&D <1>", directory=str(directory))["workspace"]
+        local.rpc("filter", workspace=created)
+        widget("Open a tab to start a terminal in R&D <1>", "label")
+        directory.rmdir()
+        click("New Tab", "button")
+        widget(f"{directory} is not a directory", "label")
+        click("Dismiss", "button")
+        local.rpc("workspace-remove", workspace=created)
+
+    with scenario("changes that remove the focused row keep the narrow sidebar and its dialog in use"):
+        size = local.rpc("renderer-info")["window_size"]
+        directory = str(local.path)
+        created = local.rpc("workspace-add", name="Narrow", directory=directory)["workspace"]
+        tabs = [local.rpc("new", name=name, directory=directory) for name in ("Last", "Stays", "Closes")]
+        local.rpc("focus", pane=tabs[2]["pane"])
+        local.rpc("resize", width=500, height=600)
+        wait_for(lambda: local.rpc("list")["sidebar_collapsed"]
+                 and local.rpc("renderer-info")["window_size"] == [500, 600])
+        # Crossing the breakpoint hides the content for a frame, then restores its focus.
+        time.sleep(.3)
+        local.rpc("action", name="search-tabs")
+        wait_for(lambda: local.rpc("list")["sidebar_visible"])
+        local.rpc("action", name="manage-workspaces")
+        widget("Workspaces", "dialog")
+        keyboard_focus("Narrow", "list item")
+        local.rpc("workspace-edit", workspace=created, name="Narrower")
+        widget("Narrower", "list item")
+        assert local.rpc("list")["sidebar_visible"], "An edit behind the dialog closed the sidebar"
+        key(Gdk.KEY_Escape)
+        wait_accessible(lambda: not find("Workspaces", "dialog"), message="The dialog lost keyboard focus")
+
+        def focused_tab():
+            for row in objects():
+                row.clear_cache()
+                if row.get_role_name() == "list item" and row.get_state_set().contains(Atspi.StateType.FOCUSED):
+                    return next((obj.get_name() for obj in descendants(row) if obj.get_role_name() == "label"), None)
+        def tab_to_list(name):
+            key(Gdk.KEY_Tab)
+            wait_accessible(lambda: focused_tab() == name, message="Tab did not move from the search to the tab list")
+        tab_to_list("Closes")
+        local.rpc("close", client=False, pane=tabs[2]["pane"])
+        wait_accessible(lambda: focused_tab() == "Stays", message="The tab list lost keyboard focus")
+        assert local.rpc("list")["sidebar_visible"], "Closing the focused tab closed the sidebar"
+        # A search can hide the active tab. Focus then moves to the search, not to its hidden row.
+        gammas = [local.rpc("new", client=False, name=f"Gamma {index}", directory=directory) for index in (1, 2, 3)]
+        wait_for(lambda: len(local.rpc("list")["tabs"]) == 5)
+        def search_from(name):
+            # Control moves focus between rows without selecting them.
+            local.rpc("search-tabs", query="")
+            local.rpc("action", name="search-tabs")
+            tab_to_list("Stays")
+            for symbol in [Gdk.KEY_Down] * 4 + [Gdk.KEY_Up] * 4:
+                if focused_tab() == name:
+                    break
+                chord(Gdk.KEY_Control_L, symbol)
+                time.sleep(.1)
+            assert focused_tab() == name, f"Keyboard navigation did not focus {name}"
+            local.rpc("search-tabs", query="gamma")
+        def kept_search(count):
+            wait_for(lambda: len(local.rpc("list")["tabs"]) == count)
+            time.sleep(.3)
+            listed = local.rpc("list")
+            assert (listed["active_tab"], listed["tab_search"], listed["sidebar_visible"]) == (
+                active, "gamma", True), listed
+        active = local.rpc("list")["active_tab"]
+        search_from("Gamma 3")
+        local.rpc("close", client=False, pane=gammas[2]["pane"])
+        kept_search(4)
+        # The user's own command keeps a search that hides the active tab.
+        search_from("Gamma 2")
+        key(Gdk.KEY_Menu)
+        click("Close Tab", "menu item")
+        kept_search(3)
+        local.rpc("close", client=False, pane=gammas[0]["pane"])
+        kept_search(2)
+        # Renaming the focused active tab from elsewhere can hide it.
+        local.rpc("search-tabs", query="stays")
+        local.rpc("action", name="search-tabs")
+        tab_to_list("Stays")
+        local.rpc("rename", client=False, tab=tabs[1]["tab"], name="Hidden")
+        widget("No Matching Tabs", "label")
+        type_text("x")
+        wait_for(lambda: "x" in local.rpc("list")["tab_search"], message="Hiding the focused tab lost keyboard focus")
+        local.rpc("search-tabs", query="")
+        # Moving a tab to a workspace created for it leads back to the terminal.
+        local.rpc("action", name="search-tabs")
+        tab_to_list("Hidden")
+        key(Gdk.KEY_Menu)
+        click("Move to New Workspace…", "menu item")
+        widget("Add Workspace", "dialog")
+        fill("Name", "Moved")
+        click("Add", "button")
+        wait_for(lambda: not local.rpc("list")["sidebar_visible"], message="Moving a tab left the sidebar open")
+        moved = next(w["id"] for w in local.rpc("list")["workspaces"] if w["name"] == "Moved")
+        wait_accessible(lambda: not find("Add Workspace", "dialog"))
+        local.rpc("workspace-remove", workspace=moved)
+        # So does the user's own close.
+        native.key(Gdk.KEY_Control_L, True)
+        chord(Gdk.KEY_Shift_L, Gdk.KEY_w)
+        native.key(Gdk.KEY_Control_L, False)
+        wait_for(lambda: [tab["name"] for tab in local.rpc("list")["tabs"]] == ["Last"]
+                 and not local.rpc("list")["sidebar_visible"])
+        local.rpc("action", name="search-tabs")
+        wait_for(lambda: local.rpc("list")["sidebar_visible"])
+        tab_to_list("Last")
+        local.rpc("close", client=False, pane=tabs[0]["pane"])
+        widget("No Tabs", "label")
+        type_text("x")
+        wait_for(lambda: local.rpc("list")["tab_search"] == "x", message="Closing the last tab lost keyboard focus")
+        local.rpc("search-tabs", query="")
+        local.rpc("workspace-remove", workspace=created)
+        local.rpc("resize", width=size[0], height=size[1])
+        wait_for(lambda: not local.rpc("list")["sidebar_collapsed"])
 
     with scenario("the local row edits its name while the workspace filter stays unchanged"):
         local.rpc("filter", value="all")
@@ -794,7 +919,9 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         widget("Workspaces", "dialog")
         definition = next(w for w in local.rpc("list")["workspaces"] if w["id"] == workspace)
         assert definition["directories"] == {local_id: str(local.path)}
-        close_dialog("Workspaces")
+        # Saving replaces the row that opened the editor. The manager must still have focus.
+        key(Gdk.KEY_Escape)
+        wait_accessible(lambda: not find("Workspaces", "dialog"))
         local.rpc("focus", connection="secured", pane=latest_pane)
 
     with scenario("repeated workspace editors release their machine directory rows"):

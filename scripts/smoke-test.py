@@ -117,7 +117,7 @@ def reconnect_and_empty_restore(fixture, log):
     assert fixture.rpc("status")["pid"] == daemon_pid
     assert not fixture.rpc("status")["local_clients"]
     fixture.start_app(binary, cwd=root, stdout=log, stderr=log)
-    restored = fixture.rpc("list")
+    restored = wait_for(lambda: (state if (state := fixture.rpc("list"))["tabs"] else None))
     assert restored["active_tab"] == expected["active_tab"]
     assert len(restored["tabs"]) == len(expected["tabs"])
     for old, current in zip(expected["tabs"], restored["tabs"]):
