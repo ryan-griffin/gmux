@@ -673,6 +673,7 @@ async fn write_commands(
 impl SessionManager {
     /// Connect to an existing daemon without starting a local process or reading
     /// its execution files. Remote tunnels can supply their own endpoint.
+    /// `graphics` controls image delivery.
     pub fn connect_at(
         mut endpoint: ipc::Endpoint,
         wake: gmux_platform::unix::ipc::Wake,

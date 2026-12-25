@@ -162,11 +162,16 @@ type SaveResult = (bool, Result<(), String>);
 
 impl SettingsWriter {
     fn new(wake: gmux_platform::unix::ipc::Wake) -> Self {
-        Self(Worker::new(wake, Option::take, |(settings, confirmed)| {
-            let result = storage::save("settings.json", &settings)
-                .map_err(|error| format!("Could not save preferences: {error}"));
-            (confirmed || result.is_err()).then_some((confirmed, result))
-        }))
+        Self(Worker::new(
+            "Preferences writer",
+            wake,
+            Option::take,
+            |(settings, confirmed)| {
+                let result = storage::save("settings.json", &settings)
+                    .map_err(|error| format!("Could not save preferences: {error}"));
+                (confirmed || result.is_err()).then_some((confirmed, result))
+            },
+        ))
     }
     fn persist(&self, settings: Settings, confirmed: bool) {
         let _ = self.0.submit(|pending| {
