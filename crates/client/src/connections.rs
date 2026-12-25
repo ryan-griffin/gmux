@@ -573,10 +573,16 @@ fn set_remote_access(
     .is_none()
     {
         storage::with_state_lock("remote-access.json", |path| {
-            let state = storage::try_lock_daemon_state(path.parent().unwrap())?.context(
+            let directory = storage::config_dir();
+            let state = storage::try_lock_daemon_state(&directory)?.context(
                 "The daemon state is in use. Check GMUX_SOCKET before changing remote access.",
             )?;
-            storage::save_locked_at(&state.path().join("remote-access.json"), remote_access)
+            // Save through the locked directory unless a symlink leads elsewhere.
+            if path == directory.join("remote-access.json") {
+                storage::save_locked_at(&state.path().join("remote-access.json"), remote_access)
+            } else {
+                storage::save_locked_at(path, remote_access)
+            }
         })?;
     }
     Ok(())

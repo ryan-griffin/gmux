@@ -59,24 +59,30 @@ impl Checkpoint {
     // Called only by the ordered disk worker. Layout publication is the commit
     // point. A crash before it leaves the previous layout and snapshots usable.
     pub(crate) fn write(self) -> anyhow::Result<Option<String>> {
-        storage::with_state_lock("execution.json", |path| self.write_locked(path, write_pane))
+        storage::with_state_lock("execution.json", |path| {
+            self.write_locked(path, &directory(), write_pane)
+        })
     }
 
     fn write_locked(
         mut self,
         path: &Path,
+        directory: &Path,
         mut write_snapshot: impl FnMut(&Path, u64, &PaneCheckpoint) -> anyhow::Result<()>,
     ) -> anyhow::Result<Option<String>> {
         use std::os::unix::fs::DirBuilderExt;
-        let directory = path.parent().unwrap().join("scrollback");
         // Reclaim interrupted publications before adding another generation.
         // A damaged layout must still remain untouched, as for normal saves.
         let committed: SavedExecution = storage::load_at(path)?;
-        let ready = prune_at(&committed, &directory).and_then(|()| {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&directory)?;
+        let ready = prune_at(&committed, directory).and_then(|()| {
+            if !directory.is_dir() {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(directory)?;
+                // A layout saved through a symlink does not sync this parent.
+                storage::sync_parent_dir(directory)?;
+            }
             // Generation names and all filesystem work belong to this worker.
             if !self.panes.is_empty() {
                 let mut random = [0u8; 16];
@@ -113,10 +119,10 @@ impl Checkpoint {
             }
         }
         if !self.session.scrollback.is_empty() {
-            std::fs::File::open(&directory)?.sync_all()?;
+            std::fs::File::open(directory)?.sync_all()?;
         }
         storage::save_locked_at(path, &self.session)?;
-        if let Err(error) = prune_at(&self.session, &directory) {
+        if let Err(error) = prune_at(&self.session, directory) {
             self.warnings.push(format!("Checkpoint cleanup: {error}"));
         }
         anyhow::ensure!(!directory_failed, "{}", self.warnings.join("; "));
@@ -134,7 +140,7 @@ impl Refresh {
     pub(crate) fn write(mut self) -> anyhow::Result<()> {
         storage::with_state_lock("execution.json", |path| {
             let committed: SavedExecution = storage::load_at(path)?;
-            let directory = path.parent().unwrap().join("scrollback");
+            let directory = directory();
             let mut remaining = MAX_TOTAL_BYTES;
             let mut writes = Vec::new();
             // Only checkpoints accepted at startup belong to the live layout.
@@ -237,8 +243,13 @@ fn owned_name(name: &str) -> Option<u64> {
     (id > 0 && token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
 }
 
+/// Checkpoints stay here even if the layout is a symlink to another directory.
+fn directory() -> std::path::PathBuf {
+    storage::config_dir().join("scrollback")
+}
+
 pub(crate) fn load(id: u64, name: &str, max_bytes: usize) -> anyhow::Result<PaneCheckpoint> {
-    let path = storage::config_dir().join("scrollback").join(name);
+    let path = directory().join(name);
     load_at(id, name, &path, max_bytes).with_context(|| {
         format!(
             "Could not load terminal checkpoint for pane {id} from {}",
@@ -290,14 +301,14 @@ fn load_at(id: u64, name: &str, path: &Path, max_bytes: usize) -> anyhow::Result
 pub(crate) fn save_execution(session: &SavedExecution) -> anyhow::Result<()> {
     storage::with_state_lock("execution.json", |path| {
         storage::save_locked_at(path, session)?;
-        prune_at(session, &path.parent().unwrap().join("scrollback"))
+        prune_at(session, &directory())
     })
 }
 
 pub(crate) fn prune_committed() -> anyhow::Result<()> {
     storage::with_state_lock("execution.json", |path| {
         let session = storage::load_at(path)?;
-        prune_at(&session, &path.parent().unwrap().join("scrollback"))
+        prune_at(&session, &directory())
     })
 }
 fn prune_at(session: &SavedExecution, directory: &Path) -> anyhow::Result<()> {
@@ -407,8 +418,10 @@ mod tests {
                             vec![],
                         )
                         .unwrap();
-                        storage::with_lock_at(path, || checkpoint.write_locked(path, write_pane))
-                            .unwrap();
+                        storage::with_lock_at(path, || {
+                            checkpoint.write_locked(path, cache, write_pane)
+                        })
+                        .unwrap();
                         storage::with_lock_at(path, || {
                             let committed: SavedExecution = storage::load_at(path)?;
                             prune_at(&committed, cache)?;
@@ -430,7 +443,8 @@ mod tests {
         let checkpoint =
             Checkpoint::new(saved_pane(), vec![(2, test_checkpoint(vec![]))], vec![]).unwrap();
         assert!(
-            storage::with_lock_at(&path, || checkpoint.write_locked(&path, write_pane)).is_err()
+            storage::with_lock_at(&path, || checkpoint.write_locked(&path, &cache, write_pane))
+                .is_err()
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"{damaged layout");
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
@@ -453,14 +467,19 @@ mod tests {
         };
 
         assert!(
-            storage::with_lock_at(&path, || checkpoint().write_locked(&path, write_pane)).is_err()
+            storage::with_lock_at(&path, || checkpoint()
+                .write_locked(&path, &cache, write_pane))
+            .is_err()
         );
         let saved: SavedExecution = storage::load_at(&path).unwrap();
         assert_eq!(saved.tabs[0].layout.ids(), [2]);
         assert!(saved.scrollback.is_empty());
 
         std::fs::remove_file(&cache).unwrap();
-        storage::with_lock_at(&path, || checkpoint().write_locked(&path, write_pane)).unwrap();
+        storage::with_lock_at(&path, || {
+            checkpoint().write_locked(&path, &cache, write_pane)
+        })
+        .unwrap();
         let saved: SavedExecution = storage::load_at(&path).unwrap();
         let name = &saved.scrollback[&2];
         let pane = load_at(2, name, &cache.join(name), MAX_PANE_BYTES).unwrap();
@@ -492,7 +511,7 @@ mod tests {
         .unwrap();
         let mut attempts = Vec::new();
         let warning = storage::with_lock_at(&path, || {
-            checkpoint.write_locked(&path, |target, id, pane| {
+            checkpoint.write_locked(&path, &cache, |target, id, pane| {
                 let retry = attempts.contains(&id);
                 attempts.push(id);
                 if id == 4 || (id == 3 && !retry) {

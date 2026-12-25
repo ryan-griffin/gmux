@@ -133,11 +133,11 @@ impl Store {
         let _editing = self.editing.lock().unwrap();
         std::fs::create_dir_all(self.path.parent().unwrap())?;
         // Reload under the writer lock so another client process cannot lose a catalog edit.
-        let (next, output) = storage::with_lock_at(&self.path, || {
-            let mut next: Snapshot = storage::load_at(&self.path)?;
+        let (next, output) = storage::with_state_lock_at(&self.path, |path| {
+            let mut next: Snapshot = storage::load_at(path)?;
             next.normalize();
             let output = operation(&mut next)?;
-            storage::save_locked_at(&self.path, &next)?;
+            storage::save_locked_at(path, &next)?;
             Ok((next, output))
         })?;
         let mut shared = self.shared.lock().unwrap();

@@ -13,6 +13,9 @@ impl Watch {
     ) -> anyhow::Result<Self> {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         std::fs::create_dir_all(directory)?;
+        // Saves through a symlink change only the lock in this directory.
+        let lock =
+            gmux_platform::unix::storage::state_lock_path(&directory.join("connections.json"))?;
         let directory = std::ffi::CString::new(directory.as_os_str().as_encoded_bytes())?;
         let raw = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
         anyhow::ensure!(
@@ -74,7 +77,11 @@ impl Watch {
                     }
                     let name = &buffer[start..end];
                     let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
-                    notify |= name == b"connections.json" || event.mask & libc::IN_Q_OVERFLOW != 0;
+                    notify |= name == b"connections.json"
+                        || lock
+                            .file_name()
+                            .is_some_and(|lock| lock.as_encoded_bytes() == name)
+                        || event.mask & libc::IN_Q_OVERFLOW != 0;
                     offset = end;
                 }
                 if notify {
@@ -128,6 +135,23 @@ mod tests {
             }
             changed(label);
         }
+        // Saves through a symlink replace a file outside the watched directory.
+        let linked = directory.join("linked");
+        std::fs::create_dir(&linked).unwrap();
+        std::os::unix::fs::symlink("linked/catalog.json", &staged).unwrap();
+        std::fs::rename(&staged, &catalog).unwrap();
+        changed("Replacement with a link");
+        for _ in 0..2 {
+            gmux_platform::unix::storage::with_state_lock_at(&catalog, |path| {
+                gmux_platform::unix::storage::save_locked_at(
+                    path,
+                    &crate::connections::Catalog::default(),
+                )
+            })
+            .unwrap();
+            changed("A save through the link");
+        }
+        assert!(catalog.is_symlink() && linked.join("catalog.json").is_file());
         std::fs::remove_dir_all(directory).unwrap();
     }
 }
