@@ -63,7 +63,7 @@ impl Worker {
             Some((job.id, result))
         };
         Self {
-            jobs: worker::Worker::new(wake, VecDeque::pop_front, run),
+            jobs: worker::Worker::new("Persistence worker", wake, VecDeque::pop_front, run),
             next: Cell::new(1),
         }
     }

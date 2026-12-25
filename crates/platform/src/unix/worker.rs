@@ -14,14 +14,17 @@ struct State<Q> {
 /// Runs jobs taken from `Q` in order. Owners choose how pending work is bounded
 /// and coalesced. Dropping the worker finishes pending work first.
 pub struct Worker<Q, R> {
+    name: &'static str,
     state: Arc<(Mutex<State<Q>>, Condvar)>,
     pub results: mpsc::Receiver<R>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl<Q: Default + Send + 'static, R: Send + 'static> Worker<Q, R> {
+    /// `name` identifies the worker in errors.
     /// `run` returns `None` when nobody needs to hear about a job.
     pub fn new<J>(
+        name: &'static str,
         wake: Wake,
         take: impl Fn(&mut Q) -> Option<J> + Send + 'static,
         run: impl Fn(J) -> Option<R> + Send + 'static,
@@ -52,6 +55,7 @@ impl<Q: Default + Send + 'static, R: Send + 'static> Worker<Q, R> {
             }
         });
         Self {
+            name,
             state,
             results,
             thread: Some(thread),
@@ -61,7 +65,7 @@ impl<Q: Default + Send + 'static, R: Send + 'static> Worker<Q, R> {
     pub fn submit<T>(&self, edit: impl FnOnce(&mut Q) -> anyhow::Result<T>) -> anyhow::Result<T> {
         let (lock, ready) = &*self.state;
         let mut state = lock.lock().unwrap();
-        anyhow::ensure!(!state.closed, "Background worker is closed");
+        anyhow::ensure!(!state.closed, "{} is closed", self.name);
         let result = edit(&mut state.pending)?;
         ready.notify_one();
         Ok(result)

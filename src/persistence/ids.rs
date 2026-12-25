@@ -300,9 +300,12 @@ impl IdWorker {
         wake: Wake,
         reserve: impl Fn(u64) -> anyhow::Result<u64> + Send + 'static,
     ) -> Self {
-        Self(Worker::new(wake, Option::take, move |target| {
-            Some((target, reserve(target).map_err(|error| error.to_string())))
-        }))
+        Self(Worker::new(
+            "ID reservation worker",
+            wake,
+            Option::take,
+            move |target| Some((target, reserve(target).map_err(|error| error.to_string()))),
+        ))
     }
 
     fn submit(&self, target: u64) -> anyhow::Result<()> {

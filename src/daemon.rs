@@ -489,6 +489,7 @@ mod tests {
                     directory: PathBuf::from("/tmp"),
                     title: "shell".into(),
                     size: (512, 256),
+                    unread_sequence: 1,
                     ..Default::default()
                 },
                 frame: Some(Frame {
