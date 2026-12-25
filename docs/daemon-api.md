@@ -590,6 +590,8 @@ draws cached history immediately. With a page of cached rows available on
 either side, it sends the final target after 100 ms without input. A refill already
 in flight also coalesces further cached targets. Returning to the live bottom
 skips this debounce so the daemon's current cursor state can arrive promptly.
+It sends `18446744073709551615` as the `row`, because output can move the bottom
+past any specific row before the daemon applies it.
 Near cache edges it requests a refill; cache misses pipeline at the connection's
 frame interval while replies are outstanding, without waiting for a network round
 trip. Commands that depend on the viewport flush the queued target first.

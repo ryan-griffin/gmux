@@ -5,9 +5,14 @@ pub struct Watch {
 }
 impl Watch {
     pub fn new(wake: gmux_platform::unix::ipc::Wake) -> anyhow::Result<Self> {
+        Self::at(&gmux_platform::unix::storage::config_dir(), wake)
+    }
+    fn at(
+        directory: &std::path::Path,
+        wake: gmux_platform::unix::ipc::Wake,
+    ) -> anyhow::Result<Self> {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        let directory = gmux_platform::unix::storage::config_dir();
-        std::fs::create_dir_all(&directory)?;
+        std::fs::create_dir_all(directory)?;
         let directory = std::ffi::CString::new(directory.as_os_str().as_encoded_bytes())?;
         let raw = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
         anyhow::ensure!(
@@ -21,7 +26,7 @@ impl Watch {
                 libc::inotify_add_watch(
                     raw,
                     directory.as_ptr(),
-                    libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE | libc::IN_DELETE,
+                    libc::IN_MOVE | libc::IN_CLOSE_WRITE | libc::IN_DELETE,
                 )
             } >= 0,
             "Could not watch connection settings"
@@ -88,5 +93,41 @@ impl Watch {
 impl Drop for Watch {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn replacing_deleting_and_moving_the_catalog_aside_are_reported() {
+        let directory = std::env::temp_dir().join(format!(
+            "gmux-watch-{}",
+            gmux_platform::unix::identity::daemon_id().unwrap()
+        ));
+        let watch = Watch::at(&directory, gmux_platform::unix::ipc::Wake::new().unwrap()).unwrap();
+        let catalog = directory.join("connections.json");
+        let staged = directory.join("staged");
+        let changed = |label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !watch.changed() {
+                assert!(Instant::now() < deadline, "{label} was not reported");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        for (label, aside) in [("Deletion", false), ("Moving aside", true)] {
+            std::fs::write(&staged, "{}").unwrap();
+            std::fs::rename(&staged, &catalog).unwrap();
+            changed("Replacement");
+            if aside {
+                std::fs::rename(&catalog, directory.join("backup")).unwrap();
+            } else {
+                std::fs::remove_file(&catalog).unwrap();
+            }
+            changed(label);
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -144,6 +144,11 @@ fn viewport() -> Viewport {
     view.frame = Frame {
         cols: 2,
         rows: 2,
+        scrollback: gmux_protocol::Scrollback {
+            total: 100,
+            offset: 98,
+            len: 2,
+        },
         ..Frame::default()
     };
     view.cells = vec![Cell::default(); 4];
@@ -1496,7 +1501,7 @@ fn cached_edge_requests_coalesce_during_refill_but_misses_keep_pipelining() {
 }
 
 #[test]
-fn returning_to_the_live_bottom_does_not_debounce_cursor_synchronization() {
+fn returning_to_the_live_bottom_skips_the_debounce_and_survives_output() {
     let (_manager, _sender, handle) = manager();
     let (connection, mut outgoing, _peer) = command_queue(8);
     let mut session = handle.borrow_mut();
@@ -1522,8 +1527,61 @@ fn returning_to_the_live_bottom_does_not_debounce_cursor_synchronization() {
     );
     assert_eq!(
         wire(outgoing.try_recv().unwrap()),
-        json!({"method":"scroll-to", "pane":1, "row":18, "serial":2})
+        json!({"method":"scroll-to", "pane":1, "row":LIVE_BOTTOM, "serial":2})
     );
+    // Pruning renumbers history rows, but the bottom needs no correction.
+    let update = |origin, scroll_serial| PaneUpdate {
+        header: PaneHeader {
+            meta: session.viewport.meta.clone(),
+            frame: Some(frame),
+            generation: 1,
+            cache_origin: origin,
+            scroll_serial,
+            ..PaneHeader::default()
+        },
+        cells: vec![],
+    };
+    for update in [update(5, 1), update(10, 2)] {
+        let changes = session
+            .viewport
+            .apply(update, true, Instant::now())
+            .unwrap();
+        assert_eq!(changes.scroll, None);
+    }
+    assert!(!session.scroll_pending());
+}
+
+#[test]
+fn scrolling_further_down_stays_live_while_output_moves_the_bottom() {
+    // GTK keeps its own position until the daemon acknowledges the scroll.
+    let mut view = viewport();
+    let now = Instant::now();
+    let set_total = |view: &mut Viewport, total| {
+        let mut frame = view.frame;
+        frame.scrollback.total = total;
+        let header = PaneHeader {
+            meta: view.meta.clone(),
+            frame: Some(frame),
+            ..PaneHeader::default()
+        };
+        let update = PaneUpdate {
+            header,
+            cells: vec![],
+        };
+        view.apply(update, true, now).unwrap();
+    };
+    view.scroll_to(98, now);
+    assert_eq!(view.scroll_target, Some(LIVE_BOTTOM));
+    // Pruning a full history lowers the total before output raises it again.
+    for (total, row) in [(60, 58), (90, 61), (150, 104)] {
+        set_total(&mut view, total);
+        view.scroll_to(view.downward_target(row), now);
+        assert_eq!(view.scroll_target, Some(LIVE_BOTTOM), "row {row}");
+    }
+    // Scrolling up leaves live output, even below where the bottom was at first.
+    view.scroll_to(101, now);
+    assert_eq!(view.scroll_target, Some(101));
+    assert_eq!(view.downward_target(102), 102);
 }
 
 #[test]
@@ -2017,10 +2075,11 @@ fn commands_follow_the_latest_scroll_target_under_backpressure() {
     meta.id = 2;
     manager.metadata.insert(2, meta);
     let other = manager.attach(2, &Theme::adwaita(true)).unwrap();
+    other.borrow_mut().viewport.frame = history_frame(4);
 
     // Fill the command queue and coalesce wheel events into the latest
     // target. Other panes and queued commands keep their order.
-    other.borrow_mut().scroll_to(30);
+    other.borrow_mut().scroll_to(10);
     session
         .borrow()
         .key("a", layout(b'a' as u32), 0, KeyAction::Press, "a")
@@ -2030,7 +2089,7 @@ fn commands_follow_the_latest_scroll_target_under_backpressure() {
     assert!(session.borrow().scroll_pending());
     assert_eq!(
         wire(receiver.try_recv().unwrap()),
-        json!({"method":"scroll-to","pane":2,"row":30,"serial":1})
+        json!({"method":"scroll-to","pane":2,"row":10,"serial":1})
     );
     assert_eq!(wire(receiver.try_recv().unwrap())["method"], "key");
     // The next command releases the coalesced target ahead of itself so

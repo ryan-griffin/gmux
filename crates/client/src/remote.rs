@@ -1594,6 +1594,10 @@ impl RemoteSession {
     pub fn selection(&self) -> Option<Selection> {
         self.viewport.selection()
     }
+    /// Scroll down to a row, staying at the live bottom once it was requested.
+    pub fn scroll_down_to(&mut self, row: u64) {
+        self.scroll_to(self.viewport.downward_target(row));
+    }
     pub fn scroll_to(&mut self, row: u64) {
         let changes = self.viewport.scroll_to(row, Instant::now());
         let _ = self.enqueue_scroll(changes.scroll);

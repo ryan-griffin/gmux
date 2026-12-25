@@ -7,7 +7,7 @@ use std::{
 };
 
 type SnapshotCallback = Box<dyn Fn(&gtk::Snapshot, i32, i32)>;
-type ScrollCallback = Box<dyn Fn(u64)>;
+type ScrollCallback = Box<dyn Fn(u64, bool)>;
 
 mod imp {
     use super::*;
@@ -30,6 +30,10 @@ mod imp {
         pub scroll_pending: Cell<bool>,
         pub syncing: Cell<bool>,
         pub scroll_row: Cell<u64>,
+        /// The user scrolled since output last moved a view at the live bottom.
+        pub scrolled: Cell<bool>,
+        /// The bottom row a scrollbar click is moving to.
+        pub paging_to_bottom: Cell<Option<u64>>,
         pub row_height: Cell<f64>,
     }
 
@@ -53,6 +57,8 @@ mod imp {
                 scroll_pending: Cell::default(),
                 syncing: Cell::default(),
                 scroll_row: Cell::default(),
+                scrolled: Cell::default(),
+                paging_to_bottom: Cell::default(),
                 row_height: Cell::new(22.0),
             }
         }
@@ -138,11 +144,20 @@ mod imp {
                         return;
                     }
                     let row = (adjustment.value() / imp.row_height.get()).round() as u64;
-                    if imp.scroll_row.replace(row) != row
+                    let previous = imp.scroll_row.replace(row);
+                    if previous != row
                         && let Some(callback) = &*imp.scroll_callback.borrow()
                     {
                         imp.scroll_pending.set(true);
-                        callback(row);
+                        imp.scrolled.set(true);
+                        let down = row > previous;
+                        // Output can move the bottom while GTK animates toward it.
+                        let paging = imp.paging_to_bottom.get();
+                        let reached = down && paging.is_some_and(|bottom| row >= bottom);
+                        if reached || !down {
+                            imp.paging_to_bottom.set(None);
+                        }
+                        callback(if reached { u64::MAX } else { row }, down);
                     }
                 });
                 self.adjustment_handler.replace(Some(handler));
@@ -390,7 +405,18 @@ impl TerminalCanvas {
         self.queue_draw();
     }
 
-    pub fn set_scroll_func(&self, callback: impl Fn(u64) + 'static) {
+    /// Record whether a scrollbar click or drag is going to the current bottom.
+    pub fn scrollbar_target(&self, value: f64) {
+        let imp = self.imp();
+        let scrollback = imp.scrollback.get();
+        let bottom = scrollback.total.saturating_sub(scrollback.len);
+        let row = (value / imp.row_height.get()).round() as u64;
+        imp.paging_to_bottom.set((row >= bottom).then_some(bottom));
+    }
+
+    /// Called with the new top row, or `u64::MAX` for the live bottom, and whether
+    /// the user scrolled down to it.
+    pub fn set_scroll_func(&self, callback: impl Fn(u64, bool) + 'static) {
         *self.imp().scroll_callback.borrow_mut() = Some(Box::new(callback));
     }
 
@@ -412,6 +438,21 @@ impl TerminalCanvas {
         self.configure_adjustment(self.imp().row_height.get());
     }
 
+    /// GTK animates scrolling toward positions fixed when it began. Once output has
+    /// moved the bottom, its next frame would scroll back into history.
+    fn stop_scrolling(&self, adjustment: &gtk::Adjustment) {
+        // Setting a value ends the animation of a scrollbar click.
+        self.imp().syncing.set(true);
+        adjustment.set_value(adjustment.value());
+        self.imp().syncing.set(false);
+        if let Some(scroller) = self.parent().and_downcast::<gtk::ScrolledWindow>()
+            && scroller.is_kinetic_scrolling()
+        {
+            scroller.set_kinetic_scrolling(false);
+            scroller.set_kinetic_scrolling(true);
+        }
+    }
+
     fn configure_adjustment(&self, previous_row_height: f64) {
         let imp = self.imp();
         let Some(adjustment) = imp.vadjustment.borrow().clone() else {
@@ -424,6 +465,12 @@ impl TerminalCanvas {
         let value = if imp.scroll_pending.get() || scrollback.offset == imp.scroll_row.get() {
             adjustment.value() / previous_row_height * height
         } else {
+            // Output, search or another command moved the view.
+            imp.paging_to_bottom.set(None);
+            let live = scrollback.offset + scrollback.len >= scrollback.total;
+            if live && imp.scrolled.take() {
+                self.stop_scrolling(&adjustment);
+            }
             scrollback.offset as f64 * height
         };
         imp.syncing.set(true);

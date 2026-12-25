@@ -14,6 +14,9 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const CACHED_SCROLL_SETTLE: Duration = Duration::from_millis(100);
+/// Output can move the bottom before the daemon applies a scroll. Target the bottom
+/// itself, because its current row can be history by then.
+const LIVE_BOTTOM: u64 = u64::MAX;
 const MAX_RESIDENT_PIXELS: usize = 128 * 1024 * 1024;
 static NO_HYPERLINKS: gmux_protocol::hyperlinks::Hyperlinks =
     gmux_protocol::hyperlinks::Hyperlinks {
@@ -218,7 +221,7 @@ impl Viewport {
                 self.text_revision = self.text_revision.wrapping_add(1);
                 update.changed = true;
             }
-            if let Some(target) = self.scroll_target {
+            if let Some(target) = self.scroll_target.filter(|row| *row != LIVE_BOTTOM) {
                 let target = target.saturating_sub(removed);
                 self.scroll_target = Some(target);
                 self.pending_scroll.set(Some(target));
@@ -351,7 +354,19 @@ impl Viewport {
             scroll: self.due_scroll(now),
         })
     }
+    /// Where scrolling down to `row` should go. Callers keep their own position while
+    /// a scroll is pending, so output can move the bottom past it. Continuing down
+    /// after reaching the bottom still means live output.
+    pub fn downward_target(&self, row: u64) -> u64 {
+        match self.scroll_target {
+            Some(LIVE_BOTTOM) => LIVE_BOTTOM,
+            _ => row,
+        }
+    }
     pub fn scroll_to(&mut self, row: u64, now: Instant) -> ViewChanges {
+        let displayed = self.snapshot().frame.scrollback;
+        let at_bottom = row >= displayed.total.saturating_sub(displayed.len);
+        let row = if at_bottom { LIVE_BOTTOM } else { row };
         self.scroll_target = Some(row);
         let predicted = self.predict(row);
         if predicted {
@@ -362,12 +377,6 @@ impl Viewport {
         self.pending_scroll.set(Some(row));
         // Returning to the live bottom needs the daemon's current cursor state,
         // which may be absent from a historical viewport. Skip the cache debounce.
-        let at_bottom = row
-            >= self
-                .frame
-                .scrollback
-                .total
-                .saturating_sub(self.frame.scrollback.len);
         self.scroll_defer_until.set(
             (predicted
                 && !at_bottom
