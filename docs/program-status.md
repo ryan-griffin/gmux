@@ -13,8 +13,9 @@ removed for display.
 
 Status reports do not produce desktop notifications or unread alerts. An unread
 alert adds a small dot to the activity icon's corner, using the same sidebar slot.
-With no reported activity, the dot appears alone. Reading the alert removes the
-dot without acknowledging program results or changing the reported state.
+With no reported activity, or only idle records, the dot appears alone. Reading
+the alert removes the dot without acknowledging program results or changing the
+reported state.
 
 Blocked records take priority over errors, finished work, working records and
 idle records, in that order. Within a pane, equal-priority records use lexical ID
@@ -42,7 +43,8 @@ Blocked work takes priority over failures, paused progress, finished work, worki
 reports and idle reports. Determinate work precedes indeterminate work; other ties
 use the lowest pane ID. The icon uses the same loading, error and pause symbols
 for either protocol, with question and check symbols for blocked and finished
-program status. OSC 9;4 at 100 percent still means working, not finished.
+program status. Idle tabs show no icon. OSC 9;4 at 100 percent still means
+working, not finished.
 
 CLI and socket `progress` and `program_status` fields remain independent protocol
 summaries. Toolkit-independent clients can use `gmux_client::activity` for the
