@@ -10,6 +10,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Holds a repository's refs, including HEAD, when it uses the reftable format.
+pub(super) const REFTABLE: &str = "reftable";
+
 pub(super) enum Change {
     File {
         directory: PathBuf,
@@ -60,7 +63,20 @@ impl Watches {
         }
     }
 
-    fn remove(&mut self, path: &Path) {
+    /// Remove a directory's watch and those of the directories below it.
+    fn remove_below(&mut self, directory: &Path) {
+        let below: Vec<_> = self
+            .paths
+            .keys()
+            .filter(|path| path.starts_with(directory))
+            .cloned()
+            .collect();
+        for path in below {
+            self.remove(&path);
+        }
+    }
+
+    pub(super) fn remove(&mut self, path: &Path) {
         let Some(wd) = self.paths.remove(path) else {
             return;
         };
@@ -147,21 +163,41 @@ impl Watches {
                         | libc::IN_MOVE_SELF
                         | libc::IN_UNMOUNT)
                     != 0;
-                if !lost && name != "HEAD" && name != ".git" {
+                // Reftable repositories replace this list on every ref update and
+                // leave HEAD itself as a constant stub.
+                let reftable = name == "tables.list";
+                let store = reftable || name == REFTABLE;
+                if !lost && !store && name != "HEAD" && name != ".git" {
                     continue;
                 }
                 if let Some(paths) = self.descriptors.get(&event.wd) {
-                    for directory in paths {
+                    for path in paths {
+                        let directory = match path.parent() {
+                            Some(repository) if reftable && path.ends_with(REFTABLE) => repository,
+                            _ if reftable => continue,
+                            _ => path,
+                        };
                         changes.push(Change::File {
-                            directory: directory.clone(),
-                            head: name == "HEAD",
+                            directory: directory.to_path_buf(),
+                            head: store || name == "HEAD",
                             lost,
                         });
+                        if lost && path.ends_with(REFTABLE) {
+                            changes.extend(path.parent().map(|repository| Change::File {
+                                directory: repository.to_path_buf(),
+                                head: true,
+                                lost: false,
+                            }));
+                        }
                     }
                 }
                 if lost && let Some(paths) = self.descriptors.remove(&event.wd) {
-                    for path in paths {
-                        self.paths.remove(&path);
+                    for path in &paths {
+                        self.paths.remove(path);
+                    }
+                    // Watches below a moved directory still follow the old one.
+                    for path in &paths {
+                        self.remove_below(path);
                     }
                     if event.mask & libc::IN_IGNORED == 0 {
                         unsafe {
