@@ -186,6 +186,7 @@ impl Ui {
                             if let Some(dialog) = close.upgrade() {
                                 dialog.close();
                             }
+                            ui.return_to_terminal();
                         }
                         Err(error) => ui.message(&error.to_string()),
                     },
@@ -348,7 +349,9 @@ impl Ui {
             }
         });
         let filter_list = list.clone();
-        search.connect_search_changed(move |entry| {
+        // The delayed search-changed signal would let Enter run a command that
+        // matched an earlier query.
+        search.connect_changed(move |entry| {
             let query = Query::new(&entry.text());
             for (_, command) in &command_rows {
                 scores[command.action].0.set(query.score(command));

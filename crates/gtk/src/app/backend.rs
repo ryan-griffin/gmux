@@ -112,12 +112,28 @@ impl Ui {
             Err(error) => callback(self, Err(error)),
         }
     }
+    /// Run a tab command that the user chose in this window.
     pub(super) fn run_command(self: &Rc<Self>, command: Command) {
-        self.command(command, |ui, result| {
-            if let Err(error) = result {
-                ui.message(&error.to_string());
-            }
+        self.command(command, |ui, result| match result {
+            Ok(_) => ui.return_to_terminal(),
+            Err(error) => ui.message(&error.to_string()),
         });
+    }
+    /// Leave an open sidebar that covers the terminal once the user's tab command is
+    /// done. Changes from elsewhere keep it open, as does a filter hiding the active tab.
+    pub(super) fn return_to_terminal(self: &Rc<Self>) {
+        if !self.split.is_collapsed() || !self.split.shows_sidebar() {
+            return;
+        }
+        let shown = self
+            .tabs
+            .borrow()
+            .iter()
+            .find(|tab| Some(tab.id) == self.active.get() && self.tab_is_visible(tab))
+            .map(|tab| tab.id);
+        if let Some(id) = shown {
+            self.switch(id);
+        }
     }
     pub(super) fn command(
         self: &Rc<Self>,
@@ -222,7 +238,7 @@ impl Ui {
             return Ok(result);
         };
         let previous_active = self.active.get();
-        let previous_focus = gtk::prelude::GtkWindowExt::focus(&self.window);
+        let previous_focus = self.focus_widget();
         // Split geometry belongs to this window. Keep ratios for surviving split nodes.
         for saved in &mut state.tabs {
             if let Some(tab) = self.tabs.borrow().iter().find(|tab| tab.id == saved.id) {
@@ -339,15 +355,17 @@ impl Ui {
                 .enumerate()
                 .any(|(index, tab)| order[&tab.id] != index)
             {
-                self.changing.set(true);
                 tabs.sort_by_key(|tab| order[&tab.id]);
-                for tab in tabs.iter() {
-                    self.sidebar.remove(&tab.row);
-                }
-                for tab in tabs.iter() {
-                    self.sidebar.append(&tab.row);
-                }
-                self.changing.set(false);
+                // Sorting in place keeps the selected row and keyboard focus, which
+                // removing and adding the rows again would lose.
+                let rows: HashMap<_, _> = tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, tab)| (tab.row.clone(), index))
+                    .collect();
+                self.sidebar
+                    .set_sort_func(move |a, b| rows.get(a).cmp(&rows.get(b)).into());
+                self.sidebar.unset_sort_func();
             }
         }
         self.filter.set(state.filter);
@@ -358,23 +376,32 @@ impl Ui {
             .iter()
             .find(|tab| Some(tab.id) == state.active)
             .is_some_and(|tab| self.tab_is_visible(tab));
-        if state.active == previous_active && !visible && !reveal {
+        if reveal {
+            match state.active {
+                Some(active) => self.switch(active),
+                None => self.show_empty(),
+            }
+            self.refresh_metadata();
+            self.reveal_result(&result);
+            return Ok(result);
+        }
+        let shown = if visible {
+            state.active
+        } else {
+            state.active.and_then(|_| self.visible_selection())
+        };
+        if state.active == previous_active && !visible {
             // Typing in the sidebar can hide the active row without changing its terminal.
             self.subscribe_visible();
             self.update_tab_actions(state.active.is_some());
-        } else if state.active.is_some() && (reveal || visible) {
-            self.switch(state.active.unwrap());
-        } else if state.active.is_some() {
-            self.set_filter(state.filter);
+            self.restore_focus(previous_focus);
+        } else if let Some(shown) = shown {
+            self.show_tab_keeping_focus(shown, previous_focus);
         } else {
             self.show_empty();
+            self.restore_focus(previous_focus);
         }
         self.refresh_metadata();
-        if reveal {
-            self.reveal_result(&result);
-        } else if let Some(focus) = previous_focus.filter(|widget| widget.is_mapped()) {
-            focus.grab_focus();
-        }
         Ok(result)
     }
     fn reveal_result(self: &Rc<Self>, result: &CommandResult) {

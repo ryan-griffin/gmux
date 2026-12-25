@@ -311,6 +311,12 @@ impl Ui {
         let Some(w) = tabs.iter().find(|w| w.id == tab) else {
             return;
         };
+        let focused = self.focus_widget().filter(|widget| {
+            self.active.get() == Some(tab)
+                && widget.is::<crate::terminal_canvas::TerminalCanvas>()
+                && widget.is_ancestor(&w.content)
+        });
+        let content = w.content.clone();
         // Detach each terminal before destroying its old split containers.
         for pane in w.panes.values() {
             detach(&pane.root);
@@ -328,6 +334,14 @@ impl Ui {
         w.content.append(&widget);
         for p in w.panes.values() {
             p.set_active(p.id == w.active);
+        }
+        drop(tabs);
+        // GTK keeps reporting the reparented terminal as focused, then moves focus
+        // elsewhere unless it is focused again.
+        if let Some(widget) = focused.filter(|widget| widget.is_ancestor(&content)) {
+            let changing = self.changing.replace(true);
+            widget.grab_focus();
+            self.changing.set(changing);
         }
     }
     pub(super) fn switch(self: &Rc<Self>, id: TabRef) {
@@ -400,6 +414,43 @@ impl Ui {
         }
         self.changing.set(false);
         self.mark_dirty();
+    }
+    /// Show a tab for a change the user did not make in this window. Focus stays in
+    /// `focused`, such as a search field or dialog. If the change removed that widget,
+    /// focus moves to the nearest place that leaves dialogs and the sidebar open.
+    pub(super) fn show_tab_keeping_focus(
+        self: &Rc<Self>,
+        id: TabRef,
+        focused: Option<gtk::Widget>,
+    ) {
+        self.refresh_tab_title(id);
+        self.show_tab(id, false);
+        self.restore_focus(focused);
+    }
+    pub(super) fn restore_focus(self: &Rc<Self>, focused: Option<gtk::Widget>) {
+        if let Some(widget) = focused.as_ref().filter(|widget| widget.is_mapped()) {
+            // Grabbing focus again would select all the text in an entry.
+            if self.focus_widget().as_ref() != Some(widget) {
+                widget.grab_focus();
+            }
+        } else if let Some(dialog) = self.window.visible_dialog() {
+            // The change replaced a row in this dialog. A dialog that had no focus,
+            // such as an editor waiting for its reply, keeps its own state.
+            if focused.is_some() {
+                dialog.child_focus(gtk::DirectionType::TabForward);
+            }
+        } else if self.split.is_collapsed() && self.split.shows_sidebar() {
+            // The open sidebar covers the terminal.
+            match self.sidebar.selected_row().filter(|row| row.is_visible()) {
+                Some(row) => row.grab_focus(),
+                None => self.sidebar_search.grab_focus(),
+            };
+        } else if let Some(id) = self.active.get() {
+            self.show_tab(id, true);
+        }
+    }
+    pub(super) fn focus_widget(&self) -> Option<gtk::Widget> {
+        gtk::prelude::GtkWindowExt::focus(&self.window)
     }
     pub(super) fn update_tab_actions(&self, enabled: bool) {
         if !enabled {
@@ -524,6 +575,7 @@ impl Ui {
             .find(|w| w.panes.contains_key(&id))
             .map(|w| w.id)
             .ok_or_else(|| anyhow::anyhow!("Pane {id} does not exist"))?;
+        let focused = self.focus_widget();
         self.sessions.borrow_mut().close(id);
         let was_active = self.active.get() == Some(tab);
         let remaining = {
@@ -551,7 +603,7 @@ impl Ui {
         if remaining {
             self.rebuild(tab);
             if was_active {
-                self.switch(tab);
+                self.show_tab_keeping_focus(tab, focused);
             }
         } else {
             let (w, index) = {
@@ -579,9 +631,10 @@ impl Ui {
                         .map(|tab| tab.id)
                 };
                 if let Some(next) = next {
-                    self.switch(next);
+                    self.show_tab_keeping_focus(next, focused);
                 } else {
                     self.show_empty();
+                    self.restore_focus(focused);
                 }
             }
         }

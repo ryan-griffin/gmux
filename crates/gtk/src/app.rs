@@ -704,7 +704,13 @@ impl Ui {
         self.search_next.set_sensitive(total > 0);
     }
     pub(super) fn message(&self, message: &str) {
-        self.toast.add_toast(adw::Toast::new(message));
+        // Errors contain names and paths, which are not markup.
+        self.toast.add_toast(
+            adw::Toast::builder()
+                .title(message)
+                .use_markup(false)
+                .build(),
+        );
     }
     pub(super) fn notify(&self, tab: Option<TabRef>, pane: PaneRef, message: Notification) {
         let reference = pane;

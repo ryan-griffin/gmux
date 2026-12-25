@@ -47,7 +47,7 @@ impl EditorDialog {
             false
         }
     }
-    pub fn create(&self, title: &str, parent: &impl IsA<gtk::Widget>) -> Option<adw::Dialog> {
+    pub fn create(&self, title: &str, parent: &adw::ApplicationWindow) -> Option<adw::Dialog> {
         if self.present(parent) {
             return None;
         }
@@ -58,7 +58,18 @@ impl EditorDialog {
             .build();
         self.dialog.set(Some(&dialog));
         let current = self.dialog.clone();
-        dialog.connect_closed(move |_| current.set(None));
+        let parent = parent.downgrade();
+        dialog.connect_closed(move |_| {
+            current.set(None);
+            // Libadwaita returns focus to the list row that opened the editor. Saving
+            // or removing can replace that row, and without focus Escape does nothing.
+            if let Some(window) = parent.upgrade()
+                && gtk::prelude::GtkWindowExt::focus(&window).is_none()
+                && let Some(manager) = window.visible_dialog()
+            {
+                manager.child_focus(gtk::DirectionType::TabForward);
+            }
+        });
         Some(dialog)
     }
 }

@@ -207,6 +207,7 @@ impl Store {
                     );
                 }
                 validate_directories(local, &mut directories)?;
+                drop_home_directories(local, &mut directories);
                 let name = state.catalog.validate_name(&name, None)?;
                 let workspace = state.catalog.reserve_id()?;
                 state.catalog.workspaces.push(WorkspaceDefinition {
@@ -235,7 +236,12 @@ impl Store {
                     .iter_mut()
                     .find(|w| w.id == workspace)
                     .ok_or_else(|| anyhow::anyhow!("Workspace no longer exists"))?;
-                let mut directories = directories.unwrap_or_else(|| definition.directories.clone());
+                // Saved directories may have disappeared since. Check only the new ones.
+                let unchanged = match directories {
+                    Some(_) => BTreeMap::new(),
+                    None => definition.directories.clone(),
+                };
+                let mut directories = directories.unwrap_or_default();
                 directories.extend(directory_updates);
                 if let Some(directory) = directory {
                     directories.insert(
@@ -251,7 +257,9 @@ impl Store {
                 if let Some(name) = name {
                     definition.name = name;
                 }
-                definition.directories = directories;
+                definition.directories = unchanged;
+                definition.directories.extend(directories);
+                drop_home_directories(local, &mut definition.directories);
                 Ok(CommandOutput::Workspace { workspace })
             }
             Command::WorkspaceRemove { workspace } => {
@@ -456,10 +464,13 @@ fn validate_directories(
             );
         }
     }
+    Ok(())
+}
+/// Home is the default, so only other directories are saved.
+fn drop_home_directories(local: Option<DaemonId>, directories: &mut BTreeMap<DaemonId, PathBuf>) {
     directories.retain(|&machine, path| {
         path != Path::new("~") && !(Some(machine) == local && *path == home())
     });
-    Ok(())
 }
 
 pub struct Subscription {
@@ -769,6 +780,38 @@ mod tests {
         assert_eq!(saved.name, "Project");
         assert_eq!(saved.directories.get(&f.local), directories.get(&f.local));
         assert!(!saved.directories.contains_key(&f.remote));
+    }
+
+    #[test]
+    fn workspace_edits_keep_saved_directories_that_no_longer_exist() {
+        let f = Fixture::new();
+        let workspace = f.workspace("Project");
+        let missing = f.path.join("missing");
+        std::fs::create_dir_all(&missing).unwrap();
+        let edit = |name: Option<&str>, directory: Option<&Path>, updates| {
+            f.store.command(
+                f.local,
+                Command::WorkspaceEdit {
+                    workspace,
+                    name: name.map(Into::into),
+                    directory: directory.map(Into::into),
+                    directories: None,
+                    directory_updates: updates,
+                },
+            )
+        };
+        edit(None, Some(&missing), BTreeMap::new()).unwrap();
+        std::fs::remove_dir(&missing).unwrap();
+        let remote = BTreeMap::from([(f.remote, PathBuf::from("/srv"))]);
+        edit(Some("Renamed"), None, remote).unwrap();
+        assert!(edit(None, Some(&missing), BTreeMap::new()).is_err());
+        let state = f.store.snapshot().0;
+        let saved = &state.catalog.workspaces[0];
+        assert_eq!(saved.name, "Renamed");
+        assert_eq!(
+            saved.directories,
+            BTreeMap::from([(f.local, missing), (f.remote, PathBuf::from("/srv"))])
+        );
     }
 
     #[test]
