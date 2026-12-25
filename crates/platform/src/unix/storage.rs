@@ -293,41 +293,131 @@ pub fn with_state_lock<T>(
     std::fs::create_dir_all(&directory)?;
     let path = directory.join(name);
     std::fs::create_dir_all(path.parent().unwrap())?;
-    with_lock_at(&path, || operation(&path))
+    with_state_lock_at(&path, operation)
 }
+/// Lock a state file that may be a symlink and pass on the file it leads to.
+/// Use only that path for the operation, as the link can change meanwhile.
+/// Only the lock beside the target is held, so writers that reach the same file
+/// through different links exclude each other and cannot deadlock.
+pub fn with_state_lock_at<T>(
+    path: &Path,
+    operation: impl FnOnce(&Path) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    loop {
+        let target = link_target(path)?;
+        let _lock = lock_state(target.as_deref().unwrap_or(path))?;
+        // The link may have been redirected while waiting for the lock.
+        if link_target(path)? != target {
+            continue;
+        }
+        let Some(target) = target else {
+            return operation(path);
+        };
+        // Closing the lock beside the link tells its watchers about the save.
+        // Open it first so that a save they would miss is not made.
+        let _notice = open_state_lock(path)?;
+        return operation(&target);
+    }
+}
+
+/// The file a symlink leads to, which may not exist yet, without symlinks in
+/// its path. `None` if `path` is not a symlink.
+fn link_target(path: &Path) -> anyhow::Result<Option<PathBuf>> {
+    use std::io::ErrorKind;
+    let resolve = || {
+        match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_symlink() => {}
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+            _ => return Ok(None),
+        }
+        // `canonicalize` can skip permission checks that a load is subject to.
+        match path.metadata().and_then(|_| path.canonicalize()) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            result => return result.map(Some),
+        }
+        // Only the last link's target may be missing, not its directory.
+        let mut target = path.to_owned();
+        // The kernel follows 40 links. More means they have become a loop since.
+        for _ in 0..=40 {
+            let parent = target.parent().unwrap_or(Path::new("/")).canonicalize()?;
+            // `file_name` ignores a trailing slash, which only a directory may have.
+            let name = target
+                .file_name()
+                .filter(|name| {
+                    let target = target.as_os_str().as_encoded_bytes();
+                    target.ends_with(name.as_encoded_bytes())
+                })
+                .ok_or(ErrorKind::IsADirectory)?;
+            target = parent.join(name);
+            match target.read_link() {
+                Ok(next) => target = parent.join(next),
+                // Still missing, or just created by another writer.
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput) =>
+                {
+                    return Ok(Some(target));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::from_raw_os_error(libc::ELOOP))
+    };
+    resolve().map_err(|error| {
+        anyhow::anyhow!(
+            "Could not follow {}: {error}",
+            diagnostic_path(path).display()
+        )
+    })
+}
+
 #[cfg(test)]
 fn save_at<T: Serialize + serde::de::DeserializeOwned + Default>(
     path: &Path,
     value: &T,
 ) -> anyhow::Result<()> {
-    with_lock_at(path, || save_locked_at(path, value))
+    with_state_lock_at(path, |path| save_locked_at(path, value))
 }
 
-fn open_state_lock(path: &Path) -> anyhow::Result<File> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+/// The writer lock beside a state file. Writers close it after publication, so
+/// watchers can observe saves through symlinks here.
+pub fn state_lock_path(path: &Path) -> anyhow::Result<PathBuf> {
     let name = path.file_name().context("Invalid state path")?;
     let mut lock_name = std::ffi::OsString::from(".");
     lock_name.push(name);
     lock_name.push(".lock");
-    Ok(open_lock(&parent.join(lock_name))?)
+    Ok(path.with_file_name(lock_name))
 }
 
-/// Hold the state writer lock through publication and any dependent cleanup.
-pub fn with_lock_at<T>(
-    path: &Path,
-    operation: impl FnOnce() -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
+fn open_state_lock(path: &Path) -> anyhow::Result<File> {
+    open_lock(&state_lock_path(path)?).map_err(|error| {
+        anyhow::anyhow!(
+            "Could not lock {}: {error}",
+            diagnostic_path(path).display()
+        )
+    })
+}
+
+fn lock_state(path: &Path) -> anyhow::Result<File> {
     use std::os::fd::AsRawFd;
     let lock = open_state_lock(path)?;
     loop {
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            break;
+            return Ok(lock);
         }
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::Interrupted {
             return Err(error.into());
         }
     }
+}
+
+/// Hold the state writer lock through publication and any dependent cleanup.
+/// This does not follow symlinks. See `with_state_lock_at` for files that may be.
+pub fn with_lock_at<T>(
+    path: &Path,
+    operation: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let _lock = lock_state(path)?;
     operation()
 }
 
@@ -343,7 +433,8 @@ pub fn try_with_lock_at<T>(
     operation().map(Some)
 }
 
-/// The caller must hold this path's state writer lock.
+/// The caller must hold this path's state writer lock. A symlink would be
+/// replaced, so pass the path given by `with_state_lock_at`.
 pub fn save_locked_at<T: Serialize + serde::de::DeserializeOwned + Default>(
     path: &Path,
     value: &T,
@@ -352,7 +443,8 @@ pub fn save_locked_at<T: Serialize + serde::de::DeserializeOwned + Default>(
 }
 
 /// Stage and sync the file before applying dependent configuration. A rejected
-/// preparation leaves the old file intact. The caller must hold its writer lock.
+/// preparation leaves the old file intact. The same rules for `path` apply as
+/// for `save_locked_at`.
 pub fn save_prepared_locked_at<T: Serialize + serde::de::DeserializeOwned + Default>(
     path: &Path,
     value: &T,
@@ -423,7 +515,12 @@ pub fn atomic_write_file_at(
         {
             Ok(file) => break (temp, file),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                anyhow::bail!(
+                    "Could not write {}: {error}",
+                    diagnostic_path(path).display()
+                );
+            }
         }
     };
     struct Temporary(PathBuf);
@@ -491,6 +588,132 @@ mod tests {
         assert!(load_at::<Record>(&file).is_err());
         assert!(save_at(&file, &Record::default()).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn saves_keep_symlinks_and_update_the_file_they_lead_to() {
+        use std::os::unix::fs::symlink;
+        let path = test_directory();
+        let (config, linked) = (path.join("config"), path.join("linked"));
+        std::fs::create_dir(&config).unwrap();
+        std::fs::create_dir(&linked).unwrap();
+        let file = config.join("state.json");
+        let target = linked.join("target.json");
+        symlink("../linked/hop.json", &file).unwrap();
+        symlink("target.json", linked.join("hop.json")).unwrap();
+        // The first save creates the missing target. The second replaces it.
+        for sequence in [1, 2] {
+            let record = Record {
+                sequence,
+                ..Record::default()
+            };
+            save_at(&file, &record).unwrap();
+            assert!(file.is_symlink() && linked.join("hop.json").is_symlink());
+            assert!(!target.is_symlink());
+            assert_eq!(load_at::<Record>(&target).unwrap().sequence, sequence);
+        }
+        assert!(linked.join(".target.json.lock").is_file());
+        assert_eq!(std::fs::read_dir(&linked).unwrap().count(), 3);
+
+        // Writers that reach the file from elsewhere must wait for each other.
+        let other = path.join("other.json");
+        symlink(&target, &other).unwrap();
+        with_state_lock_at(&file, |locked| {
+            assert_eq!(link_target(&other)?.as_deref(), Some(locked));
+            assert!(try_with_lock_at(&target, || Ok(()))?.is_none());
+            // Redirecting the link meanwhile must not redirect the save.
+            std::fs::remove_file(&file)?;
+            symlink("elsewhere.json", &file)?;
+            save_locked_at(locked, &Record::default())
+        })
+        .unwrap();
+        assert_eq!(load_at::<Record>(&target).unwrap().sequence, 0);
+        assert!(file.is_symlink() && !config.join("elsewhere.json").exists());
+
+        // A link that cannot be written through is an error, not replaced.
+        for (unusable, reason) in [
+            ("missing/target.json", "No such file or directory"),
+            ("missing/", "is a directory"),
+            ("state.json", "Too many levels of symbolic links"),
+        ] {
+            std::fs::remove_file(&file).unwrap();
+            symlink(unusable, &file).unwrap();
+            let error = save_at(&file, &Record::default()).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(std::fs::read_link(&file).unwrap(), Path::new(unusable));
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn a_link_redirected_while_waiting_for_its_lock_is_followed_again() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let path = test_directory();
+        let (file, current) = (path.join("state.json"), path.join("current"));
+        for directory in ["old", "new"] {
+            std::fs::create_dir(path.join(directory)).unwrap();
+            save_at(&path.join(directory).join("state.json"), &Record::default()).unwrap();
+        }
+        symlink("old", &current).unwrap();
+        symlink("current/state.json", &file).unwrap();
+        std::thread::scope(|scope| {
+            with_lock_at(&path.join("old/state.json"), || {
+                scope.spawn(|| {
+                    let record = Record {
+                        sequence: 1,
+                        ..Record::default()
+                    };
+                    save_at(&file, &record).unwrap();
+                });
+                // Redirect the directory once the save waits for the old lock.
+                let lock = state_lock_path(&path.join("old/state.json"))?;
+                let inode = format!(":{} ", lock.metadata()?.ino());
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !std::fs::read_to_string("/proc/locks")?
+                    .lines()
+                    .any(|lock| lock.contains("->") && lock.contains(&inode))
+                {
+                    anyhow::ensure!(
+                        std::time::Instant::now() < deadline,
+                        "The save never waited"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                symlink("new", path.join("next"))?;
+                std::fs::rename(path.join("next"), &current)?;
+                Ok(())
+            })
+            .unwrap();
+        });
+        for (directory, sequence) in [("old", 0), ("new", 1)] {
+            let saved: Record = load_at(&path.join(directory).join("state.json")).unwrap();
+            assert_eq!(saved.sequence, sequence, "{directory}");
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn concurrent_first_saves_through_links_lose_no_edits() {
+        let path = test_directory();
+        let barrier = std::sync::Barrier::new(8);
+        for round in 0..50 {
+            let target = path.join(format!("{round}.json"));
+            std::thread::scope(|scope| {
+                for writer in 0..8 {
+                    let (barrier, target) = (&barrier, &target);
+                    let link = path.join(format!("{round}-{writer}.json"));
+                    std::os::unix::fs::symlink(target, &link).unwrap();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        with_state_lock_at(&link, |path| {
+                            let mut record: Record = load_at(path)?;
+                            record.sequence += 1;
+                            save_locked_at(path, &record)
+                        })
+                        .unwrap();
+                    });
+                }
+            });
+            assert_eq!(load_at::<Record>(&target).unwrap().sequence, 8);
+        }
         std::fs::remove_dir_all(path).unwrap();
     }
     #[test]

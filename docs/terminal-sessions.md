@@ -170,7 +170,9 @@ paths, preserve the original Unix pathname bytes using the
 
 Missing state files use defaults. Invalid or unreadable JSON produces an error
 and remains untouched. Writers use a lock, a private temporary file, syncing,
-and atomic rename so readers see a complete state file.
+and atomic rename so readers see a complete state file. If a JSON state file is a
+symlink, saves keep the link and replace the file it leads to, leaving a hidden
+`.lock` file beside it. `daemon-id.json` cannot be a symlink.
 
 The daemon validates all saved tabs and pane IDs before starting any shells.
 If the layout is invalid or a saved pane's shell cannot start, the daemon exits
