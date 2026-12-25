@@ -1069,6 +1069,150 @@ finally:
             wait_for(lambda: mouse_result.read_bytes().endswith(b"x"))
             reported = mouse_result.read_bytes()
             assert reported == before + expected + b"x", reported
+            # Every press needs its release, including when the pointer moves
+            # with a side button held or a second button joins the first.
+            def pointer_button(button, pressed):
+                native.call(REMOTE, native.remote, REMOTE + ".Session",
+                            "NotifyPointerButton", "(ib)", (button, pressed))
+            def events_until_x(message="The program did not receive x"):
+                """Type x and return everything reported since the last check."""
+                start = len(reported)
+                native.key(Gdk.KEY_x, True)
+                native.key(Gdk.KEY_x, False)
+                wait_for(lambda: mouse_result.read_bytes()[start:].endswith(b"x"), message=message)
+                return mouse_result.read_bytes()[start:]
+            pointer_button(275, True)
+            move_cell(3, 0)
+            pointer_button(275, False)
+            for button, pressed in ((272, True), (273, True), (273, False), (272, False)):
+                pointer_button(button, pressed)
+            events = events_until_x()
+            reported += events
+            assert events == (b"\x1b[<128;2;1M\x1b[<128;4;1m\x1b[<0;4;1M\x1b[<2;4;1M"
+                              b"\x1b[<2;4;1m\x1b[<0;4;1mx"), events
+            # A side button released outside the pane never reaches it.
+            pointer_button(275, True)
+            wait_for(lambda: mouse_result.read_bytes()[len(reported):].endswith(b"M"))
+            native.move(left + cw * 3.5, top - 100)  # header bar
+            wait_for(lambda: mouse_result.read_bytes()[len(reported):].endswith(b"m"),
+                     message="Leaving the pane kept a side button held")
+            pointer_button(275, False)
+            move_cell(3, 0)
+            events = events_until_x()
+            reported += events
+            assert events == b"\x1b[<128;4;1M\x1b[<128;4;1mx", events
+            # The context menu takes the physical release of a held button.
+            native.button(True)
+            wait_for(lambda: mouse_result.read_bytes()[len(reported):].endswith(b"M"))
+            native.key(Gdk.KEY_Menu, True)
+            native.key(Gdk.KEY_Menu, False)
+            wait_for(lambda: mouse_result.read_bytes()[len(reported):].endswith(b"m"))
+            native.button(False)
+            native.key(Gdk.KEY_Escape, True)
+            native.key(Gdk.KEY_Escape, False)
+            time.sleep(.3)
+            events = events_until_x()
+            reported += events
+            assert events == b"\x1b[<0;4;1M\x1b[<0;4;1mx", events
+            # Outside the pane, a held button survives the release of another.
+            # The main menu takes the pointer and its physical release.
+            native.button(True)
+            pointer_button(273, True)
+            for y in (top - 20, top - 100):  # header bar, outside the window
+                native.move(left + cw * 3.5, y)
+            pointer_button(273, False)
+            for y in (top - 20, top - 100):
+                native.move(left + cw * 3.5, y)
+            wait_for(lambda: mouse_result.read_bytes()[len(reported):].endswith(b"m"))
+            time.sleep(.3)
+            events = mouse_result.read_bytes()[len(reported):]
+            assert events == b"\x1b[<0;4;1M\x1b[<2;4;1M\x1b[<2;4;1m", events
+            move_cell(3, 0)
+            native.key(Gdk.KEY_F10, True)
+            native.key(Gdk.KEY_F10, False)
+            wait_for(lambda: mouse_result.read_bytes()[len(reported):].endswith(b"m"),
+                     message="Opening the main menu kept a primary button held")
+            native.button(False)
+            def main_menu():
+                return any(obj.get_process_id() == app.pid and obj.get_role_name() == "menu"
+                           and obj.get_state_set().contains(Atspi.StateType.SHOWING)
+                           for obj in descendants(Atspi.get_desktop(0)))
+            wait_for(main_menu)
+            native.key(Gdk.KEY_Escape, True)
+            native.key(Gdk.KEY_Escape, False)
+            wait_for(lambda: not main_menu())
+            rpc("action", name="sidebar")  # the menu revealed it
+            wait_for(lambda: rpc("renderer-info", pane=pane)["viewport"]["cols"] == cols)
+            rpc("focus", pane=pane)
+            time.sleep(.3)
+            events = events_until_x()
+            reported += events
+            assert events == b"\x1b[<0;4;1M\x1b[<2;4;1M\x1b[<2;4;1m\x1b[<0;4;1mx", events
+            # A touch makes the pointer leave, but the finger is still down.
+            def touch(method, signature, arguments):
+                native.call(REMOTE, native.remote, REMOTE + ".Session", method, signature, arguments)
+            # GTK learns of the touchscreen from its first touch, outside the window.
+            touch("NotifyTouchDown", "(sudd)", (native.stream, 0, left + cw * 3.5, top - 100))
+            touch("NotifyTouchUp", "(u)", (0,))
+            time.sleep(.3)
+            move_cell(3, 0)
+            touch("NotifyTouchDown", "(sudd)", (native.stream, 0, left + cw * 3.5, top + ch / 2))
+            wait_for(lambda: b"M" in mouse_result.read_bytes()[len(reported):])
+            time.sleep(.3)
+            touch("NotifyTouchMotion", "(sudd)", (native.stream, 0, left + cw * 5.5, top + ch / 2))
+            touch("NotifyTouchUp", "(u)", (0,))
+            wait_for(lambda: mouse_result.read_bytes()[len(reported):].endswith(b"m"))
+            events = mouse_result.read_bytes()[len(reported):]
+            reported += events
+            assert events == b"\x1b[<0;4;1M\x1b[<0;6;1m", events
+            # Another finger or the mouse neither moves nor repeats that press.
+            def finger(slot, col, down):
+                if down:
+                    touch("NotifyTouchDown", "(sudd)", (native.stream, slot, left + cw * (col + .5), top + ch / 2))
+                else:
+                    touch("NotifyTouchUp", "(u)", (slot,))
+                time.sleep(.1)
+            def button(pressed):
+                native.button(pressed)
+                time.sleep(.1)
+            for steps, expected in (
+                ((lambda: finger(0, 3, True), lambda: finger(1, 6, True),
+                  lambda: finger(0, 3, False), lambda: finger(1, 6, False)),
+                 b"\x1b[<0;4;1M\x1b[<0;4;1m"),
+                ((lambda: move_cell(2, 0), lambda: button(True), lambda: finger(0, 5, True),
+                  lambda: finger(0, 5, False), lambda: move_cell(2, 0), lambda: button(False)),
+                 b"\x1b[<0;3;1M\x1b[<0;3;1m"),
+                ((lambda: finger(0, 3, True), lambda: move_cell(2, 0), lambda: button(True),
+                  lambda: button(False), lambda: finger(0, 3, False)),
+                 b"\x1b[<0;4;1M\x1b[<0;4;1m"),
+                ((lambda: finger(0, 3, True), lambda: move_cell(4, 0),
+                  lambda: native.key(Gdk.KEY_Shift_L, True), lambda: pointer_button(273, True),
+                  lambda: pointer_button(273, False), lambda: native.key(Gdk.KEY_Shift_L, False),
+                  lambda: finger(0, 3, False)),
+                 b"\x1b[<0;4;1M\x1b[<0;4;1m"),
+                # A release outside the pane keeps its modifiers.
+                ((lambda: move_cell(3, 0), lambda: native.key(Gdk.KEY_Control_L, True), lambda: button(True),
+                  lambda: native.move(left + cw * 3.5, top - 20), lambda: button(False),
+                  lambda: native.key(Gdk.KEY_Control_L, False)),
+                 b"\x1b[<16;4;1M\x1b[<16;4;1m"),
+            ):
+                for step in steps:
+                    step()
+                time.sleep(.2)
+                events = mouse_result.read_bytes()[len(reported):]
+                reported += events
+                assert events == expected, (events, expected)
+            move_cell(3, 0)
+            # The menu cannot take the pointer from a button that is still held.
+            native.button(True)
+            native.key(Gdk.KEY_Shift_L, True)
+            pointer_button(273, True)
+            pointer_button(273, False)
+            native.key(Gdk.KEY_Shift_L, False)
+            native.button(False)
+            events = events_until_x("Shift and secondary click with a held button blocked input")
+            reported += events
+            assert events == b"\x1b[<0;4;1M\x1b[<0;4;1mx", events
             native.key(Gdk.KEY_Shift_L, True)
             native.call(REMOTE, native.remote, REMOTE + ".Session",
                         "NotifyPointerAxisDiscrete", "(ui)", (1, 1))
@@ -1081,7 +1225,7 @@ finally:
             move_cell(5, 0)
             native.button(False)
             native.key(Gdk.KEY_Control_L, False)
-            wait_for(lambda: len(mouse_result.read_bytes()) > len(reported))
+            wait_for(lambda: mouse_result.read_bytes()[len(reported):].endswith(b"m"))
             assert rpc("renderer-info", pane=pane)["viewport"]["selection"] is not None  # preceding word remains
             reported = mouse_result.read_bytes()
             native.key(Gdk.KEY_Control_L, True)

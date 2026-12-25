@@ -20,6 +20,9 @@ mod cursor {
     }
 }
 #[allow(dead_code)]
+#[path = "../src/accessible_terminal.rs"]
+mod accessible_terminal;
+#[allow(dead_code)]
 #[path = "../src/bidi.rs"]
 mod bidi;
 #[allow(dead_code)]
@@ -28,6 +31,9 @@ mod render;
 #[allow(dead_code)]
 #[path = "../src/renderer.rs"]
 mod renderer;
+#[allow(dead_code)]
+#[path = "../src/terminal_canvas.rs"]
+mod terminal_canvas;
 
 use clap::{Parser, ValueEnum};
 use gmux_protocol::{
@@ -1007,6 +1013,47 @@ fn validate_cursor_lifecycle(output: &Path) {
     settings.set_gtk_cursor_blink(old.0);
     settings.set_gtk_cursor_blink_time(old.1);
     settings.set_gtk_cursor_blink_timeout(old.2);
+}
+
+/// GTK reuses a moved widget's snapshot. The canvas must replace it only when
+/// the move changes how its cell edges fall on device pixels.
+fn validate_canvas_moves() {
+    let paints = std::rc::Rc::new(std::cell::Cell::new(0));
+    let canvas = terminal_canvas::TerminalCanvas::new();
+    canvas.set_size_request(80, 40);
+    let count = paints.clone();
+    canvas.set_snapshot_func(move |_, _, _| count.set(count.get() + 1));
+    let fixed = gtk::Fixed::new();
+    fixed.put(&canvas, 0.0, 0.0);
+    let window = gtk::Window::builder().child(&fixed).build();
+    let frames = std::rc::Rc::new(std::cell::Cell::new(0));
+    window.present();
+    let count = frames.clone();
+    window
+        .frame_clock()
+        .unwrap()
+        .connect_after_paint(move |_| count.set(count.get() + 1));
+    let settle = || {
+        let start = frames.get();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while frames.get() < start + 3 {
+            assert!(std::time::Instant::now() < deadline, "No canvas frame");
+            window.queue_draw();
+            glib::MainContext::default().iteration(true);
+        }
+        paints.get()
+    };
+    let initial = settle();
+    assert!(initial > 0);
+    fixed.move_(&canvas, 8.0, 4.0);
+    assert_eq!(settle(), initial, "A whole-pixel move repainted the canvas");
+    fixed.move_(&canvas, 8.5, 4.0);
+    assert_eq!(
+        settle(),
+        initial + 1,
+        "A subpixel move kept stale cell edges"
+    );
+    window.destroy();
 }
 
 fn validate_decoration_patterns(
@@ -2956,6 +3003,7 @@ fn main() -> anyhow::Result<()> {
     gtk::init()?;
     if options.cursor_lifecycle {
         validate_cursor_lifecycle(&options.output);
+        validate_canvas_moves();
     }
 
     let window = gtk::Window::new();

@@ -279,7 +279,8 @@ class WaylandInput:
         finally:
             os.close(fd)
 
-    def set_clipboard_text(self, text):
+    def set_clipboard_text(self, text, *, leading_formats=()):
+        """Offer text after any formats that the test never reads."""
         data = text.encode()
         if self.clipboard_subscription is not None:
             self.bus.signal_unsubscribe(self.clipboard_subscription)
@@ -309,7 +310,7 @@ class WaylandInput:
         self.clipboard_subscription = self.bus.signal_subscribe(REMOTE, REMOTE + ".Session",
             "SelectionTransfer", self.remote, None, Gio.DBusSignalFlags.NONE, transfer)
         self.call(REMOTE, self.remote, REMOTE + ".Session", "SetSelection", "(a{sv})",
-            ({"mime-types": GLib.Variant("as", ["text/plain;charset=utf-8", "text/plain"])},))
+            ({"mime-types": GLib.Variant("as", [*leading_formats, "text/plain;charset=utf-8", "text/plain"])},))
 
     def close(self):
         self.bus.signal_unsubscribe(self.selection_subscription)

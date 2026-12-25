@@ -14,7 +14,7 @@ from cargo_test_support import cargo_binary
 from progress_test_support import ProgressProbe
 from stream_test_support import Client
 from test_support import AccessibilityFixture, AppFixture, create_tab_when_connected, descendants, scenario, wait_accessible, wait_for
-from wayland_test_support import ensure_wayland_session
+from wayland_test_support import REMOTE, WaylandInput, ensure_wayland_session
 
 ensure_wayland_session()
 artifacts = Path(__file__).resolve().parent.parent / "artifacts"
@@ -27,7 +27,7 @@ def osc(state, **fields):
     return "\x1b]7501;" + ":".join(f"{k}={v}" for k, v in dict(state=state, **fields).items()) + "\x07"
 
 
-with (artifacts / "program-status-ui.log").open("w") as log, AccessibilityFixture(), \
+with (artifacts / "program-status-ui.log").open("w") as log, AccessibilityFixture(), WaylandInput() as native, \
         AppFixture(dict(show_pane_titles=False), env=dict(GTK_A11Y="atspi")) as fixture:
     with scenario("sidebar tooltips and unread badges preserve title allocation at large fonts and in RTL"):
         result = subprocess.run([str(cargo_binary("program-status-check", example=True))],
@@ -179,7 +179,48 @@ with (artifacts / "program-status-ui.log").open("w") as log, AccessibilityFixtur
         wait_for(lambda: not any(p["id"] == dead for t in state(first)["tabs"] for p in t["panes"]))
         wait_for(lambda: not any(p["id"] == dead for t in state(last)["tabs"] for p in t["panes"]))
         peer.close()
-    for window in (first, last):
-        fixture.rpc("detach", window=window)
+    fixture.rpc("detach", window=last)
+    with scenario("text that was blinking stays readable after its program exits"):
+        color = (250, 20, 220)
+        blinking = fixture.rpc("new", window=first, name="Exited blink", directory=str(fixture.path))["pane"]
+        def side_button(pressed):
+            native.call(REMOTE, native.remote, REMOTE + ".Session",
+                        "NotifyPointerButton", "(ib)", (275, pressed))
+        command = "exec python3 -c " + shlex.quote("import os; os.write(1, b'\\x1b[?1000h\\x1b[?1006h\\x1b[?25l\\x1b[2J\\x1b[H"
+            "\\x1b[5;4;38;2;%d;%d;%dmBLINKING\\x1b]7501;state=done:msg=RG9uZQ==\\x07'); input()" % color)
+        fixture.rpc("send", window=first, pane=blinking, text=command, enter=True)
+        def blink_visible():
+            viewport = fixture.rpc("renderer-info", window=first, pane=blinking)["viewport"]
+            return viewport["text_blink_phase_visible"] if viewport["text_blink_running"] else None
+        # Exit at the start of a hidden phase, before it can turn over.
+        wait_for(lambda: blink_visible() is True)
+        left, top, right, bottom = wait_for(lambda: native.frame(timeout=.1, fresh=False).color_bounds(color))
+        native.move((left + right) / 2, (top + bottom) / 2)
+        side_button(True)
+        wait_for(lambda: blink_visible() is False)
+        fixture.rpc("send", window=first, pane=blinking, text="", enter=True)
+        wait_for(lambda: any(p["id"] == blinking and p["exited"] for t in state(first)["tabs"] for p in t["panes"]))
+        # A diagnostic screenshot would repaint the pane. Read composited frames.
+        wait_for(lambda: native.frame(timeout=.1, fresh=False).color_bounds(color))
+        # The program left mouse reporting on, but no longer takes input.
+        native.move((left + right) / 2, 1)
+        side_button(False)
+        time.sleep(.5)
+        assert not showing("Terminal operation failed"), "Leaving an exited pane reported an error"
+        # Nor may the wheel send the key presses that dismiss its result.
+        full = fixture.rpc("new", window=first, name="Exited pager", directory=str(fixture.path))["pane"]
+        command = "exec python3 -c " + shlex.quote("import os; os.write(1, b'\\x1b[?1049h\\x1b[H"
+            "\\x1b[38;2;%d;%d;%dmPAGER\\x1b]7501;state=done:msg=RG9uZQ==\\x07')" % (20, 250, 220))
+        fixture.rpc("send", window=first, pane=full, text=command, enter=True)
+        def retained():
+            return any(p["id"] == full and p["exited"] for t in state(first)["tabs"] for p in t["panes"])
+        wait_for(retained)
+        left, top, right, bottom = wait_for(lambda: native.frame(timeout=.1, fresh=False).color_bounds((20, 250, 220)))
+        native.move((left + right) / 2, (top + bottom) / 2)
+        for step in (1, -1):
+            native.call(REMOTE, native.remote, REMOTE + ".Session", "NotifyPointerAxisDiscrete", "(ui)", (0, step))
+        time.sleep(.5)
+        assert retained(), "Scrolling dismissed an exited pane"
+    fixture.rpc("detach", window=first)
     assert app.wait(timeout=8) == 0
 print("Passed native GTK program status checks.")
