@@ -912,10 +912,7 @@ impl TerminalSession {
             return;
         }
         self.shell.refresh(self.pid, &mut self.engine);
-        let actual_directory = self
-            .foreground_pid()
-            .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).ok());
-        if let Some(directory) = actual_directory {
+        if let Some(directory) = self.foreground_pid().and_then(process_directory) {
             self.directory = directory;
         } else {
             // Prefer the live process directory to stale OSC metadata after cd.
@@ -1161,6 +1158,26 @@ fn queue_kitty_media(
             Err(request) => engine.finish_kitty_media(&request, kitty_media::Completion::Busy),
         }
     }
+}
+
+/// Read a process's working directory, removing the " (deleted)" suffix Linux
+/// adds once it is unlinked. The result may not exist, or may have been recreated.
+fn process_directory(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let cwd = format!("/proc/{pid}/cwd");
+    let path = std::fs::read_link(&cwd).ok()?;
+    let Some(original) = path.as_os_str().as_bytes().strip_suffix(b" (deleted)") else {
+        return Some(path);
+    };
+    // The suffix may instead be part of a live directory's name.
+    let identity = |path: &Path| {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some((metadata.dev(), metadata.ino()))
+    };
+    if identity(Path::new(&cwd)).is_some_and(|cwd| identity(&path) == Some(cwd)) {
+        return Some(path);
+    }
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(original)))
 }
 
 /// Decode OSC 7 file URIs without a desktop-library dependency. Paths may
@@ -1761,6 +1778,58 @@ mod tests {
             (91, 37)
         );
         assert_eq!(session.engine.cells.len(), 91 * 37);
+    }
+
+    #[test]
+    fn deleted_directories_keep_their_original_path() {
+        let directory = TestDirectory::new();
+        let removed = directory.0.join("removed");
+        let literal = directory.0.join("literal (deleted)");
+        std::fs::create_dir(&removed).unwrap();
+        std::fs::create_dir(&literal).unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"
+            cd "$1"
+            printf '\033]9;in-removed\007'
+            IFS= read -r request
+            cd "$2"
+            printf '\033]9;in-literal\007'
+            IFS= read -r request
+            "#,
+            "sh",
+        ]);
+        command.arg(&removed);
+        command.arg(&literal);
+        let mut session = TerminalSession::spawn_command(
+            1,
+            directory.0.clone(),
+            CursorStyle::default(),
+            &Theme::adwaita(true),
+            command,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        wait_for(|| notification(&mut session, "in-removed"));
+
+        // The directory disappears before the session ever observes it.
+        assert_eq!(session.directory(), directory.0);
+        std::fs::remove_dir(&removed).unwrap();
+        session.refresh_directory();
+        assert_eq!(session.directory(), removed);
+
+        // An unrelated directory at the suffixed path is not the live one.
+        std::fs::create_dir(&removed).unwrap();
+        std::fs::create_dir(directory.0.join("removed (deleted)")).unwrap();
+        session.refresh_directory();
+        assert_eq!(session.directory(), removed);
+
+        session.send_text("go", true).unwrap();
+        wait_for(|| notification(&mut session, "in-literal"));
+        session.refresh_directory();
+        assert_eq!(session.directory(), literal);
     }
 
     #[test]
