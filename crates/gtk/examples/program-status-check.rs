@@ -67,25 +67,20 @@ fn check_sidebar(direction: gtk::TextDirection) -> serde_json::Value {
             gtk::AccessibleProperty::Label
         ));
     }
-    for state in [
-        State::Idle,
-        State::Working,
-        State::Done,
-        State::Blocked,
-        State::Error,
-    ] {
-        let status = Summary {
-            count: 64,
-            record: Record {
-                id: "worker".into(),
-                state,
-                kind: None,
-                progress: None,
-                app: Some("cargo".into()),
-                title: "x".repeat(192),
-                message: format!("<b>Plain text</b>\u{202e}{}", "x".repeat(2000)),
-            },
-        };
+    let summary = |state| Summary {
+        count: 64,
+        record: Record {
+            id: "worker".into(),
+            state,
+            kind: None,
+            progress: None,
+            app: Some("cargo".into()),
+            title: "x".repeat(192),
+            message: format!("<b>Plain text</b>\u{202e}{}", "x".repeat(2000)),
+        },
+    };
+    for state in [State::Working, State::Done, State::Blocked, State::Error] {
+        let status = summary(state);
         indicator.update(
             Some(gmux_protocol::activity::Activity::Program(&status)),
             true,
@@ -98,25 +93,33 @@ fn check_sidebar(direction: gtk::TextDirection) -> serde_json::Value {
         assert!(!text.starts_with("Pane "));
         assert_eq!(
             icon.icon_name().as_deref(),
-            Some(activity::icon_name(
-                gmux_protocol::activity::Activity::Program(&status).state()
-            ))
+            activity::icon_name(gmux_protocol::activity::Activity::Program(&status).state())
         );
         assert!(gtk::test_accessible_has_property(
             &icon,
             gtk::AccessibleProperty::Label
         ));
     }
-    indicator.update(None, true);
+    // Idle looks the same as no activity, with or without an unread alert.
+    let idle = summary(State::Idle);
+    let idle = gmux_protocol::activity::Activity::Program(&idle);
+    indicator.update(Some(idle), true);
     settle();
+    assert_eq!(icon.icon_name(), None);
+    assert_eq!(
+        indicator.widget.tooltip_text().as_deref(),
+        Some("Unread terminal alerts")
+    );
     assert!(indicator.widget.is_mapped() && dot.is_mapped());
     assert!(!dot.has_css_class("badge"));
     assert_eq!(dot.halign(), gtk::Align::Center);
     assert_eq!(indicator.widget.width(), width);
     assert_eq!(title.compute_bounds(&row).unwrap().x(), title_x);
-    indicator.update(None, false);
-    settle();
-    assert!(!indicator.widget.is_mapped());
+    for activity in [Some(idle), None] {
+        indicator.update(activity, false);
+        settle();
+        assert!(!indicator.widget.is_mapped());
+    }
     window.close();
     serde_json::json!({"slot_width":width,"unread_does_not_shift_title":true})
 }

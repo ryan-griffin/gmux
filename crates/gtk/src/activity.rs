@@ -2,14 +2,16 @@
 use gmux_protocol::activity::{Activity, State};
 use gtk::prelude::*;
 
-pub(crate) fn icon_name(state: State) -> &'static str {
-    match state {
+/// Idle needs no attention, so it has no icon.
+pub(crate) fn icon_name(state: State) -> Option<&'static str> {
+    Some(match state {
+        State::Idle => return None,
         State::Blocked => "dialog-question-symbolic",
         State::Error => "dialog-error-symbolic",
         State::Done => "emblem-ok-symbolic",
         State::Working => "content-loading-symbolic",
-        State::Idle | State::Paused => "media-playback-pause-symbolic",
-    }
+        State::Paused => "media-playback-pause-symbolic",
+    })
 }
 
 pub(crate) struct Indicator {
@@ -40,11 +42,13 @@ impl Indicator {
         }
     }
     pub(crate) fn update(&self, activity: Option<Activity<'_>>, unread: bool) {
-        self.widget.set_visible(activity.is_some() || unread);
-        self.icon
-            .set_icon_name(activity.map(|a| icon_name(a.state())));
+        let (icon, text) = activity
+            .and_then(|a| Some((icon_name(a.state())?, a.description())))
+            .unzip();
+        let badge = icon.is_some();
+        self.widget.set_visible(badge || unread);
+        self.icon.set_icon_name(icon);
         self.unread.set_visible(unread);
-        let badge = activity.is_some();
         self.unread
             .set_size_request(if badge { 6 } else { 10 }, if badge { 6 } else { 10 });
         self.unread.set_halign(if badge {
@@ -62,7 +66,7 @@ impl Indicator {
         } else {
             self.unread.remove_css_class("badge");
         }
-        let mut text = activity.map_or_else(String::new, |a| a.description());
+        let mut text = text.unwrap_or_default();
         if unread {
             if !text.is_empty() {
                 text.push_str(" · ");
