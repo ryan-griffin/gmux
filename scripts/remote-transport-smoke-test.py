@@ -7,9 +7,10 @@ from pathlib import Path
 import socket
 import struct
 import subprocess
+import zlib
 
 from cargo_test_support import cargo_binary
-from stream_test_support import Client, PROTOCOL_VERSION
+from stream_test_support import Client, CompressedSocket, PROTOCOL_VERSION
 from test_support import AppFixture, scenario, wait_for
 
 binary = cargo_binary('gmux')
@@ -73,17 +74,17 @@ with AppFixture(prefix='gmux-direct-transport-') as fixture:
     with scenario('pipelined stream commands survive handshake read-ahead and write half-close'):
         count = 73  # Cross several eight-command owner visits.
         suffix = (json.dumps(dict(method='attach', version=PROTOCOL_VERSION, daemon=identity, remote=False))+'\n').encode()
-        suffix += b'{"method":"ping"}\n'*count
+        codec = CompressedSocket(None)
+        suffix += codec.encoder.compress(b'{"method":"ping"}\n'*count) + codec.encoder.flush(zlib.Z_PARTIAL_FLUSH)
         peer, reader = connect('stream', suffix)
         peer.shutdown(socket.SHUT_WR)
+        output = codec.decoder.decompress(reader.read())
         heartbeats = 0
-        while header := reader.read(4):
-            assert len(header) == 4
-            size, = struct.unpack('<I', header)
-            if size:
-                assert len(reader.read(size)) == size
-            else:
-                heartbeats += 1
+        while output:
+            size, = struct.unpack_from('<I', output)
+            assert len(output) >= 4 + size
+            output = output[4 + size:]
+            heartbeats += size == 0
         assert heartbeats == count, heartbeats
         reader.close()
         peer.close()

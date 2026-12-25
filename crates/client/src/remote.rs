@@ -269,7 +269,8 @@ impl Outgoing {
                 user,
             } => write_paste(writer, pane, &text, options, user, heartbeat).await?,
         }
-        heartbeat.check(writer).await
+        heartbeat.check(writer).await?;
+        Ok(writer.flush().await?)
     }
 }
 
@@ -440,6 +441,37 @@ pub struct SessionManager {
     state: Option<gmux_protocol::control::CommandReply>,
 }
 
+/// Read and parse a record's JSON header under its decode reservation.
+pub(crate) async fn read_header(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    record: transport::Record,
+    reservation: tokio::sync::OwnedSemaphorePermit,
+) -> anyhow::Result<(Packet, tokio::sync::OwnedSemaphorePermit)> {
+    use tokio::io::AsyncReadExt;
+    // read_buf initializes only bytes received. Avoid clearing large
+    // header allocations immediately before the socket overwrites them.
+    let mut bytes = Vec::with_capacity(record.header_size());
+    let mut header_reader = reader.take(record.header_size() as u64);
+    while bytes.len() < record.header_size() {
+        if header_reader.read_buf(&mut bytes).await? == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+    }
+    // The blocking closure owns the credit. Cancellation cannot release
+    // it while an uninterruptible parse still holds decoded allocations.
+    let parse_on_worker = bytes.len() > 8 * 1024
+        || (matches!(
+            record.kind(),
+            transport::RecordKind::Clipboard | transport::RecordKind::ClipboardRead
+        ) && record.decode_bytes() > 64 * 1024);
+    let (decoded, reservation) = if parse_on_worker {
+        runtime::blocking(move || (record.parse_header(&bytes), reservation)).await
+    } else {
+        (record.parse_header(&bytes), reservation)
+    };
+    Ok((decoded?, reservation))
+}
+
 async fn read_packets(
     reader: impl tokio::io::AsyncRead + Unpin,
     sender: &incoming::Sender,
@@ -518,31 +550,8 @@ async fn read_packets(
             || Instant::now() + timeout,
             |stage| deadline.min(stage.deadline),
         );
-        let (header, reservation) = runtime::deadline(deadline, async {
-            // read_buf initializes only bytes received. Avoid clearing large
-            // header allocations immediately before the socket overwrites them.
-            let mut bytes = Vec::with_capacity(record.header_size());
-            let mut header_reader = (&mut reader).take(record.header_size() as u64);
-            while bytes.len() < record.header_size() {
-                if header_reader.read_buf(&mut bytes).await? == 0 {
-                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
-                }
-            }
-            // The blocking closure owns the credit. Cancellation cannot release
-            // it while an uninterruptible parse still holds decoded allocations.
-            let parse_on_worker = bytes.len() > 8 * 1024
-                || (matches!(
-                    record.kind(),
-                    transport::RecordKind::Clipboard | transport::RecordKind::ClipboardRead
-                ) && record.decode_bytes() > 64 * 1024);
-            let (decoded, reservation) = if parse_on_worker {
-                runtime::blocking(move || (record.parse_header(&bytes), reservation)).await
-            } else {
-                (record.parse_header(&bytes), reservation)
-            };
-            Ok((decoded?, reservation))
-        })
-        .await?;
+        let (header, reservation) =
+            runtime::deadline(deadline, read_header(&mut reader, record, reservation)).await?;
         let (mut packet, reservation, retained) = runtime::deadline(deadline, async {
             let packet =
                 Packet::read_body_async(&mut (&mut reader).compat(), record, header).await?;
@@ -649,12 +658,16 @@ async fn write_commands(
                             &StreamRequest::connection(StreamCommand::ImagesReady { id: progress.ready }),
                         ).await?;
                     }
-                    heartbeat.check(&mut writer).await
+                    heartbeat.check(&mut writer).await?;
+                    Ok(writer.flush().await?)
                 }).await?;
                 last_images = progress;
             }
             () = tokio::time::sleep(heartbeat.remaining()) => {
-                runtime::deadline(Instant::now() + timeout, heartbeat.check(&mut writer)).await?;
+                runtime::deadline(Instant::now() + timeout, async {
+                    heartbeat.check(&mut writer).await?;
+                    Ok(writer.flush().await?)
+                }).await?;
             }
         }
     }
@@ -708,7 +721,7 @@ impl SessionManager {
     ) -> anyhow::Result<Self> {
         let mut socket = socket.into();
         Self::attach_stream(&mut socket, daemon, graphics)?;
-        Self::from_attached_stream(endpoint, wake, daemon, socket, graphics)
+        Self::from_attached_stream(endpoint, wake, daemon, socket, Default::default(), graphics)
     }
     pub(crate) fn attach_stream(
         socket: &mut ipc::Stream,
@@ -740,13 +753,14 @@ impl SessionManager {
         wake: gmux_platform::unix::ipc::Wake,
         daemon: gmux_protocol::model::DaemonId,
         socket: ipc::Stream,
+        buffered: crate::io::Buffered,
         graphics: bool,
     ) -> anyhow::Result<Self> {
         let mut manager = Self::with_heartbeat(
             endpoint,
             wake,
             daemon,
-            socket,
+            (socket, buffered),
             HEARTBEAT_INTERVAL,
             RESPONSE_TIMEOUT,
         )?;
@@ -757,7 +771,7 @@ impl SessionManager {
         endpoint: ipc::Endpoint,
         wake: gmux_platform::unix::ipc::Wake,
         daemon: gmux_protocol::model::DaemonId,
-        socket: ipc::Stream,
+        (socket, buffered): (ipc::Stream, crate::io::Buffered),
         interval: Duration,
         timeout: Duration,
     ) -> anyhow::Result<Self> {
@@ -771,7 +785,7 @@ impl SessionManager {
             let result = async {
                 let mut socket = crate::io::Socket::from_std(socket_copy)?;
                 let result = {
-                    let (reader, writer) = socket.split();
+                    let (reader, writer) = socket.split_session(buffered);
                     tokio::select! {
                         result = read_packets(reader, &sender, &task_wake, timeout) => result,
                         result = write_commands(writer, &mut queue, images, &task_wake, interval, timeout) => result,
@@ -1127,7 +1141,11 @@ impl SessionManager {
                             if let Err(error) = self.validate_state(&state) {
                                 self.disconnected = true;
                                 for &id in self.sessions.keys() {
-                                    updates.entry(id).or_default().error = Some(error.to_string());
+                                    updates
+                                        .entry(id)
+                                        .or_default()
+                                        .errors
+                                        .push(error.to_string());
                                 }
                                 self.disconnect_error = Some(error);
                                 let _ = self.connection.socket.shutdown(std::net::Shutdown::Both);
@@ -1136,6 +1154,14 @@ impl SessionManager {
                             if state.revision >= self.metadata_revision {
                                 self.state = Some(state);
                             }
+                            continue;
+                        }
+                        Packet::PaneError(error) => {
+                            updates
+                                .entry(error.pane)
+                                .or_default()
+                                .errors
+                                .push(error.error);
                             continue;
                         }
                         Packet::PaneNotifications(notice) => {
@@ -1172,9 +1198,13 @@ impl SessionManager {
                         };
                         merge_presentation(updates.entry(id).or_default(), changes.presentation);
                         let _ = session.enqueue_scroll(changes.scroll);
-                    } else if packet.header.meta.exited || !packet.header.notifications.is_empty() {
+                    } else if packet.header.meta.exited
+                        || packet.header.error.is_some()
+                        || !packet.header.notifications.is_empty()
+                    {
                         let update = updates.entry(id).or_default();
                         update.exited |= packet.header.meta.exited;
+                        update.errors.extend(packet.header.error);
                         update.notifications.extend(packet.header.notifications);
                     }
                 }
@@ -1661,8 +1691,6 @@ fn merge_presentation(current: &mut SessionUpdate, next: SessionUpdate) {
     current.progress_changed |= next.progress_changed;
     current.program_status_changed |= next.program_status_changed;
     current.unread = next.unread.or(current.unread);
-    if next.error.is_some() {
-        current.error = next.error;
-    }
+    current.errors.extend(next.errors);
     current.notifications.extend(next.notifications);
 }

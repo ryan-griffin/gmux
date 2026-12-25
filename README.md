@@ -30,7 +30,8 @@ its first argument. Launch the installed app with `gmux-gtk`.
 
 For the daemon and CLI alone, install with `./scripts/install.sh --headless` and
 start it with `gmux serve --background`. See [remote daemons](docs/remote-daemons.md)
-for connection setup and authentication.
+for connection setup and authentication. Remote terminals stay responsive on slow
+links; see the [comparison with SSH](docs/performance.md#remote-connections-compared-with-ssh).
 
 ## Use
 

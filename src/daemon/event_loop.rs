@@ -330,7 +330,10 @@ pub fn run() -> anyhow::Result<()> {
                                 break;
                             }
                             if let Some(pane) = pane {
-                                frontend.pane_error(pane, error.to_string());
+                                if frontend.pane_error(pane, error.to_string()).is_err() {
+                                    connected = false;
+                                    break;
+                                }
                                 daemon.changed.insert(pane);
                             } else {
                                 eprintln!("Frontend command failed: {error}");
@@ -504,7 +507,7 @@ pub fn run() -> anyhow::Result<()> {
                     frontend.redraw_graphics(id, &update.graphics_changed);
                 }
             }
-            if let Some(error) = update.error {
+            for error in update.errors {
                 daemon.errors.insert(id, error);
             }
             if refresh_metadata {
@@ -562,7 +565,7 @@ pub fn run() -> anyhow::Result<()> {
         if daemon.frontends.is_empty() {
             daemon.changed.clear();
             daemon.metadata_changed.clear();
-            daemon.errors.clear();
+            daemon.errors.0.clear();
         }
         // Input, PTY reads, searches, frames, and teardown all take priority.
         // Observe activity once after all terminal access, including reads

@@ -29,6 +29,6 @@ pub struct SessionUpdate {
     pub graphics_changed: Vec<u32>,
     pub window_resize: Option<(u16, u16)>,
     pub unread: Option<bool>,
-    pub error: Option<String>,
+    pub errors: Vec<String>,
     pub notifications: Vec<crate::transport::Notification>,
 }

@@ -85,16 +85,18 @@ write at most 256 KiB per visit. When no publication is due, flushing has a
 separate 1 ms, 16-connection budget.
 
 The daemon shares [frontend resource budgets](resource-budgets.md#daemon-frontend-storage)
-across local and remote streams. Output pressure disconnects slow consumers;
-optional snapshot pressure releases delta caches and sends a full viewport on
-the next update. Engine views retain their scroll, selection, search, and
-synchronized-output state.
+across local and remote streams. A stream with unsent records receives no new
+frame until its socket accepts them; its next frame then carries the latest state.
+Only ordered events, such as clipboard offers, can exhaust a slow consumer's
+output allowance and disconnect it. Optional snapshot pressure releases delta
+caches and sends a full viewport on the next update. Engine views retain their
+scroll, selection, search, and synchronized-output state.
 
 Output preserves cached scrollback rows and invalidates the previously mutable
 screen rows. Pruning advances the history origin without discarding surviving
 rows. Clears, reflow, screen switches, and palette or theme changes reset the
-cache. Immutable history can be prefetched during output; live screen prefetch
-waits for 100 ms of quiet.
+cache. A view scrolled into history can prefetch immutable rows during output. A
+view that follows output, and rows of the live screen, wait for 100 ms of quiet.
 
 GTK owns rendering, fonts, the clipboard, and accessible text. An `eventfd` wakes
 the frontend when packets or requests arrive. All windows queue work through
@@ -265,7 +267,7 @@ Protocol version checks reject mismatched binaries. Stream attachment also check
 the daemon identity returned by the control handshake, and the frontend rejects
 state from a different daemon.
 
-Viewport packets contain JSON metadata and fixed-width cell rows. A new
+Viewport packets contain JSON metadata and styled cell runs. A new
 subscription receives a complete viewport; later packets carry changed rows.
 Each client owns its subscriptions, search, selection, paste assembly, and copy
 replies. Stream packets are limited to 64 MiB; commands to 1 MiB. Pastes use

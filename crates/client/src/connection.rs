@@ -70,7 +70,10 @@ enum State {
     Connected(Box<SessionManager>),
 }
 
-type Completion = (u64, anyhow::Result<(ipc::Stream, CommandReply)>);
+type Completion = (
+    u64,
+    anyhow::Result<(ipc::Stream, crate::io::Buffered, CommandReply)>,
+);
 
 #[derive(Default)]
 pub struct Update {
@@ -217,28 +220,12 @@ impl Connection {
         let wake = self.wake.clone();
         crate::runtime::spawn(async move {
             let result = crate::runtime::cancellable(Some(&cancellation), async {
-                let mut socket = endpoint.connect_stream_async().await?;
-                crate::runtime::deadline(
-                    Instant::now() + gmux_protocol::network::TIMEOUT,
-                    crate::io::write_json(
-                        &mut socket.split().1,
-                        &gmux_protocol::transport::StreamRequest::connection(
-                            gmux_protocol::transport::StreamCommand::Attach {
-                                version: gmux_protocol::transport::VERSION,
-                                daemon,
-                                remote: false,
-                                graphics,
-                            },
-                        ),
-                    ),
-                )
-                .await?;
-                let state = endpoint.state_async(None).await?;
+                let (socket, buffered, state) = endpoint.open_session(daemon, graphics).await?;
                 anyhow::ensure!(
                     state.daemon == daemon,
                     crate::network::ConnectionRejected("Remote connection identity changed".into())
                 );
-                Ok((socket.into_std()?, state))
+                Ok((socket.into_std()?, buffered, state))
             })
             .await;
             let _ = sender.send((generation, result));
@@ -335,12 +322,13 @@ impl Connection {
                 continue;
             }
             self.changed = true;
-            match result.and_then(|(stream, state)| {
+            match result.and_then(|(stream, buffered, state)| {
                 let mut manager = SessionManager::from_attached_stream(
                     self.endpoint.clone(),
                     self.wake.clone(),
                     self.daemon,
                     stream,
+                    buffered,
                     self.graphics,
                 )?;
                 manager.install_metadata(&state.metadata, state.revision);
@@ -604,7 +592,7 @@ mod tests {
         })).unwrap();
         connection
             .sender
-            .send((generation, Ok((stream.into(), state))))
+            .send((generation, Ok((stream.into(), Default::default(), state))))
             .unwrap();
         connection.poll();
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);

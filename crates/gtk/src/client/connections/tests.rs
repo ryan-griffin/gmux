@@ -281,7 +281,7 @@ fn stream_loss_updates_local_and_remote_status_without_discarding_cached_executi
                 assert_eq!(f.hub.origins[&daemon].execution.tabs.len(), 1);
                 if host != 0 {
                     let pane = PaneRef { daemon, id: 2 };
-                    assert!(updates[&pane].error.is_some());
+                    assert!(!updates[&pane].errors.is_empty());
                     assert!(!updates[&pane].exited);
                 }
                 break;
@@ -329,13 +329,7 @@ fn rejected_stream_state_preserves_cached_views_and_the_disconnect_reason() {
     loop {
         let updates = f.hub.poll();
         if !f.hub.connected(daemon) {
-            assert!(
-                updates[&pane]
-                    .error
-                    .as_ref()
-                    .unwrap()
-                    .contains("different daemon")
-            );
+            assert!(updates[&pane].errors[0].contains("different daemon"));
             assert!(matches!(
                 f.hub.connection_status(daemon),
                 ConnectionStatus::Disconnected { error: Some(_) }
@@ -386,42 +380,23 @@ fn abandoned_connection_setup_releases_sockets_in_both_phases_and_retries_cleanl
                     serde_json::from_str::<Value>(&line).unwrap()["channel"],
                     "stream"
                 );
-                let mut control = if waiting_for_state {
+                if waiting_for_state {
                     writeln!(stream, "{hello}").unwrap();
-                    line.clear();
-                    BufReader::with_capacity(1, &stream)
-                        .read_line(&mut line)
-                        .unwrap();
-                    assert_eq!(
-                        serde_json::from_str::<Value>(&line).unwrap()["method"],
-                        "attach"
-                    );
-                    let (mut socket, _) = listener.accept().unwrap();
-                    socket
-                        .set_read_timeout(Some(Duration::from_secs(2)))
-                        .unwrap();
-                    line.clear();
-                    BufReader::with_capacity(1, &socket)
-                        .read_line(&mut line)
-                        .unwrap();
-                    writeln!(socket, "{hello}").unwrap();
-                    line.clear();
-                    BufReader::with_capacity(1, &socket)
-                        .read_line(&mut line)
-                        .unwrap();
-                    assert_eq!(
-                        serde_json::from_str::<Value>(&line).unwrap()["method"],
-                        "state"
-                    );
-                    Some(socket)
-                } else {
-                    None
-                };
-                started.send(retry).unwrap();
-                if let Some(socket) = &mut control {
-                    assert_eq!(socket.read(&mut [0]).unwrap(), 0);
                 }
-                assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+                line.clear();
+                BufReader::with_capacity(1, &stream)
+                    .read_line(&mut line)
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&line).unwrap()["method"],
+                    "attach"
+                );
+                started.send(retry).unwrap();
+                // Closing before the reply was read resets the connection.
+                match stream.read(&mut [0]) {
+                    Ok(count) => assert_eq!(count, 0),
+                    Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
+                }
                 finished.send(retry).unwrap();
             }
         });

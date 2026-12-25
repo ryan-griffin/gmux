@@ -725,7 +725,7 @@ impl TerminalSession {
             if let Some(geometry) = self.delayed_resize.take() {
                 match self.apply_geometry(geometry) {
                     Ok(changed) => update.changed |= changed,
-                    Err(error) => update.error = Some(error.to_string()),
+                    Err(error) => update.errors.push(error.to_string()),
                 }
             }
             if !self.output_tail.is_empty() {
@@ -772,7 +772,7 @@ impl TerminalSession {
                         continue;
                     }
                     if error.kind() != std::io::ErrorKind::WouldBlock {
-                        update.error = Some(error.to_string());
+                        update.errors.push(error.to_string());
                         pending.clear();
                     }
                     break;
@@ -845,7 +845,7 @@ impl TerminalSession {
         if !replies.is_empty()
             && let Err(error) = self.queue_input(&replies, false, true)
         {
-            update.error = Some(error.to_string());
+            update.errors.push(error.to_string());
         }
         self.shell.handle_events(self.pid, &mut self.engine);
         if self.engine.take_directory_update() {
@@ -1275,7 +1275,7 @@ mod tests {
 
     fn notification(session: &mut TerminalSession, text: &str) -> bool {
         let update = session.poll();
-        assert!(update.error.is_none(), "{:?}", update.error);
+        assert!(update.errors.is_empty(), "{:?}", update.errors);
         update
             .notifications
             .iter()
@@ -1619,7 +1619,7 @@ mod tests {
         wait_for(|| session.kitty_media.as_ref().unwrap().ready());
         let pending = session.pty.as_mut().unwrap().pending.get_mut();
         pending.resize(INPUT_HIGH_WATER + 64 * 1024, b'x');
-        assert!(session.poll().error.is_none());
+        assert!(session.poll().errors.is_empty());
         let pending = session.pty.as_mut().unwrap().pending.get_mut();
         assert!(pending.len() >= INPUT_HIGH_WATER);
         let bytes = pending.make_contiguous();
@@ -1659,7 +1659,7 @@ mod tests {
         session.send(&vec![b'x'; USER_INPUT_LIMIT]).unwrap();
         std::fs::write(directory.0.join("start"), []).unwrap();
         wait_for(|| {
-            assert!(session.poll().error.is_none());
+            assert!(session.poll().errors.is_empty());
             session.poll_fd().unwrap().1 == libc::POLLOUT
         });
         assert!(!session.needs_output_poll());
@@ -1668,7 +1668,7 @@ mod tests {
                 .resize((cols, 50), (10, 20), (cols * 10, 1000), None)
                 .unwrap();
             session.set_visible(cols != 110);
-            assert!(session.poll().error.is_none());
+            assert!(session.poll().errors.is_empty());
         }
         std::fs::write(directory.0.join("release"), []).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);

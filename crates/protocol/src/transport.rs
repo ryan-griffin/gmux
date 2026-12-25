@@ -8,6 +8,7 @@ use std::{
     path::PathBuf,
 };
 
+mod cell_runs;
 mod memory;
 mod record;
 pub use record::{
@@ -19,7 +20,7 @@ pub use requests::{
     StreamRequest,
 };
 
-pub const VERSION: u32 = 56;
+pub const VERSION: u32 = 57;
 /// A zero-length record acknowledges a connection heartbeat without a viewport.
 pub const HEARTBEAT_REPLY: &[u8; 4] = &[0; 4];
 pub const MAX_PASTE: usize = 4 * 1024 * 1024;
@@ -30,8 +31,8 @@ pub const IMAGE_WINDOW: u64 = 8;
 pub const MAX_NOTIFICATIONS: usize = 64;
 pub const MAX_NOTIFICATION_BYTES: usize = 512 * 1024;
 
-/// Per-cell prefix: UTF-8 length, colors and rendition. Text follows the prefix.
-pub const CELL_PREFIX_BYTES: usize = 13;
+/// Upper bound on one cell's encoding, for admission before decoding.
+pub use cell_runs::MAX_CELL_BYTES;
 /// Maximum supplemental history rows in one viewport packet.
 pub const MAX_CACHE_ROWS: usize = 512;
 /// Cell-data bytes reserved for supplemental history, excluding JSON metadata.
@@ -69,8 +70,7 @@ pub fn cache_row_limit(cols: usize) -> usize {
     if !(1..=crate::viewport::MAX_AXIS).contains(&cols) {
         return 0;
     }
-    (MAX_CACHE_BYTES / (cols * (CELL_PREFIX_BYTES + crate::cells::MAX_GRAPHEME_BYTES)))
-        .min(MAX_CACHE_ROWS)
+    (MAX_CACHE_BYTES / (cols * MAX_CELL_BYTES)).min(MAX_CACHE_ROWS)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -242,6 +242,14 @@ impl PaneNotifications {
     }
 }
 
+/// An error replaced by a later one before a pane update could carry it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaneError {
+    pub pane: u64,
+    pub error: String,
+}
+
 /// One framed stream event. Only pane updates can carry terminal cells.
 // Pane updates dominate traffic. Keep their metadata inline to avoid an extra
 // allocation on every update; retained accounting charges the full enum size
@@ -259,6 +267,7 @@ pub enum Packet {
     ImageOffer(ImageOffer),
     ImageDiscard(ImageDiscard),
     PaneNotifications(PaneNotifications),
+    PaneError(PaneError),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -432,16 +441,14 @@ macro_rules! packet_reader {
             anyhow::ensure!(expected == record.cell_count(), "Incorrect cell count");
             let cell_bytes = payload;
             anyhow::ensure!(
-                (expected * CELL_PREFIX_BYTES
-                    ..=expected * (CELL_PREFIX_BYTES + crate::cells::MAX_GRAPHEME_BYTES))
-                    .contains(&cell_bytes),
+                cell_bytes <= expected * MAX_CELL_BYTES,
                 "Invalid viewport cell data"
             );
             // Bound reads to this record even when a length claims the next packet.
             let mut cell_reader = $take(&mut *reader, cell_bytes as u64);
             let mut remaining = cell_bytes;
-            let mut cells = Vec::with_capacity(expected);
-            while cells.len() < expected {
+            let mut decoder = cell_runs::Decoder::new(expected);
+            while !decoder.complete() {
                 $($yield)*
                 let bytes = match cell_reader.fill_buf()$($wait)* {
                     Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -449,30 +456,27 @@ macro_rules! packet_reader {
                 };
                 // Bound synchronous work even for readers exposing a whole
                 // record at once. Client sockets normally expose only 8 KiB.
-                let bytes = &bytes[..bytes.len().min(8192)];
-                let mut consumed = 0;
-                while bytes.len() - consumed >= CELL_PREFIX_BYTES && cells.len() < expected {
-                    let len = cell_length(&bytes[consumed..])?;
-                    if bytes.len() - consumed < len {
-                        break;
-                    }
-                    cells.push(decode_cell(&bytes[consumed..consumed + len])?);
-                    consumed += len;
-                }
+                let consumed = decoder.decode(&bytes[..bytes.len().min(8192)])?;
                 if consumed != 0 {
                     remaining -= consumed;
                     cell_reader.consume(consumed);
                     continue;
                 }
-                let mut bytes = [0; CELL_PREFIX_BYTES + crate::cells::MAX_GRAPHEME_BYTES];
-                cell_reader.read_exact(&mut bytes[..CELL_PREFIX_BYTES])$($wait)*?;
-                let len = cell_length(&bytes)?;
-                cell_reader.read_exact(&mut bytes[CELL_PREFIX_BYTES..len])$($wait)*?;
+                // Assemble a token split between buffers.
+                let mut token = [0; MAX_CELL_BYTES];
+                let mut len = 0;
+                loop {
+                    anyhow::ensure!(len < token.len(), "Invalid viewport cell data");
+                    cell_reader.read_exact(&mut token[len..len + 1])$($wait)*?;
+                    len += 1;
+                    if decoder.decode(&token[..len])? != 0 {
+                        break;
+                    }
+                }
                 remaining -= len;
-                cells.push(decode_cell(&bytes[..len])?);
             }
             anyhow::ensure!(remaining == 0, "Trailing viewport cell data");
-            update.cells = cells;
+            update.cells = decoder.finish();
             Ok(packet)
         }
     };
@@ -550,17 +554,14 @@ impl Packet {
             let header_size = bytes.len() - start - RECORD_PREFIX_BYTES;
             let json_budget =
                 record::json_budget(&bytes[start + RECORD_PREFIX_BYTES..])? + streamed_bytes;
-            let cell_bytes: usize = cells
-                .iter()
-                .map(|cell| CELL_PREFIX_BYTES + cell.text().len())
-                .sum();
-            let size = bytes.len() - start - 4 + payload + cell_bytes;
+            cell_runs::encode(cells, bytes);
+            let size = bytes.len() - start - 4 + payload;
             anyhow::ensure!(size <= MAX_PACKET, "Stream packet is too large");
             anyhow::ensure!(size + 4 <= limit, "Frontend is too slow");
             let record = Record::new(size, header_size, kind, json_budget, cells.len())?;
             bytes[start..start + RECORD_PREFIX_BYTES].copy_from_slice(&record.encode());
             if payload != 0 {
-                bytes.reserve(payload + cell_bytes);
+                bytes.reserve(payload);
             }
             if let Self::Clipboard(crate::clipboard::Write {
                 content: Some(content),
@@ -571,7 +572,6 @@ impl Packet {
                     bytes.extend_from_slice(&representation.data);
                 }
             }
-            encode_cells(cells, bytes, cell_bytes);
             Ok(record)
         })();
         if result.is_err() {
@@ -593,6 +593,7 @@ impl Packet {
             Self::ImageOffer(_) => RecordKind::ImageOffer,
             Self::ImageDiscard(_) => RecordKind::ImageDiscard,
             Self::PaneNotifications(_) => RecordKind::PaneNotifications,
+            Self::PaneError(_) => RecordKind::PaneError,
         }
     }
 
@@ -610,6 +611,7 @@ impl Packet {
             Self::ImageOffer(offer) => serde_json::to_writer(writer, offer),
             Self::ImageDiscard(discard) => serde_json::to_writer(writer, discard),
             Self::PaneNotifications(notifications) => serde_json::to_writer(writer, notifications),
+            Self::PaneError(error) => serde_json::to_writer(writer, error),
             Self::ImageChunk(_) => unreachable!("Image chunks have no JSON header"),
         }
     }
@@ -656,50 +658,6 @@ impl Packet {
     );
     #[cfg(feature = "async")]
     packet_reader!(read_message_async, read_body_async, [async], (impl futures_lite::io::AsyncBufRead + Unpin), [.await], futures_lite::io::AsyncReadExt::take, [futures_lite::future::yield_now().await;]);
-}
-
-// Keep the hot binary loop independent of JSON serialization and event dispatch.
-#[inline(never)]
-fn encode_cells(cells: &[Cell], bytes: &mut Vec<u8>, cell_bytes: usize) {
-    bytes.reserve(cell_bytes);
-    for cell in cells {
-        let len = (cell.text().len() as u16).to_le_bytes();
-        bytes.extend_from_slice(&[
-            len[0],
-            len[1],
-            cell.fg[0],
-            cell.fg[1],
-            cell.fg[2],
-            cell.bg[0],
-            cell.bg[1],
-            cell.bg[2],
-            cell.flags,
-            cell.decoration,
-            cell.underline_color[0],
-            cell.underline_color[1],
-            cell.underline_color[2],
-        ]);
-        bytes.extend_from_slice(cell.text().as_bytes());
-    }
-}
-
-fn cell_length(bytes: &[u8]) -> anyhow::Result<usize> {
-    let len = u16::from_le_bytes(bytes[..2].try_into().unwrap()) as usize;
-    anyhow::ensure!(
-        len <= crate::cells::MAX_GRAPHEME_BYTES,
-        "Invalid grapheme length"
-    );
-    Ok(CELL_PREFIX_BYTES + len)
-}
-fn decode_cell(bytes: &[u8]) -> anyhow::Result<Cell> {
-    Ok(Cell {
-        text: crate::cells::Grapheme::from_utf8(&bytes[CELL_PREFIX_BYTES..])?,
-        fg: bytes[2..5].try_into().unwrap(),
-        bg: bytes[5..8].try_into().unwrap(),
-        flags: bytes[8],
-        decoration: bytes[9],
-        underline_color: bytes[10..13].try_into().unwrap(),
-    })
 }
 
 pub fn command_bytes(request: &impl Serialize) -> anyhow::Result<Vec<u8>> {
@@ -797,13 +755,13 @@ mod tests {
     #[test]
     fn wire_cache_limits_reserve_encoded_bytes_and_reject_before_cells() {
         assert_eq!(cache_row_limit(1), 512);
-        assert_eq!(cache_row_limit(1000), 61);
+        assert_eq!(cache_row_limit(1000), 60);
         for cols in [0, 1001, usize::MAX] {
             assert_eq!(cache_row_limit(cols), 0);
         }
         for cols in [1, 80, 512, 1000] {
             let count = cache_row_limit(cols);
-            assert!(count * cols * (CELL_PREFIX_BYTES + 260) <= MAX_CACHE_BYTES);
+            assert!(count * cols * MAX_CELL_BYTES <= MAX_CACHE_BYTES);
             let mut packet = packet();
             packet.as_pane_mut().unwrap().header.frame = Some(Frame {
                 cols: cols as u16,
@@ -856,8 +814,7 @@ mod tests {
                 .row_flags
                 .push(0);
             let header = serde_json::to_vec(&packet.as_pane().unwrap().header).unwrap();
-            let size =
-                RECORD_PREFIX_BYTES - 4 + header.len() + (count + 1) * cols * CELL_PREFIX_BYTES;
+            let size = RECORD_PREFIX_BYTES - 4 + header.len() + (count + 1) * cols;
             let record = Record::new(
                 size,
                 header.len(),
@@ -1067,7 +1024,7 @@ mod tests {
         encoded.clear();
         packet.encode_into(&mut encoded).unwrap();
         let size = u32::from_le_bytes(encoded[..4].try_into().unwrap());
-        for claimed_size in [size - 1, size + 1, size - CELL_PREFIX_BYTES as u32] {
+        for claimed_size in [size - 1, size + 1, size - 13] {
             encoded[..4].copy_from_slice(&claimed_size.to_le_bytes());
             assert!(Packet::read(&mut encoded.as_slice()).is_err());
         }
@@ -1182,26 +1139,35 @@ mod tests {
     #[test]
     fn invalid_grapheme_lengths_utf8_and_trailing_data_are_rejected() {
         let mut packet = packet();
-        packet.as_pane_mut().unwrap().cells[0]
-            .set_text("X")
-            .unwrap();
         let mut encoded = Vec::new();
         packet.encode_into(&mut encoded).unwrap();
-        let start =
-            RECORD_PREFIX_BYTES + u32::from_le_bytes(encoded[4..8].try_into().unwrap()) as usize;
+        // The first run's tag, colors, and flags precede its text.
+        let text = 12
+            + RECORD_PREFIX_BYTES
+            + u32::from_le_bytes(encoded[4..8].try_into().unwrap()) as usize;
         for length in [261u16, u16::MAX] {
             let mut bad = encoded.clone();
-            bad[start..start + 2].copy_from_slice(&length.to_le_bytes());
+            bad[text..text + 2].copy_from_slice(&length.to_le_bytes());
             assert!(Packet::read(&mut bad.as_slice()).is_err());
         }
         for invalid in [0, 0x80, 0xff] {
             let mut bad = encoded.clone();
-            bad[start + CELL_PREFIX_BYTES] = invalid;
+            bad[text + 2] = invalid;
             assert!(Packet::read(&mut bad.as_slice()).is_err());
+        }
+        packet.as_pane_mut().unwrap().cells[0]
+            .set_text("X")
+            .unwrap();
+        let mut plain = Vec::new();
+        packet.encode_into(&mut plain).unwrap();
+        assert_eq!(plain[text], b'X');
+        for invalid in [0, 0x80, 0xff] {
+            plain[text] = invalid;
+            assert!(Packet::read(&mut plain.as_slice()).is_err());
         }
         // An inner length cannot consume the next record, even if it is valid UTF-8.
         let mut bad = encoded.clone();
-        bad[start..start + 2].copy_from_slice(&260u16.to_le_bytes());
+        bad[text..text + 2].copy_from_slice(&260u16.to_le_bytes());
         let boundary = bad.len();
         bad.extend_from_slice(&encoded);
         let mut reader = io::Cursor::new(bad);
@@ -1304,9 +1270,10 @@ mod tests {
         let expected_pane = packet.as_pane().unwrap();
         for (capacity, chunk) in [
             (1, 1),
-            (CELL_PREFIX_BYTES - 1, 13),
-            (CELL_PREFIX_BYTES, CELL_PREFIX_BYTES),
-            (CELL_PREFIX_BYTES + 1, 137),
+            (12, 13),
+            (13, 13),
+            (14, 137),
+            (MAX_CELL_BYTES - 1, MAX_CELL_BYTES),
             (8192, 8192),
         ] {
             let mut reader = BufReader::with_capacity(
@@ -1371,7 +1338,7 @@ mod tests {
         let mut encoded = Vec::new();
         packet().encode_into(&mut encoded).unwrap();
         for len in 0..encoded.len() {
-            let mut reader = BufReader::with_capacity(CELL_PREFIX_BYTES, &encoded[..len]);
+            let mut reader = BufReader::with_capacity(13, &encoded[..len]);
             assert!(Packet::read(&mut reader).is_err(), "accepted {len} bytes");
         }
     }

@@ -3,11 +3,12 @@
 use gmux_client::{ipc, remote::SessionManager};
 use gmux_protocol::{
     Cell, Frame, Scrollback,
+    compression::{Decoder, Encoder},
     theme::Theme,
     transport::{CachedRows, Metadata, Packet, PaneHeader},
 };
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     os::unix::net::UnixStream,
     time::{Duration, Instant},
@@ -45,6 +46,40 @@ unsafe impl std::alloc::GlobalAlloc for Counted {
     }
 }
 
+/// The daemon's side of a connection. TCP streams are compressed.
+struct Peer {
+    stream: ipc::Stream,
+    codec: Option<(Encoder, Decoder)>,
+}
+impl Peer {
+    fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let Some((encoder, _)) = &mut self.codec else {
+            return self.stream.write_all(bytes);
+        };
+        let mut wire = Vec::new();
+        encoder.write(bytes, &mut wire)?;
+        encoder.flush(&mut wire)?;
+        self.stream.write_all(&wire)
+    }
+}
+/// Commands are small and unpipelined, so one decoded buffer holds each read.
+impl Read for Peer {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let Some((_, decoder)) = &mut self.codec else {
+            return self.stream.read(bytes);
+        };
+        loop {
+            let mut wire = [0; 512];
+            let count = self.stream.read(&mut wire)?;
+            let (consumed, produced) = decoder.read(&wire[..count], bytes)?;
+            assert!(consumed == count && produced < bytes.len());
+            if count == 0 || produced != 0 {
+                return Ok(produced);
+            }
+        }
+    }
+}
+
 fn cells(start: u64, rows: usize, long: bool) -> Vec<Cell> {
     (start..start + rows as u64)
         .flat_map(|row| {
@@ -65,7 +100,7 @@ fn row_text(row: u64, long: bool) -> String {
 }
 
 fn run(cached: bool, rtt: Duration, tcp: bool, long: bool) -> anyhow::Result<serde_json::Value> {
-    let (client, mut server): (ipc::Stream, ipc::Stream) = if tcp {
+    let (client, server): (ipc::Stream, ipc::Stream) = if tcp {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let client = TcpStream::connect(listener.local_addr()?)?;
         let (server, _) = listener.accept()?;
@@ -93,7 +128,12 @@ fn run(cached: bool, rtt: Duration, tcp: bool, long: bool) -> anyhow::Result<ser
     };
     let initial_meta = meta.clone();
     let worker = std::thread::spawn(move || -> anyhow::Result<()> {
-        let mut reader = BufReader::new(server.try_clone()?);
+        // The attach request precedes compression.
+        BufReader::with_capacity(1, server.try_clone()?).read_line(&mut String::new())?;
+        let mut server = BufReader::new(Peer {
+            stream: server,
+            codec: tcp.then(Default::default),
+        });
         let mut initial = cells(80, 24, long);
         if cached {
             initial.extend(cells(32, 120, long));
@@ -114,9 +154,9 @@ fn run(cached: bool, rtt: Duration, tcp: bool, long: bool) -> anyhow::Result<ser
         });
         let mut bytes = Vec::new();
         packet.encode_into(&mut bytes)?;
-        server.write_all(&bytes)?;
+        server.get_mut().send(&bytes)?;
         let mut line = String::new();
-        while reader.read_line(&mut line)? != 0 {
+        while server.read_line(&mut line)? != 0 {
             let command: serde_json::Value = serde_json::from_str(&line)?;
             line.clear();
             if command["method"] != "scroll-to" {
@@ -143,7 +183,7 @@ fn run(cached: bool, rtt: Duration, tcp: bool, long: bool) -> anyhow::Result<ser
             });
             bytes.clear();
             packet.encode_into(&mut bytes)?;
-            if server.write_all(&bytes).is_err() {
+            if server.get_mut().send(&bytes).is_err() {
                 break;
             }
         }

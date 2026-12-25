@@ -18,6 +18,24 @@ fn process_budget() -> Arc<Semaphore> {
         .clone()
 }
 
+fn small_process_budget() -> Arc<Semaphore> {
+    static BUDGET: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    BUDGET
+        .get_or_init(|| Arc::new(Semaphore::new(SMALL_PROCESS_BYTES)))
+        .clone()
+}
+
+/// Reserve decode credit for a record read before its stream has a queue.
+pub async fn reserve_process(bytes: usize) -> OwnedSemaphorePermit {
+    let pool = if bytes <= SMALL_BYTES {
+        small_process_budget()
+    } else {
+        process_budget()
+    };
+    let permit = pool.acquire_many_owned(bytes as u32).await;
+    permit.expect("Process budgets stay open")
+}
+
 struct Budget {
     limit: usize,
     ready: Arc<tokio::sync::Semaphore>,
@@ -72,15 +90,12 @@ impl std::fmt::Display for SendError {
 impl std::error::Error for SendError {}
 
 pub fn channel(bytes: usize, packets: usize) -> (Sender, Receiver) {
-    static SMALL: OnceLock<Arc<Semaphore>> = OnceLock::new();
     static IMAGES: OnceLock<Arc<Semaphore>> = OnceLock::new();
     let (mut sender, receiver) = channel_with_pools(
         bytes,
         packets,
         process_budget(),
-        SMALL
-            .get_or_init(|| Arc::new(Semaphore::new(SMALL_PROCESS_BYTES)))
-            .clone(),
+        small_process_budget(),
         IMAGES
             .get_or_init(|| Arc::new(Semaphore::new(IMAGE_PROCESS_BYTES)))
             .clone(),

@@ -315,6 +315,8 @@ impl PaneViewState {
 pub(super) struct Frontend {
     pub(super) socket: super::connection::Socket,
     read_closed: bool,
+    /// The current or last frame was planned after input ended.
+    final_frame: bool,
     pub(super) drain_deadline: Option<Instant>,
     panes: HashMap<u64, PaneViewState>,
     pub(super) input: Vec<u8>,
@@ -400,8 +402,17 @@ impl Frontend {
             .min()
     }
 
-    pub(super) fn pane_error(&mut self, pane: u64, error: String) {
-        self.panes.entry(pane).or_default().error = Some(error);
+    /// The next frame carries the latest error, after the effects of earlier
+    /// commands. An error it replaces joins the ordered output instead, except
+    /// before attachment, when a stream receives nothing.
+    pub(super) fn pane_error(&mut self, pane: u64, error: String) -> anyhow::Result<()> {
+        let replaced = self.panes.entry(pane).or_default().error.replace(error);
+        if self.attached
+            && let Some(error) = replaced
+        {
+            self.queue(Packet::PaneError(transport::PaneError { pane, error }))?;
+        }
+        Ok(())
     }
 
     pub(super) fn redraw_graphics(&mut self, id: u64, images: &[u32]) {
@@ -420,7 +431,13 @@ impl Frontend {
     /// subscription. Connection-level transfers need separate cancellation.
     pub(super) fn close_pane(&mut self, pane: u64) {
         self.output.cancel_images(pane);
-        self.panes.remove(&pane);
+        // No later frame can carry the last error.
+        if let Some(error) = self.panes.remove(&pane).and_then(|state| state.error)
+            && self.attached
+        {
+            // Exhausting the output budget closes the stream at its next flush.
+            let _ = self.queue(Packet::PaneError(transport::PaneError { pane, error }));
+        }
         // Release bucket capacity too once the last pane closes. Avoid keeping
         // a frontend's largest layout allocation for an empty connection.
         if self.panes.is_empty() {
@@ -463,6 +480,7 @@ impl Frontend {
         Self {
             socket: socket.into(),
             read_closed: false,
+            final_frame: false,
             drain_deadline: None,
             input: Vec::new(),
             read_buffer: Vec::new(),
@@ -513,7 +531,7 @@ impl Frontend {
     pub(super) fn queue_encoded(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
         self.output.queue_encoded(bytes)
     }
-    pub(super) fn flush(&mut self) -> anyhow::Result<()> {
+    fn send(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(!self.socket.cancelled(), "Frontend cancelled");
         // TCP send work runs on the owner now. Bound the send work between
         // unrelated input turns, even with a large writable TCP window.
@@ -522,17 +540,33 @@ impl Frontend {
         } else {
             256 * 1024
         };
-        self.output.flush(&mut self.socket, bytes)?;
-        // Flush accepted replies before releasing a write-half-closed channel.
+        match self.socket.flush() {
+            Err(error) if error.kind() != std::io::ErrorKind::WouldBlock => Err(error.into()),
+            _ => self.output.flush(&mut self.socket, bytes),
+        }
+    }
+    pub(super) fn flush(&mut self) -> anyhow::Result<()> {
+        self.send()?;
+        // Flush accepted replies and the results of the last commands before
+        // releasing a write-half-closed channel.
         anyhow::ensure!(
-            !(self.read_closed && self.output.is_empty()),
+            !(self.read_closed
+                && self.output.is_empty()
+                && !self.socket.output_pending()
+                && !self.final_frame_pending()),
             "Frontend drained"
         );
         Ok(())
     }
+    /// One frame is enough. Later terminal output must not keep a stream open.
+    fn final_frame_pending(&self) -> bool {
+        self.attached
+            && (!self.frame_panes.is_empty()
+                || (!self.final_frame && self.panes.values().any(PaneViewState::pending)))
+    }
     pub(super) fn poll_events(&self) -> i16 {
         (if self.read_closed { 0 } else { libc::POLLIN })
-            | if self.output.writable() {
+            | if self.output.writable() || self.socket.output_pending() {
                 libc::POLLOUT
             } else {
                 0
@@ -550,7 +584,23 @@ impl Frontend {
         }
     }
     pub(super) fn input_pending(&self) -> bool {
+        self.input_buffered() || (!self.read_closed && self.socket.input_pending())
+    }
+    fn input_buffered(&self) -> bool {
         self.read_offset < self.read_buffer.len()
+    }
+    /// The socket refused output, whether still queued or already compressed.
+    fn backlogged(&self) -> bool {
+        self.output.backlogged() || self.socket.output_pending()
+    }
+    /// Frames describe current state, so one that waits behind unsent output is
+    /// already stale. Keep changes marked and build the next frame once the
+    /// socket accepts it. Accepted replies and image chunks still flow. Pixels
+    /// can keep the socket full, so frames wait only for records to pass them.
+    fn frame_blocked(&self) -> bool {
+        self.frame_panes.is_empty()
+            && (self.output.records_pending()
+                || (self.socket.output_pending() && !self.output.pixels_pending()))
     }
     pub(super) fn requests(&mut self) -> anyhow::Result<Vec<StreamRequest>> {
         anyhow::ensure!(!self.socket.cancelled(), "Frontend cancelled");
@@ -561,7 +611,7 @@ impl Frontend {
         let mut budget = MAX_INPUT_PER_VISIT;
         let mut reads = 0;
         while budget > 0 && requests.len() < MAX_REQUESTS_PER_VISIT {
-            if !self.input_pending() {
+            if !self.input_buffered() {
                 if self.read_closed {
                     break;
                 }
@@ -709,7 +759,7 @@ fn trim_screen_caches(current: &mut Frontend, others: &mut HashMap<u64, Frontend
                     .map(move |(&pane, screen)| {
                         (
                             (
-                                !frontend.output.backlogged(),
+                                !frontend.backlogged(),
                                 frontend.focused,
                                 screen.last_used,
                                 id,
@@ -793,10 +843,12 @@ impl Daemon {
         self.next_frontend += 1;
         let id = self.next_frontend;
         let mut frontend = Frontend::new(
-            super::connection::Socket::Remote(stream.connection),
+            super::connection::Socket::Remote(Box::new(super::connection::Remote::new(
+                stream.connection,
+                stream.prefix,
+            ))),
             &self.output_budget,
         );
-        frontend.read_buffer = stream.prefix;
         self.input(id, &mut frontend, stream.attach)?;
         self.frontends.insert(id, frontend);
         Ok(true)
@@ -961,7 +1013,10 @@ impl Daemon {
                 frontend.graphics = graphics;
                 frontend.remote =
                     remote || matches!(frontend.socket, super::connection::Socket::Remote(_));
-                return Ok(());
+                // Clients expect the state before any other record. Send it now
+                // so that it does not hold back the first frame.
+                self.queue_state(frontend, &self.state_packet()?)?;
+                return frontend.send();
             }
             StreamCommand::Invalid { message, .. } => {
                 frontend.paste = None;
@@ -1441,19 +1496,37 @@ impl Daemon {
         }
     }
 
+    /// Whether alerts can go to clients that wait for their unsent output. A
+    /// stalled client must not take them from one that can show them now.
+    fn alerts_reach_blocked(&self) -> bool {
+        !self.notifications.is_empty()
+            && !self
+                .frontends
+                .values()
+                .any(|frontend| frontend.attached && !frontend.frame_blocked())
+    }
     pub(super) fn next_update(&self) -> Option<Instant> {
         let _cost = profile::scope(profile::Stage::NextUpdate, self.frontends.len());
+        let alerts = !self.notifications.is_empty();
+        let alerts_reach_blocked = self.alerts_reach_blocked();
         self.frontends
             .values()
             .filter(|frontend| frontend.attached)
             .filter_map(|frontend| {
+                if frontend.frame_blocked() {
+                    // Socket readiness resumes frames held back by unsent output.
+                    // Broadcast errors move to each stream before others replace them.
+                    return (!self.errors.0.is_empty()
+                        || (alerts && (frontend.focused || alerts_reach_blocked)))
+                        .then_some(frontend.next_frame);
+                }
                 if !frontend.frame_panes.is_empty() {
                     return Some(Instant::now());
                 }
                 let pending = !self.changed.is_empty()
                     || !self.metadata_changed.is_empty()
-                    || !self.notifications.is_empty()
-                    || !self.errors.is_empty()
+                    || alerts
+                    || !self.errors.0.is_empty()
                     || frontend.output.ready_pane().is_some()
                     || frontend
                         .panes
@@ -1492,6 +1565,7 @@ impl Daemon {
         let before = self.frontends.len();
         let mut ids: Vec<_> = self.frontends.keys().copied().collect();
         ids.sort_unstable();
+        let alerts_reach_blocked = self.alerts_reach_blocked();
         let recipient = ids
             .iter()
             .copied()
@@ -1499,6 +1573,7 @@ impl Daemon {
                 let frontend = &self.frontends[id];
                 frontend.attached
                     && !self.notifications.is_empty()
+                    && (!frontend.frame_blocked() || frontend.focused || alerts_reach_blocked)
                     && (metadata_due
                         || !frontend.frame_panes.is_empty()
                         || Instant::now() >= frontend.next_frame)
@@ -1516,7 +1591,7 @@ impl Daemon {
             self.frontends.len()
                 * (self.changed.len()
                     + self.metadata_changed.len()
-                    + self.errors.len()
+                    + self.errors.0.len()
                     + if metadata_due { self.sessions.len() } else { 0 }),
         );
         for &id in &self.changed {
@@ -1544,17 +1619,17 @@ impl Daemon {
             for &id in &self.metadata_changed {
                 frontend.panes.entry(id).or_default().metadata_changed = true;
             }
-            for (&id, error) in &self.errors {
-                frontend.pane_error(id, error.clone());
-            }
         }
+        self.broadcast_errors();
         drop(fanout_cost);
         for id in ids {
             if budget.expired() {
                 break;
             }
             let mut frontend = self.frontends.remove(&id).unwrap();
+            let blocked = frontend.frame_blocked();
             if !frontend.attached
+                || (blocked && Some(id) != recipient)
                 || (frontend.frame_panes.is_empty()
                     && !metadata_due
                     && Instant::now() < frontend.next_frame)
@@ -1564,18 +1639,20 @@ impl Daemon {
             }
             self.update_cursor = id;
             let result = (|| {
+                if blocked {
+                    // Alerts are events, so they join the ordered output instead
+                    // of waiting for a frame in their bounded queue.
+                    for (pane, queue) in notifications.drain() {
+                        frontend.queue_notifications(pane, queue.messages.into())?;
+                    }
+                    return Ok(());
+                }
                 if frontend.state_revision != Some(self.revision) {
                     let bytes = state
                         .get_or_insert_with(|| self.state_packet())
                         .as_ref()
                         .map_err(|error| anyhow::anyhow!("{error}"))?;
-                    frontend.queue_encoded(bytes)?;
-                    frontend.state_revision = Some(self.revision);
-                    for &id in self.sessions.keys() {
-                        if !frontend.panes.contains_key(&id) {
-                            frontend.panes.entry(id).or_default().metadata_changed = true;
-                        }
-                    }
+                    self.queue_state(&mut frontend, bytes)?;
                 }
                 let mut none = HashMap::new();
                 self.update_frontend_budgeted(
@@ -1599,7 +1676,6 @@ impl Daemon {
         self.notifications = notifications;
         self.changed.clear();
         self.metadata_changed.clear();
-        self.errors.clear();
         if self.frontends.len() != before {
             self.git_dirty = true;
             // Keep handoff changes pending even if survivors were already sent a frame.
@@ -1609,11 +1685,34 @@ impl Daemon {
         // by this broadcast. Release its view state and socket this turn.
         self.flush_frontends_budgeted(budget);
     }
+    /// Hand each attached stream the errors that concern every viewer.
+    pub(super) fn broadcast_errors(&mut self) {
+        for (id, error) in self.errors.0.drain(..) {
+            for frontend in self.frontends.values_mut().filter(|f| f.attached) {
+                // A condition can repeat until this stream's frame is due.
+                let pane = frontend.panes.get(&id);
+                if pane.is_none_or(|pane| pane.error.as_ref() != Some(&error)) {
+                    // Exhausting the output budget closes the stream at its next flush.
+                    let _ = frontend.pane_error(id, error.clone());
+                }
+            }
+        }
+    }
     fn state_packet(&self) -> anyhow::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         let _cost = profile::scope(profile::Stage::Encode, 1);
         Packet::Execution(self.execution_reply()).encode_into(&mut bytes)?;
         Ok(bytes)
+    }
+    fn queue_state(&self, frontend: &mut Frontend, state: &[u8]) -> anyhow::Result<()> {
+        frontend.queue_encoded(state)?;
+        frontend.state_revision = Some(self.revision);
+        for &id in self.sessions.keys() {
+            if !frontend.panes.contains_key(&id) {
+                frontend.panes.entry(id).or_default().metadata_changed = true;
+            }
+        }
+        Ok(())
     }
     #[cfg(test)]
     fn update_frontend(
@@ -1658,7 +1757,6 @@ impl Daemon {
                         && frontend.git_revision != git_revision;
                     git_changed
                         || notifications.contains_key(id)
-                        || self.errors.contains_key(id)
                         || pane.is_none_or(|pane| {
                             frontend.pane_pending(**id, pane)
                                 || pane.metadata.is_none()
@@ -1696,6 +1794,7 @@ impl Daemon {
             frontend.frame_panes.extend(ids);
             frontend.frame_git_revision = self.git.as_ref().map(crate::branch::Service::revision);
             frontend.frame_started = Some(Instant::now());
+            frontend.final_frame = frontend.read_closed;
         }
         while !frontend.frame_panes.is_empty() && budget.take() {
             let _cost = profile::scope(profile::Stage::PaneVisit, 1);
@@ -1735,7 +1834,7 @@ impl Daemon {
                 notify
             };
             let pane = frontend.panes.entry(id).or_default();
-            let error = pane.error.take().or_else(|| self.errors.get(&id).cloned());
+            let error = pane.error.take();
             let terminal_changed = std::mem::take(&mut pane.terminal_changed);
             let requested = std::mem::take(&mut pane.changed);
             let metadata_changed = std::mem::take(&mut pane.metadata_changed);
@@ -1968,55 +2067,62 @@ impl Daemon {
                         self.sent_rows += rows.len() as u64;
                         // A client can discard every row while detached; attachment always resends a full viewport.
                         let serial = presentation.scroll_serial;
+                        let view_changed = full
+                            || !rows.is_empty()
+                            || old.frame != frame
+                            || removed != 0
+                            || presentation.sent_scroll_serial != Some(serial);
+                        let mut refresh_cache = false;
+                        let view =
+                            frame.scrollback.offset..frame.scrollback.offset + frame.rows as u64;
+                        let mut wanted = super::prefetch::window(frame);
+                        // An active client cache stores each viewport it receives.
+                        if old.cache_active && view_changed && !wanted.is_empty() {
+                            old.cached = super::prefetch::store_view(&old.cached, &view, &wanted);
+                        }
                         // Immutable history remains useful during output. Only
                         // prefetch live screen rows after output has settled.
                         if !active.mode(2026) {
                             let quiet = old.prefetch_at.is_none_or(|at| at <= Instant::now());
-                            let mut wanted = super::prefetch::window(frame);
                             let history_end =
                                 frame.scrollback.total.saturating_sub(frame.rows as u64);
-                            if !quiet {
-                                wanted.end = wanted.end.min(history_end);
-                            }
-                            if wanted.start > wanted.end {
-                                wanted.start = wanted.end;
-                            }
-                            let margin = frame.rows as u64 / 2;
-                            let near = frame
-                                .scrollback
-                                .offset
-                                .saturating_sub(margin)
-                                .max(wanted.start)
-                                ..(frame.scrollback.offset + frame.rows as u64 + margin)
-                                    .min(wanted.end);
-                            if !wanted.is_empty()
-                                && (old.cached.start > near.start || old.cached.end < near.end)
-                            {
-                                let missing = if old.cached.start <= wanted.start
-                                    && old.cached.end >= wanted.start
-                                {
-                                    old.cached.end..wanted.end
-                                } else if old.cached.end >= wanted.end
-                                    && old.cached.start <= wanted.end
-                                {
-                                    wanted.start..old.cached.start
-                                } else {
-                                    wanted.clone()
-                                };
-                                if !missing.is_empty() {
-                                    let (extra, flags) = active.cache_rows(missing.clone())?;
-                                    cells.extend(extra);
-                                    cache = Some(transport::CachedRows {
-                                        start: missing.start,
-                                        row_flags: flags,
-                                    });
-                                    old.cache_active = true;
-                                }
-                                old.cached = wanted.clone();
-                            }
-                            if quiet || wanted.end < history_end {
+                            let mut near = super::prefetch::margin(frame, &wanted);
+                            let covered = |near: &std::ops::Range<u64>| {
+                                near.is_empty()
+                                    || (old.cached.start <= near.start
+                                        && near.end <= old.cached.end)
+                            };
+                            if covered(&near) {
                                 old.prefetch_at = None;
+                            } else if quiet || view.start < history_end {
+                                if !quiet {
+                                    wanted.end = wanted.end.min(history_end);
+                                    wanted.start = wanted.start.min(wanted.end);
+                                    near = super::prefetch::margin(frame, &wanted);
+                                }
+                                if !covered(&near) {
+                                    let missing =
+                                        super::prefetch::missing(&old.cached, &wanted, &view);
+                                    if !missing.is_empty() {
+                                        let (extra, flags) = active.cache_rows(missing.clone())?;
+                                        cells.extend(extra);
+                                        cache = Some(transport::CachedRows {
+                                            start: missing.start,
+                                            row_flags: flags,
+                                        });
+                                        old.cache_active = true;
+                                    }
+                                    if old.cache_active {
+                                        old.cached = wanted.clone();
+                                        refresh_cache = true;
+                                    }
+                                }
+                                if quiet || wanted.end < history_end {
+                                    old.prefetch_at = None;
+                                }
                             }
+                            // Otherwise a view following output has new history
+                            // every frame. Wait for a pause or a scroll into it.
                         }
                         if &old.hyperlinks != active.hyperlinks() || full {
                             old.hyperlinks.clone_from(active.hyperlinks());
@@ -2025,12 +2131,8 @@ impl Daemon {
                         let send = hyperlinks.is_some()
                             || glyphs.is_some()
                             || graphics.is_some()
-                            || full
-                            || !rows.is_empty()
-                            || old.frame != frame
-                            || cache.is_some()
-                            || removed != 0
-                            || presentation.sent_scroll_serial != Some(serial);
+                            || view_changed
+                            || refresh_cache;
                         old.frame = frame;
                         old.cache_bytes = old.memory_size();
                         old.last_used = Some(Instant::now());
@@ -2457,7 +2559,7 @@ mod tests {
             fast.notifications,
             [Notification::new("Job", "paced-alert")]
         );
-        assert!(daemon.changed.is_empty() && daemon.errors.is_empty());
+        assert!(daemon.changed.is_empty() && daemon.errors.0.is_empty());
         // Another broadcast may clear shared dirty state before the slow frame is due.
         daemon.updates(false);
         daemon.frontends.get_mut(&2).unwrap().next_frame = Instant::now();
@@ -2547,11 +2649,23 @@ mod tests {
                     ),
                 )
                 .unwrap();
-            frontend.pane_error(1, "undelivered".into());
+            frontend.pane_error(1, "held".into()).unwrap();
             daemon.frontends.insert(id, frontend);
             peers.push(peer);
         }
+        daemon.errors.insert(1, "last".into());
         daemon.close(1);
+        for (id, peer) in (1..).zip(&peers) {
+            daemon.frontends.get_mut(&id).unwrap().flush().unwrap();
+            let mut peer = std::io::BufReader::new(peer);
+            let mut errors = Vec::new();
+            while errors.len() < 2 {
+                if let Packet::PaneError(update) = Packet::read(&mut peer).unwrap() {
+                    errors.push(update.error);
+                }
+            }
+            assert_eq!(errors, ["held", "last"]);
+        }
         for frontend in daemon.frontends.values() {
             assert!(!frontend.is_visible(1));
             assert!(frontend.view(1).is_none());
@@ -3069,7 +3183,9 @@ mod tests {
         assert!(frontend.panes[&2].screen().is_some());
         assert!(frontend.panes[&3].screen().is_some());
 
-        frontend.pane_error(2, "metadata-only error".into());
+        frontend
+            .pane_error(2, "metadata-only error".into())
+            .unwrap();
         daemon
             .update_frontend(&mut frontend, false, &mut notifications)
             .unwrap();
@@ -3131,6 +3247,349 @@ mod tests {
             .unwrap();
         assert!(!frontend.panes[&2].waiting_for_graphics);
         assert!(!frontend.output.images_pending());
+    }
+
+    #[test]
+    fn a_blocked_stream_skips_to_the_latest_frame() {
+        let mut daemon = Daemon::empty_for_test();
+        daemon.sessions.insert(1, session(1));
+        let (mut frontend, mut peer) = connection();
+        peer.set_nonblocking(true).unwrap();
+        frontend.attached = true;
+        frontend.state_revision = Some(daemon.revision);
+        frontend.panes.entry(1).or_default().set_visible(true);
+        let backlog = vec![0; 1024 * 1024];
+        frontend.queue_encoded(&backlog).unwrap();
+        frontend.flush().unwrap();
+        daemon.frontends.insert(1, frontend);
+
+        for text in ["\x1b[Hfirst", "\x1b[Hfinal"] {
+            daemon.sessions.get_mut(&1).unwrap().feed(text.as_bytes());
+            daemon.changed.insert(1);
+            daemon.updates(false);
+            assert_eq!(daemon.snapshots, 0);
+            assert!(daemon.next_update().is_none(), "Only writability can help");
+        }
+        // Alerts are events. More than the pending queue holds must all arrive.
+        let alerts: Vec<_> = (0..=transport::MAX_NOTIFICATIONS)
+            .map(|index| Notification::new("Job", format!("{index}")))
+            .collect();
+        for alert in &alerts {
+            daemon.queue_notifications(1, [alert.clone()]);
+            assert!(daemon.next_update().is_some());
+            daemon.updates(false);
+        }
+        assert_eq!(daemon.snapshots, 0);
+        assert!(daemon.next_update().is_none());
+
+        // So are errors. The latest waits for the frame, the others go first.
+        let errors = ["one", "two", "three"];
+        for batch in [&errors[..2], &errors[2..]] {
+            for error in batch {
+                daemon.errors.insert(1, (*error).into());
+            }
+            // A condition that repeats is reported once.
+            for _ in 0..2 {
+                daemon.errors.insert(1, batch[batch.len() - 1].into());
+                assert!(daemon.next_update().is_some());
+                daemon.updates(false);
+            }
+        }
+        assert_eq!(daemon.snapshots, 0);
+        assert!(daemon.next_update().is_none());
+
+        // A stalled client leaves alerts to one that can show them, even while
+        // that one waits for its next frame.
+        let (mut responsive, responsive_peer) = connection();
+        responsive.attached = true;
+        responsive.state_revision = Some(daemon.revision);
+        responsive.next_frame = Instant::now() + Duration::from_secs(60);
+        daemon.frontends.insert(2, responsive);
+        daemon.queue_notifications(1, [Notification::new("Job", "responsive")]);
+        daemon.updates(false);
+        assert_eq!(daemon.notifications.len(), 1);
+        daemon.frontends.get_mut(&2).unwrap().next_frame = Instant::now();
+        daemon.updates(false);
+        let update = Packet::read(&mut std::io::BufReader::new(responsive_peer))
+            .unwrap()
+            .into_pane()
+            .unwrap();
+        assert_eq!(
+            update.header.notifications,
+            [Notification::new("Job", "responsive")]
+        );
+        // The focused client keeps its alerts while it catches up.
+        daemon.frontends.get_mut(&1).unwrap().focused = true;
+        let focused = Notification::new("Job", "focused");
+        daemon.queue_notifications(1, [focused.clone()]);
+        daemon.frontends.get_mut(&2).unwrap().next_frame = Instant::now();
+        daemon.updates(false);
+        daemon.frontends.remove(&2);
+
+        let mut received = Vec::new();
+        let mut buffer = vec![0; 64 * 1024];
+        let mut drain = |daemon: &mut Daemon| {
+            let frontend = daemon.frontends.get_mut(&1).unwrap();
+            loop {
+                frontend.flush().unwrap();
+                while let Ok(count) = peer.read(&mut buffer) {
+                    received.extend_from_slice(&buffer[..count]);
+                }
+                if frontend.output.is_empty() {
+                    break;
+                }
+            }
+            std::mem::take(&mut received)
+        };
+        let sent = drain(&mut daemon);
+        let (first, mut rest) = sent.split_at(backlog.len());
+        assert_eq!(first, backlog);
+        let mut received_alerts = Vec::new();
+        let mut received_errors = Vec::new();
+        while !rest.is_empty() {
+            match Packet::read(&mut rest).unwrap() {
+                Packet::PaneNotifications(update) => received_alerts.extend(update.messages),
+                Packet::PaneError(update) => received_errors.push(update.error),
+                _ => panic!("Expected only events"),
+            }
+        }
+        assert!(
+            received_alerts
+                .into_iter()
+                .eq(alerts.into_iter().chain([focused]))
+        );
+        assert_eq!(received_errors, errors[..2]);
+        daemon.updates(false);
+        assert_eq!(daemon.snapshots, 1);
+        let frames = drain(&mut daemon);
+        let mut frames = frames.as_slice();
+        let Packet::Pane(update) = Packet::read(&mut frames).unwrap() else {
+            panic!("Expected a viewport")
+        };
+        assert_eq!(update.cells[0].text(), "f");
+        assert_eq!(update.cells[1].text(), "i");
+        assert_eq!(update.cells[2].text(), "n");
+        assert_eq!(update.header.error.as_deref(), Some(errors[2]));
+        assert!(frames.is_empty());
+    }
+
+    #[test]
+    fn attachment_reports_the_state_before_other_events() {
+        let mut daemon = Daemon::empty_for_test();
+        daemon.sessions.insert(1, session(1));
+        let (mut frontend, peer) = connection();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut peer = std::io::BufReader::new(peer);
+        let attach = StreamRequest::connection(StreamCommand::Attach {
+            version: transport::VERSION,
+            daemon: daemon.id,
+            remote: false,
+            graphics: false,
+        });
+        daemon.input(1, &mut frontend, attach).unwrap();
+        for error in ["first", "second"] {
+            frontend.pane_error(1, error.into()).unwrap();
+        }
+        frontend.flush().unwrap();
+        daemon.frontends.insert(1, frontend);
+        daemon.updates(false);
+        let mut next = || Packet::read(&mut peer).unwrap();
+        assert!(matches!(next(), Packet::Execution(_)));
+        assert!(matches!(next(), Packet::PaneError(update) if update.error == "first"));
+        // The state is not repeated, and every pane still reports its metadata.
+        let update = next().into_pane().unwrap();
+        assert_eq!(update.header.error.as_deref(), Some("second"));
+        assert_eq!(update.header.meta.id, 1);
+    }
+
+    #[test]
+    fn a_write_closed_stream_sends_its_last_results_before_closing() {
+        let mut daemon = Daemon::empty_for_test();
+        daemon.sessions.insert(1, session(1));
+        let (mut frontend, mut peer) = connection();
+        frontend.attached = true;
+        frontend.state_revision = Some(daemon.revision);
+        let backlog = vec![0; 1024 * 1024];
+        frontend.queue_encoded(&backlog).unwrap();
+        frontend.flush().unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        assert!(frontend.requests().unwrap().is_empty());
+        frontend.pane_error(1, "rejected".into()).unwrap();
+        daemon.frontends.insert(1, frontend);
+
+        let reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            peer.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !daemon.frontends.is_empty() {
+            assert!(Instant::now() < deadline, "Stream stayed open");
+            // Continuous output must not postpone closing.
+            daemon.changed.insert(1);
+            daemon.updates(false);
+        }
+        let bytes = reader.join().unwrap();
+        let mut frames = &bytes[backlog.len()..];
+        let update = Packet::read(&mut frames).unwrap().into_pane().unwrap();
+        assert_eq!(update.header.error.as_deref(), Some("rejected"));
+        assert!(frames.is_empty());
+    }
+
+    #[test]
+    fn history_waits_while_a_view_follows_output() {
+        let mut daemon = Daemon::empty_for_test();
+        let mut session = session(1);
+        session.feed("line\r\n".repeat(200).as_bytes());
+        daemon.sessions.insert(1, session);
+        let (mut frontend, peer) = connection();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut peer = std::io::BufReader::new(peer);
+        frontend.attached = true;
+        frontend.state_revision = Some(daemon.revision);
+        frontend.panes.entry(1).or_default().set_visible(true);
+        daemon.frontends.insert(1, frontend);
+        let mut update = |daemon: &mut Daemon| {
+            daemon.frontends.get_mut(&1).unwrap().next_frame = Instant::now();
+            daemon.updates(false);
+            let Packet::Pane(update) = Packet::read(&mut peer).unwrap() else {
+                panic!("Expected a viewport")
+            };
+            update
+        };
+        for _ in 0..2 {
+            daemon.sessions.get_mut(&1).unwrap().feed(b"more\r\n");
+            daemon.changed.insert(1);
+            assert!(update(&mut daemon).header.cache.is_none());
+        }
+        // The pending deadline survives and supplies history after a pause.
+        let pane = daemon.frontends.get_mut(&1).unwrap().panes.get_mut(&1);
+        let presentation = pane.unwrap().presentation.as_mut().unwrap();
+        let prefetch_at = &mut presentation.screen.as_mut().unwrap().prefetch_at;
+        assert!(prefetch_at.is_some());
+        *prefetch_at = Some(Instant::now());
+        let settled = update(&mut daemon).header;
+        let cache = settled.cache.unwrap();
+        assert_eq!(
+            cache.start + cache.row_flags.len() as u64,
+            settled.frame.unwrap().scrollback.offset,
+            "The viewport itself is not history"
+        );
+        // Later output adds only its own rows to the history already sent.
+        daemon.sessions.get_mut(&1).unwrap().feed(b"more\r\n");
+        daemon.changed.insert(1);
+        assert!(update(&mut daemon).header.cache.is_none());
+        let pane = daemon.frontends.get_mut(&1).unwrap().panes.get_mut(&1);
+        let presentation = pane.unwrap().presentation.as_mut().unwrap();
+        presentation.screen.as_mut().unwrap().prefetch_at = Some(Instant::now());
+        let settled = update(&mut daemon).header;
+        assert_eq!(settled.cache.unwrap().row_flags.len(), 1);
+        // Echo changes only rows that arrive with the viewport.
+        daemon.sessions.get_mut(&1).unwrap().feed(b"$");
+        daemon.changed.insert(1);
+        assert!(update(&mut daemon).header.cache.is_none());
+        let screen = daemon.frontends[&1].panes[&1].screen().unwrap();
+        assert!(screen.prefetch_at.is_none());
+
+        // Identical redraws drop live rows from the client's cache without a
+        // frame. A frame after the pause lets the client store them again.
+        daemon.sessions.get_mut(&1).unwrap().feed(b"\x08$");
+        daemon.changed.insert(1);
+        let redraw = update(&mut daemon).header;
+        assert!(redraw.frame.is_none() && redraw.cache_valid_before.is_some());
+        let pane = daemon.frontends.get_mut(&1).unwrap().panes.get_mut(&1);
+        let presentation = pane.unwrap().presentation.as_mut().unwrap();
+        let prefetch_at = &mut presentation.screen.as_mut().unwrap().prefetch_at;
+        assert!(prefetch_at.is_some());
+        *prefetch_at = Some(Instant::now());
+        let restored = update(&mut daemon).header;
+        assert!(restored.frame.is_some() && restored.rows.is_empty() && restored.cache.is_none());
+    }
+
+    fn remote_connection() -> (Frontend, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        gmux_platform::unix::network::limit_unsent_output(&socket).unwrap();
+        let frontend = Frontend::new(
+            super::super::connection::Socket::Remote(Box::new(
+                super::super::connection::Remote::new(
+                    super::super::network::Connection::for_test(socket),
+                    Vec::new(),
+                ),
+            )),
+            &resources::OutputBudget::default(),
+        );
+        (frontend, peer)
+    }
+
+    #[test]
+    fn a_stalled_connection_is_backlogged_after_its_queue_empties() {
+        let (mut frontend, _peer) = remote_connection();
+        let mut noise = 1u32;
+        while !frontend.socket.output_pending() {
+            assert!(!frontend.backlogged());
+            let record: Vec<_> = (0..16 * 1024)
+                .map(|_| {
+                    noise ^= noise << 13;
+                    noise ^= noise >> 17;
+                    noise ^= noise << 5;
+                    noise as u8
+                })
+                .collect();
+            frontend.queue_encoded(&record).unwrap();
+            frontend.flush().unwrap();
+        }
+        assert!(frontend.output.is_empty());
+        assert!(frontend.backlogged(), "Its caches are evicted first");
+    }
+
+    #[test]
+    fn frames_advance_while_image_pixels_fill_a_connection() {
+        let (mut frontend, _peer) = remote_connection();
+        let mut daemon = Daemon::empty_for_test();
+        daemon.sessions.insert(1, session(1));
+        frontend.attached = true;
+        frontend.state_revision = Some(daemon.revision);
+        frontend.panes.entry(1).or_default().set_visible(true);
+        // Noise fills the socket buffers despite compression.
+        let mut noise = 1u32;
+        let pixels = (0..4 * 2048 * 1024)
+            .map(|_| {
+                noise ^= noise << 13;
+                noise ^= noise >> 17;
+                noise ^= noise << 5;
+                noise as u8
+            })
+            .collect();
+        let image = gmux_protocol::graphics::Image {
+            key: 1,
+            width: 2048,
+            height: 1024,
+            format: gmux_protocol::graphics::PixelFormat::Rgba,
+            pixels,
+        };
+        frontend
+            .output
+            .start_images(2, vec![Arc::new(image)])
+            .unwrap();
+        frontend.flush().unwrap();
+        frontend.output.accept_images(1).unwrap();
+        // The peer never acknowledges chunks, so lift their window.
+        frontend.output.finish_input();
+        daemon.frontends.insert(1, frontend);
+
+        // The peer reads nothing, so pixels soon fill the socket.
+        while !daemon.frontends[&1].socket.output_pending() {
+            daemon.frontends.get_mut(&1).unwrap().flush().unwrap();
+        }
+        assert!(daemon.frontends[&1].output.pixels_pending());
+        daemon.sessions.get_mut(&1).unwrap().feed(b"latest");
+        daemon.changed.insert(1);
+        assert!(daemon.next_update().is_some());
+        daemon.updates(false);
+        assert_eq!(daemon.snapshots, 1);
     }
 
     #[test]

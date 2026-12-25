@@ -7,6 +7,7 @@ import re
 import socket
 import struct
 import time
+import zlib
 
 # Keep raw fixture clients aligned with the Rust protocol definition.
 PROTOCOL_VERSION = int(re.search(
@@ -16,29 +17,73 @@ PROTOCOL_VERSION = int(re.search(
 )[1])
 
 
+class CompressedSocket:
+    """A TCP stream after its attach request: raw DEFLATE in both directions."""
+    def __init__(self, connection):
+        self.connection = connection
+        self.encoder = zlib.compressobj(3, zlib.DEFLATED, -15)
+        self.decoder = zlib.decompressobj(-15)
+
+    def sendall(self, data):
+        self.connection.sendall(self.encoder.compress(data) + self.encoder.flush(zlib.Z_PARTIAL_FLUSH))
+
+    def recv(self, size):
+        # Output can remain in the decoder after it consumed all its input.
+        pending = self.decoder.unconsumed_tail
+        while not (data := self.decoder.decompress(pending, size)):
+            if not (pending := self.connection.recv(65536)):
+                break
+        return data
+
+    def __getattr__(self, name):
+        return getattr(self.connection, name)
+
+
 def decode_cells(data):
-    """Length-prefixed UTF-8 and native-width/rendition flags, never reparse VT."""
+    """Expand cell runs into text, colors, and rendition, never reparse VT."""
     cells = []
-    data = memoryview(data)
-    while data:
-        assert len(data) >= 13
-        length, = struct.unpack_from("<H", data)
-        assert length <= 260 and len(data) >= 13 + length
-        cells.append((bytes(data[13:13 + length]).decode(), bytes(data[2:5]),
-                      bytes(data[5:8]), data[8], data[9], bytes(data[10:13])))
-        data = data[13 + length:]
+    data = bytes(data)
+    offset = 0
+
+    def take(size):
+        nonlocal offset
+        assert offset + size <= len(data)
+        offset += size
+        return data[offset - size:offset]
+
+    colors, flags = bytes(10), 0
+    while offset < len(data):
+        tag, = take(1)
+        count = tag >> 4 or int.from_bytes(take(2), "little")
+        if tag & 4:
+            colors = take(10)
+        if tag & 8:
+            flags, = take(1)
+        style = colors[:3], colors[3:6], flags, colors[6], colors[7:]
+        match tag & 3:
+            case 0:
+                cells.extend((chr(byte), *style) for byte in take(count))
+            case 1:
+                cells.extend([(take(take(1)[0]).decode(), *style)] * count)
+            case 2:
+                for _ in range(count):
+                    length = int.from_bytes(take(2), "little")
+                    assert length <= 260
+                    cells.append((take(length).decode(), *style))
+            case kind:
+                raise AssertionError(f"Unknown cell run {kind}")
     return cells
 
 
 def decode_packet(body, staged=None):
     """Decode a stream body into its header, image pixels, and cell bytes."""
     header_size, kind, allowance, count = struct.unpack("<IIII", body[:16])
-    assert kind in (1, 2, 3, 4, 5, 6, 10)
+    assert kind in (1, 2, 3, 4, 5, 6, 10, 12)
     assert header_size <= len(body) - 16
     header = json.loads(body[16:16 + header_size])
     header["event_type"] = {
         1: "pane", 2: "execution", 3: "clipboard", 4: "git", 5: "clipboard_read",
-        6: "window_resize", 10: "pane_notifications",
+        6: "window_resize", 10: "pane_notifications", 12: "pane_error",
     }[kind]
     if kind == 3:
         assert count == 0
@@ -155,6 +200,8 @@ class Client:
         self.staged = None
         self.ack_chunks = True
         self.send("attach", version=PROTOCOL_VERSION, daemon=hello["daemon"], graphics=graphics)
+        if address:
+            self.socket = CompressedSocket(self.socket)
         self.send("subscribe", panes=[pane])
 
     def send(self, method, **params):

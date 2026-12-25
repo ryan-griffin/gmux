@@ -77,7 +77,7 @@ pub mod mouse_shape {
 }
 /// Ghostty 1.4 stores one base and at most 64 suffix codepoints.
 pub const MAX_GRAPHEME_BYTES: usize = 65 * 4;
-const INLINE_TEXT_BYTES: usize = 15;
+pub(crate) const INLINE_TEXT_BYTES: usize = 15;
 
 /// Ordinary cells need no allocation. Clones share only the uncommon long text.
 #[derive(Clone, PartialEq, Eq)]
@@ -114,18 +114,39 @@ impl Text {
 pub struct Grapheme(Text);
 
 impl Grapheme {
+    #[inline]
+    pub(crate) fn ascii(byte: u8) -> Self {
+        debug_assert!((1..=0x7f).contains(&byte));
+        let mut bytes = [0; INLINE_TEXT_BYTES];
+        bytes[0] = byte;
+        Self(Text::Inline { bytes, len: 1 })
+    }
+
+    /// Unshared text with zero padding, for copies of one fixed size.
+    #[inline(always)]
+    pub(crate) fn inline(&self) -> Option<&[u8; INLINE_TEXT_BYTES]> {
+        match &self.0 {
+            Text::Inline { bytes, .. } => Some(bytes),
+            Text::Shared(_) => None,
+        }
+    }
+
+    /// Copies of unshared text, without a representation check for each.
+    pub(crate) fn repeat(self, count: usize) -> impl ExactSizeIterator<Item = Self> {
+        let Text::Inline { bytes, len } = self.0 else {
+            unreachable!("Repeated text is inline")
+        };
+        (0..count).map(move |_| Self(Text::Inline { bytes, len }))
+    }
+
     /// Decode borrowed engine or wire bytes, with no allocation for short text.
     #[inline]
     pub fn from_utf8(bytes: &[u8]) -> anyhow::Result<Self> {
         match bytes {
             [] => Ok(Self::default()),
-            [byte @ 1..=0x7f] => {
-                // The match establishes valid UTF-8 without NUL. This is the
-                // common native/wire cell, so avoid the general UTF-8 scan.
-                let mut bytes = [0; INLINE_TEXT_BYTES];
-                bytes[0] = *byte;
-                Ok(Self(Text::Inline { bytes, len: 1 }))
-            }
+            // The match establishes valid UTF-8 without NUL. This is the
+            // common native/wire cell, so avoid the general UTF-8 scan.
+            [byte @ 1..=0x7f] => Ok(Self::ascii(*byte)),
             _ => {
                 anyhow::ensure!(bytes.len() <= MAX_GRAPHEME_BYTES, "Invalid grapheme text");
                 Self::new(std::str::from_utf8(bytes)?)
@@ -136,7 +157,7 @@ impl Grapheme {
     #[inline]
     pub fn new(text: &str) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            text.len() <= MAX_GRAPHEME_BYTES && !text.contains('\0'),
+            text.len() <= MAX_GRAPHEME_BYTES && !text.bytes().any(|byte| byte == 0),
             "Invalid grapheme text"
         );
         Ok(Self(if text.len() <= INLINE_TEXT_BYTES {
