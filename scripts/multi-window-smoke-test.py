@@ -336,6 +336,24 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
         for width in (1120, 500, 1120):
             cross(width)
         check_search("Crossing repeatedly moved focus from the tab search")
+        # Shared updates also restore focus, so they must not end the crossing early.
+        resizing = True
+        def rename():
+            while resizing:
+                for name in ("Changed during resize", "Project"):
+                    fixture.rpc("rename", client=False, tab=other["tab"], name=name)
+        with ThreadPoolExecutor(1) as executor:
+            renames = executor.submit(rename)
+            try:
+                for _ in range(3):
+                    cross(500)
+                    fixture.rpc("action", window=first, name="search-tabs")
+                    time.sleep(.3)
+                    cross(1120)
+                    check_search("A shared update during a crossing moved focus from the tab search")
+            finally:
+                resizing = False
+            renames.result()
         fixture.rpc("close", window=first, pane=other_pane)
         fixture.rpc("focus", window=first, pane=pane)
 
