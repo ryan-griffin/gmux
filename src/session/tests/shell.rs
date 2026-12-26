@@ -24,7 +24,8 @@ fn returning_to_the_original_shell_with_a_script_is_busy() {
 exec /bin/sh -c "printf '\033]9;returned\007'; read answer""#,
     )
     .unwrap();
-    let mut session = start(1, &directory.0, "exec ./bash script");
+    let mut session = start(1, &directory.0, "read request; exec ./bash script");
+    session.send_text("run", true).unwrap();
     wait_for(|| notification(&mut session, "replaced"));
     assert!(session.busy_for_close());
     session.send_text("run", true).unwrap();

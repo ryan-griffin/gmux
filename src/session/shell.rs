@@ -149,6 +149,7 @@ fn plain_launch(cmdline: &[u8]) -> bool {
                 | b"--login"
                 | b"--noprofile"
                 | b"--norc"
+                | b"--posix"
         )
     })
 }
@@ -163,6 +164,8 @@ mod tests {
             &b"bash\0"[..],
             b"-zsh\0",
             b"bash\0--login\0-i\0",
+            // Shell integration starts Bash this way.
+            b"bash\0--posix\0-l\0",
             b"fish\0-il\0",
             b"bash\0--noprofile\0--norc\0-i\0",
         ] {
