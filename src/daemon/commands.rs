@@ -530,48 +530,25 @@ impl Daemon {
             }
             ExecutionRequest::Close { pane } => {
                 self.close(pane);
-                return Ok(ControlStep::Done(self.execution_mutation(
-                    ControlValue::Command(CommandOutput::Done { ok: true }.into()),
-                )));
+                return Ok(self.completed_mutation());
             }
             ExecutionRequest::CloseTab { tab } => {
-                let panes = self
-                    .state
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == tab)
-                    .with_context(|| format!("Tab {tab} does not exist"))?
-                    .layout
-                    .ids();
+                let panes = find_tab(&mut self.state.tabs, tab)?.layout.ids();
                 for pane in panes {
                     self.close(pane);
                 }
-                return Ok(ControlStep::Done(self.execution_mutation(
-                    ControlValue::Command(CommandOutput::Done { ok: true }.into()),
-                )));
+                return Ok(self.completed_mutation());
             }
             ExecutionRequest::Rename { tab, name } => {
                 let name = name.trim();
                 anyhow::ensure!(!name.is_empty(), "Enter a tab name");
-                let tab = self
-                    .state
-                    .tabs
-                    .iter_mut()
-                    .find(|t| t.id == tab)
-                    .with_context(|| format!("Tab {tab} does not exist"))?;
+                let tab = find_tab(&mut self.state.tabs, tab)?;
                 tab.name = name.to_owned();
                 tab.custom_name = true;
-                return Ok(ControlStep::Done(self.execution_mutation(
-                    ControlValue::Command(CommandOutput::Done { ok: true }.into()),
-                )));
+                return Ok(self.completed_mutation());
             }
             ExecutionRequest::ResetName { tab } => {
-                let tab = self
-                    .state
-                    .tabs
-                    .iter_mut()
-                    .find(|t| t.id == tab)
-                    .with_context(|| format!("Tab {tab} does not exist"))?;
+                let tab = find_tab(&mut self.state.tabs, tab)?;
                 let session = self
                     .sessions
                     .get_mut(&tab.layout.ids()[0])
@@ -579,9 +556,7 @@ impl Daemon {
                 session.refresh_directory();
                 tab.name = session.title();
                 tab.custom_name = false;
-                return Ok(ControlStep::Done(self.execution_mutation(
-                    ControlValue::Command(CommandOutput::Done { ok: true }.into()),
-                )));
+                return Ok(self.completed_mutation());
             }
             ExecutionRequest::Scrollback {
                 max_bytes,
@@ -773,6 +748,11 @@ impl Daemon {
         };
         Ok(ControlStep::Done(Mutation::unchanged(value?)))
     }
+    fn completed_mutation(&mut self) -> ControlStep {
+        ControlStep::Done(self.execution_mutation(ControlValue::Command(
+            CommandOutput::Done { ok: true }.into(),
+        )))
+    }
     fn hello(&self) -> Value {
         json!({
             "version": transport::VERSION,
@@ -784,6 +764,12 @@ impl Daemon {
             "quitting": self.quitting,
         })
     }
+}
+
+fn find_tab(tabs: &mut [ExecutionTab], id: u64) -> anyhow::Result<&mut ExecutionTab> {
+    tabs.iter_mut()
+        .find(|tab| tab.id == id)
+        .with_context(|| format!("Tab {id} does not exist"))
 }
 
 #[cfg(test)]

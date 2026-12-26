@@ -1,10 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define GMUX_VERSION "benchmark"
 // Count formatter construction separately from ingestion and terminal setup.
-#ifndef GMUX_BRIDGE_SOURCE
-#define GMUX_BRIDGE_SOURCE "../src/ghostty_bridge.c"
-#endif
-#include GMUX_BRIDGE_SOURCE
+#include "../src/ghostty_bridge.c"
 #include <assert.h>
 #include <stdio.h>
 #include <inttypes.h>
@@ -40,7 +37,7 @@ int main(int argc,char **argv) {
     }
     bool html=atoi(argv[1])!=0, rectangle=atoi(argv[2])!=0;
     GmuxEngine *e=gmux_engine_new(NULL,NULL);
-    assert(e && !gmux_engine_resize(e,80,24,8,16));
+    assert(e && !gmux_engine_resize(e,80,24,8,16,0,0));
     uint8_t bg[3]={20,20,20}, fg[3]={240,240,240}, palette[48]={0};
     assert(!gmux_engine_theme(e,bg,fg,fg,palette,true));
     GmuxRetentionLimits limits={.max_bytes={.unlimited=true},.max_lines={.unlimited=true}};

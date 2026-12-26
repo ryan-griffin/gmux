@@ -15,7 +15,7 @@ import time
 
 from cargo_test_support import cargo_binary
 from progress_test_support import ProgressProbe
-from test_support import AppFixture, wait_for
+from test_support import cpu_model, AppFixture, wait_for
 from wayland_test_support import ensure_wayland_session, WaylandInput
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -79,8 +79,7 @@ with args.output.with_suffix(".log").open("w") as log, AppFixture(
     report = dict(binary=str(binary), binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                   gtk=subprocess.check_output(["pkg-config", "--modversion", "gtk4"], text=True).strip(),
                   renderer=fixture.rpc("renderer-info")["gtk"], cols=geometry["cols"], rows=geometry["rows"],
-                  cycle_ms=1200, cpu_model=next(line.split(":", 1)[1].strip() for line in
-                      Path("/proc/cpuinfo").read_text().splitlines() if line.startswith("model name")),
+                  cycle_ms=1200, cpu_model=cpu_model(),
                   method="Process CPU percent of one core, sampled RSS, main-thread context switches. No RPCs or PTY writes in intervals. Excludes writer, compositor and observer.",
                   scenarios=[])
 

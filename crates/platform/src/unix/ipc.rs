@@ -723,20 +723,7 @@ pub fn call_if_running(
     request: impl serde::Serialize,
     cancellation: Option<&Cancellation>,
 ) -> anyhow::Result<Option<Value>> {
-    let now = Instant::now();
-    let connect_deadline = now + SERVER_RESPONSE_TIMEOUT;
-    let read_deadline = now + RESPONSE_TIMEOUT;
-    let Some(stream) = connect_with_deadline(path, connect_deadline, cancellation, true)? else {
-        return Ok(None);
-    };
-    call_on(
-        stream,
-        request,
-        cancellation,
-        connect_deadline,
-        read_deadline,
-    )
-    .map(Some)
+    call_socket(path, request, cancellation, true)
 }
 
 /// Interrupt one active control call or stream handshake without waiting for its socket timeout.
@@ -811,26 +798,22 @@ pub fn call_at_cancellable(
     request: impl serde::Serialize,
     cancellation: Option<&Cancellation>,
 ) -> anyhow::Result<Value> {
-    let now = Instant::now();
-    let connect_deadline = now + SERVER_RESPONSE_TIMEOUT;
-    let read_deadline = now + RESPONSE_TIMEOUT;
-    let stream = connect_with_deadline(path, connect_deadline, cancellation, false)?
-        .expect("allow_absent=false always connects or returns Err");
-    call_on(
-        stream,
-        request,
-        cancellation,
-        connect_deadline,
-        read_deadline,
-    )
+    call_socket(path, request, cancellation, false)
+        .map(|reply| reply.expect("allow_absent=false always connects or returns Err"))
 }
-fn call_on(
-    mut stream: UnixStream,
+fn call_socket(
+    path: &Path,
     request: impl serde::Serialize,
     cancellation: Option<&Cancellation>,
-    start_deadline: Instant,
-    read_deadline: Instant,
-) -> anyhow::Result<Value> {
+    allow_absent: bool,
+) -> anyhow::Result<Option<Value>> {
+    let now = Instant::now();
+    let start_deadline = now + SERVER_RESPONSE_TIMEOUT;
+    let read_deadline = now + RESPONSE_TIMEOUT;
+    let Some(mut stream) = connect_with_deadline(path, start_deadline, cancellation, allow_absent)?
+    else {
+        return Ok(None);
+    };
     let _active = cancellation
         .map(|cancellation| cancellation.register(&stream))
         .transpose()?;
@@ -845,7 +828,7 @@ fn call_on(
     if let Some(cancellation) = cancellation {
         cancellation.check()?;
     }
-    result
+    result.map(Some)
 }
 
 /// Separate sockets share the explicitly selected runtime directory.

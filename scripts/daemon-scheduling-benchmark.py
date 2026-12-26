@@ -8,7 +8,6 @@ from pathlib import Path
 import shlex
 import socket
 import statistics
-import subprocess
 import threading
 import time
 

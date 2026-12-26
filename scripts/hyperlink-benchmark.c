@@ -1,5 +1,4 @@
-// Compile against either revision's src directory. Shared-library allocations
-// are excluded from --wrap counters; retained bytes describe only link caches.
+// Shared-library allocations are excluded from --wrap counters; retained bytes describe only link caches.
 #include "ghostty_bridge.c"
 #include <assert.h>
 #include <stdio.h>
@@ -28,19 +27,12 @@ static double cpu(void) {
     return time.tv_sec+time.tv_nsec/1e9;
 }
 static size_t retained(GmuxEngine *e) {
-#ifdef LINK_URI_MAX
     return e->links.spans_cap*sizeof(LinkSpan)+e->links.targets_cap*sizeof(LinkTarget)
         +e->links.bytes_cap+e->held_links.spans_cap*sizeof(LinkSpan)
         +e->held_links.targets_cap*sizeof(LinkTarget)+e->held_links.bytes_cap
         +e->link_scratch.cap*sizeof(uint32_t)
-#ifdef GMUX_BENCH_INCREMENTAL
         +e->link_scratch.spare.spans_cap*sizeof(LinkSpan)
-        +e->link_scratch.spare.targets_cap*sizeof(LinkTarget)+e->link_scratch.spare.bytes_cap
-#endif
-        ;
-#else
-    (void)e; return 0;
-#endif
+        +e->link_scratch.spare.targets_cap*sizeof(LinkTarget)+e->link_scratch.spare.bytes_cap;
 }
 int main(int argc,char **argv) {
     const char *workload=argc>1 ? argv[1] : "unlinked-stable";

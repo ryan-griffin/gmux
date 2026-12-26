@@ -14,6 +14,10 @@ pub fn expand_home(path: &Path) -> PathBuf {
         path.to_owned()
     }
 }
+/// Expand home paths, then resolve relative ones against the working directory.
+pub fn absolute(path: &Path) -> std::io::Result<PathBuf> {
+    std::path::absolute(expand_home(path))
+}
 /// Display a local path relative to this machine's home directory.
 pub fn display_path(path: &Path) -> String {
     crate::paths::display_path(path, &home())

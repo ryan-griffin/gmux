@@ -10,18 +10,12 @@ import time
 
 from cargo_test_support import cargo_binary
 from stream_test_support import Client
-from test_support import AppFixture, wait_for
-
-
-def memory(pid):
-    fields = dict(line.split(':', 1) for line in Path(f'/proc/{pid}/status').read_text().splitlines()
-                  if ':' in line)
-    return {name: int(fields[name].split()[0]) for name in ('VmRSS', 'VmHWM')}
+from test_support import AppFixture, memory_kib, wait_for
 
 
 def sample(fixture, process):
     status = fixture.rpc('status')
-    return dict(memory_kib=memory(process.pid), resources=status['frontend_resources'],
+    return dict(memory_kib=memory_kib(process.pid), resources=status['frontend_resources'],
                 clients=status['local_clients'] + status['remote_clients'], snapshots=status['snapshots'], sent_rows=status['sent_rows'])
 
 

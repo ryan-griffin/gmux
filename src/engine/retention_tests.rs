@@ -20,9 +20,7 @@ fn history() -> Engine {
     engine
 }
 fn finish_find(engine: &mut ActiveView<'_>) -> usize {
-    while engine.find_pending() {
-        engine.poll_find();
-    }
+    engine.finish_find();
     engine.find_state().total
 }
 

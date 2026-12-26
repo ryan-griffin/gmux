@@ -1,21 +1,12 @@
 //! One app-wide local daemon policy, with recovery only while enabled.
 use super::*;
 
+#[derive(Default)]
 pub(super) struct LocalDaemon {
     pending: Cell<bool>,
     retry: RefCell<Option<glib::SourceId>>,
     backoff: RefCell<gmux_client::connection::Backoff>,
     error: RefCell<Option<String>>,
-}
-impl Default for LocalDaemon {
-    fn default() -> Self {
-        Self {
-            pending: Cell::new(false),
-            retry: RefCell::new(None),
-            backoff: RefCell::new(gmux_client::connection::Backoff::default()),
-            error: RefCell::new(None),
-        }
-    }
 }
 impl LocalDaemon {
     pub(super) fn pending(&self) -> bool {
@@ -138,12 +129,12 @@ impl Windows {
         }
         if !self.local_disconnected() {
             self.local.cancel_retry();
-            if self.windows.borrow().iter().all(|ui| {
-                let sessions = ui.sessions.borrow();
-                sessions
-                    .local_daemon()
-                    .is_some_and(|id| sessions.connected(id))
-            }) {
+            if self
+                .windows
+                .borrow()
+                .iter()
+                .all(|ui| ui.sessions.borrow().local_connected())
+            {
                 self.local
                     .backoff
                     .borrow_mut()

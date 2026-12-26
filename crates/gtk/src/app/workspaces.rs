@@ -562,19 +562,14 @@ impl Ui {
             let name = existing.name.clone();
             remove.connect_activated(move |_| {
                 let Some(ui) = weak.upgrade() else { return };
-                let confirmation = adw::AlertDialog::builder()
-                    .heading(format!("Remove {name}?"))
-                    .body("Tabs will stay open without a workspace")
-                    .build();
-                confirmation.add_response("cancel", "Cancel");
-                confirmation.add_response("remove", "Remove Workspace");
-                confirmation
-                    .set_response_appearance("remove", adw::ResponseAppearance::Destructive);
-                confirmation.set_default_response(Some("cancel"));
-                confirmation.set_close_response("cancel");
+                let confirmation = dialogs::destructive_dialog(
+                    &format!("Remove {name}?"),
+                    "Tabs will stay open without a workspace",
+                    "Remove Workspace",
+                );
                 let weak = weak.clone();
                 let editor = editor.clone();
-                confirmation.connect_response(Some("remove"), move |_, _| {
+                confirmation.connect_response(Some("confirm"), move |_, _| {
                     let Some(ui) = weak.upgrade() else { return };
                     editor.begin(None);
                     let editor = editor.clone();
@@ -617,7 +612,7 @@ impl Ui {
                     directories.insert(*machine, path.clone());
                 } else {
                     let path = if Some(*machine) == local {
-                        match std::path::absolute(gmux_platform::unix::paths::expand_home(&path)) {
+                        match gmux_platform::unix::paths::absolute(&path) {
                             Ok(path) => path,
                             Err(message) => {
                                 show_error(&error, message);
@@ -656,13 +651,7 @@ impl Ui {
                 }
             });
         });
-        dialog.present(Some(&self.window));
-        if let Some(button) = default_button.upgrade() {
-            dialog.set_default_widget(Some(&button));
-        }
-        if let Some(name) = initial_focus.upgrade() {
-            dialog.set_focus(Some(&name));
-        }
+        management::present_editor(&dialog, &self.window, &default_button, &initial_focus);
     }
     pub(super) fn manage_workspaces(self: &Rc<Self>) {
         if self.workspace_editor_dialog.present(&self.window) {

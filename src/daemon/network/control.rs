@@ -294,12 +294,7 @@ mod tests {
         let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (socket, _) = listener.accept().unwrap();
         socket.set_nonblocking(true).unwrap();
-        let connection = Arc::new(Connection {
-            socket,
-            cancelled: Arc::new(AtomicBool::new(false)),
-            clients: Weak::new(),
-            id: 0,
-        });
+        let connection = Connection::for_test(socket);
         let mut input =
             serde_json::to_vec(&json!({"method":"send","pane":1,"text":"x".repeat(512 * 1024)}))
                 .unwrap();

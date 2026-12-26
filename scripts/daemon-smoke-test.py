@@ -7,17 +7,15 @@ GTK_A11Y=none dbus-run-session -- python3 scripts/daemon-smoke-test.py --native.
 import argparse
 import json
 from functools import partial
-from test_support import rpc as shared_rpc, wait_for as shared_wait_for
 import os
 from pathlib import Path
 from cargo_test_support import cargo_binary
-from stream_test_support import clipboard_value, PROTOCOL_VERSION, decode_packet, decode_cells
+from stream_test_support import Client, clipboard_value, decode_cells
+from test_support import AppFixture, cpu_ticks, wait_for as shared_wait_for
 import select
 import shlex
 import socket
-import struct
 import subprocess
-import tempfile
 import time
 
 parser = argparse.ArgumentParser()
@@ -32,25 +30,13 @@ artifacts.mkdir(exist_ok=True)
 wait_for = partial(shared_wait_for, exceptions=(OSError, ValueError, KeyError))
 
 
-with tempfile.TemporaryDirectory(prefix="gmux-execution-") as directory:
-    temp = Path(directory)
-    shell = temp / "shell"
-    shell.write_text("#!/bin/sh\nexport PS1=''\nstty -echo\nexec /bin/bash --noprofile --norc -i\n")
-    shell.chmod(0o700)
-    env = dict(os.environ, GMUX_SOCKET=str(temp / "socket"),
-               XDG_CONFIG_HOME=str(temp / "config"), SHELL=str(shell), HISTFILE=str(temp / "bash_history"),
-               GTK_A11Y="none")
-    if args.native:
-        settings = temp / "config/gmux/clients/gtk/settings.json"
-        settings.parent.mkdir(parents=True)
-        settings.write_text(json.dumps(dict(local_daemon_enabled=True)))
+with AppFixture(prefix="gmux-execution-", env={"GTK_A11Y": "none"}) as fixture:
+    temp, env = fixture.path, fixture.env
     log = (artifacts / "daemon-smoke.log").open("w")
     daemon = None
     app = None
     stream = None
-
-    def rpc(method, **params):
-        return shared_rpc(env["GMUX_SOCKET"], method, check=True, **params)
+    rpc = fixture.rpc
 
     def cli(*arguments, text=False):
         result = subprocess.check_output([str(cargo_binary("gmux")), *map(str, arguments)],
@@ -69,26 +55,14 @@ with tempfile.TemporaryDirectory(prefix="gmux-execution-") as directory:
     def send(pane, text):
         return rpc("send", pane=pane, text=text, paste=True, enter=True)
 
-    def ticks(pid):
-        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        return int(fields[11]) + int(fields[12])
-
-    def command(method, **params):
-        stream.sendall((json.dumps(dict(method=method, **params)) + "\n").encode())
-
-    def exact(size):
-        data = bytearray()
-        while len(data) < size:
-            part = stream.recv(size - len(data))
-            assert part, "Unexpected stream disconnect"
-            data.extend(part)
-        return data
+    def attach():
+        global stream
+        stream = Client(fixture, pane, subscribe=False, graphics=False)
 
     def packet():
-        size, = struct.unpack("<I", exact(4))
-        assert size <= 64 * 1024 * 1024
-        body = exact(size)
-        header, encoded_cells = decode_packet(body)
+        while (record := stream.read_record()) is None:
+            pass
+        header, encoded_cells = record
         if frame := header.get("frame"):
             cells = decode_cells(encoded_cells)
             rows = len(header["rows"]) + len((header.get("cache") or {}).get("row_flags", []))
@@ -174,16 +148,13 @@ with tempfile.TemporaryDirectory(prefix="gmux-execution-") as directory:
             wait_for(lambda: (temp / "pty-size").read_text().strip() == f"{rows} {cols}")
         assert rpc("status")["snapshots"] == 0, "Detached output must not extract viewports"
         pid = rpc("status")["pid"]
-        before = ticks(pid)
+        before = cpu_ticks(pid)
         time.sleep(1.1)
-        idle_ticks = ticks(pid) - before
+        idle_ticks = cpu_ticks(pid) - before
         assert idle_ticks <= 2, f"Idle daemon used {idle_ticks} scheduler ticks"
 
-        stream = socket.socket(socket.AF_UNIX)
-        stream.settimeout(5)
-        stream.connect(str(temp / "socket.stream"))
-        command("attach", version=PROTOCOL_VERSION, daemon=rpc("_hello")["daemon"])
-        command("subscribe", panes=[pane])
+        attach()
+        stream.send("subscribe", panes=[pane])
         header, cells = screen(pane)
         assert header["rows"] == list(range(header.get("frame")["rows"])), header
         assert row_starts_with(header, cells, 0, "HEADLESS_READY"), header
@@ -191,31 +162,31 @@ with tempfile.TemporaryDirectory(prefix="gmux-execution-") as directory:
         # A missing selection must produce an error, never an empty copy packet.
         for selected in (False, True, False):
             if selected:
-                command("select", pane=pane, start=[0, 0], end=[4, 0])
+                stream.send("select", pane=pane, start=[0, 0], end=[4, 0])
             else:
-                command("clear-selection", pane=pane)
-            command("copy", pane=pane)
+                stream.send("clear-selection", pane=pane)
+            stream.send("copy", pane=pane)
             reply = copy_reply(lambda header: header.get("event_type") == "clipboard" or header.get("error") is not None)
             if selected:
                 assert clipboard_value(reply) == dict(destination="clipboard", content=dict(text="HEADL")) and reply.get("error") is None, reply
             else:
                 assert reply.get("error") == "Select terminal text to copy it" and clipboard_value(reply) is None, reply
         # Selected whitespace is still a selection and may copy an empty string.
-        command("select", pane=pane, start=[0, 1], end=[0, 1])
-        command("copy", pane=pane)
+        stream.send("select", pane=pane, start=[0, 1], end=[0, 1])
+        stream.send("copy", pane=pane)
         reply = copy_reply(lambda header: header.get("event_type") == "clipboard" or header.get("error") is not None)
         assert clipboard_value(reply) == dict(destination="clipboard", content=dict(text="")) and reply.get("error") is None, reply
-        command("clear-selection", pane=pane)
-        while select.select([stream], [], [], 0.1)[0]:
+        stream.send("clear-selection", pane=pane)
+        while select.select([stream.socket], [], [], 0.1)[0]:
             packet()
-        command("input", pane=pane, bytes=list(b"printf '\\033[3;1HROW_DELTA'\r"))
+        stream.send("input", pane=pane, bytes=list(b"printf '\\033[3;1HROW_DELTA'\r"))
         header, _ = screen(pane, lambda header, cells: row_starts_with(header, cells, 2, "ROW_DELTA"))
         assert header["rows"] == [2], f"Expected one changed row, received {header['rows']}"
 
         # Unsubscribe before counting hidden work. A late prompt frame from the
         # visible pane must not be mistaken for extraction of the hidden pane.
-        command("subscribe", panes=[])
-        command("test-hidden-ready", pane=pane)
+        stream.send("subscribe", panes=[])
+        stream.send("test-hidden-ready", pane=pane)
         copy_reply(lambda header: header.get("error") and "test-hidden-ready" in header.get("error"))
         hidden = rpc("split", pane=pane)["pane"]
         count = rpc("status")["snapshots"]
@@ -223,16 +194,16 @@ with tempfile.TemporaryDirectory(prefix="gmux-execution-") as directory:
         wait_for(lambda: "hidden 300" in rpc("read", pane=hidden)["text"])
         time.sleep(0.1)
         assert rpc("status")["snapshots"] == count, "Hidden output must not extract a render snapshot"
-        command("subscribe", panes=[hidden])
+        stream.send("subscribe", panes=[hidden])
         header, cells = screen(hidden)
         assert len(header["rows"]) == header.get("frame")["rows"], "New subscription must resync every row"
-        command("scroll", pane=hidden, delta=-10000, bottom=False)
+        stream.send("scroll", pane=hidden, delta=-10000, bottom=False)
         header, cells = screen(hidden, lambda header, cells: len(header["rows"]) > 0)
         text = "".join(cell[0] for cell in cells)
         assert "hidden 1" in text, "Daemon must retain scrollback while hidden"
         assert header.get("frame")["scrollback"]["offset"] == 0
         assert header.get("frame")["scrollback"]["total"] > header.get("frame")["rows"]
-        command("scroll-to", pane=hidden, row=12, serial=42)
+        stream.send("scroll-to", pane=hidden, row=12, serial=42)
         header, cells = screen(hidden, lambda header, cells: header["scroll_serial"] == 42)
         assert header.get("frame")["scrollback"]["offset"] == 12
         stream.close()
@@ -328,17 +299,14 @@ with tempfile.TemporaryDirectory(prefix="gmux-execution-") as directory:
         assert [p["id"] for p in restored["tabs"][0]["panes"]] == [pane, hidden]
         assert session_path.read_bytes() == saved_bytes, "Loading must not rewrite execution state"
         assert rpc("_hello")["daemon"] == identity, "Daemon identity must survive restart"
-        stream = socket.socket(socket.AF_UNIX)
-        stream.settimeout(5)
-        stream.connect(str(temp / "socket.stream"))
-        command("attach", version=PROTOCOL_VERSION, daemon=rpc("_hello")["daemon"])
-        command("subscribe", panes=[hidden])
+        attach()
+        stream.send("subscribe", panes=[hidden])
         screen(hidden)
-        command("scroll-to", pane=hidden, row=0, serial=99)
+        stream.send("scroll-to", pane=hidden, row=0, serial=99)
         header, cells = screen(hidden, lambda header, cells: header["scroll_serial"] == 99)
         text = "".join(cell[0] for cell in cells)
         assert "hidden 1" in text, "Daemon restart must restore primary-screen history"
-        command("scroll", pane=hidden, delta=0, bottom=True)
+        stream.send("scroll", pane=hidden, delta=0, bottom=True)
         screen(hidden, lambda header, cells: header.get("frame")["scrollback"]["offset"] > 0)
         stream.close()
         stream = None

@@ -363,20 +363,8 @@ fn temporary_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::test_directory;
     use gmux_protocol::model::{ExecutionTab, PaneTree};
-
-    fn test_directory() -> std::path::PathBuf {
-        let directory = std::env::temp_dir().join(format!(
-            "gmux-scrollback-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&directory).unwrap();
-        directory
-    }
 
     fn saved_pane() -> SavedExecution {
         SavedExecution {

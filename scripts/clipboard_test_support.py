@@ -87,6 +87,12 @@ import sys
 from test_support import wait_for
 
 
+def paste_password(event):
+    """Return metadata that authorizes a read with a paste event's one-time password."""
+    password = event.split(b":pw=", 1)[1].split(b"\x1b", 1)[0].decode()
+    return ":name=UGFzdGUgZXZlbnQ=:pw=" + password
+
+
 class ReadProbe:
     def __init__(self, fixture, pane=None):
         self.fixture = fixture

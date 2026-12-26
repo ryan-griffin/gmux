@@ -7,6 +7,8 @@ mod scrollback;
 mod search;
 mod session;
 mod shell;
+#[cfg(test)]
+mod test_support;
 mod title;
 
 mod program_status;

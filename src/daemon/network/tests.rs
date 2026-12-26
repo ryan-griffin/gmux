@@ -21,6 +21,32 @@ fn connect(server: &Server, daemon: DaemonId, channel: Channel) -> TcpStream {
     .unwrap()
     .0
 }
+fn start(dispatch: Dispatch, daemon: DaemonId) -> Server {
+    Server::prepare("127.0.0.1:0".parse().unwrap(), None)
+        .unwrap()
+        .start(dispatch, daemon)
+}
+fn attach(server: &Server, daemon: DaemonId) -> TcpStream {
+    let mut peer = connect(server, daemon, Channel::Stream);
+    write_json(
+        &mut peer,
+        &json!({"method":"attach","version":transport::VERSION,"daemon":daemon}),
+    )
+    .unwrap();
+    peer
+}
+fn next_stream(incoming: &mpsc::Receiver<Incoming>) -> Stream {
+    match incoming.recv_timeout(Duration::from_secs(2)).unwrap() {
+        Incoming::Stream(stream) => stream,
+        Incoming::Control(_) => panic!("Expected a stream"),
+    }
+}
+fn next_control(incoming: &mpsc::Receiver<Incoming>) -> super::super::commands::ControlRequest {
+    match incoming.recv_timeout(Duration::from_secs(2)).unwrap() {
+        Incoming::Control(request) => request,
+        Incoming::Stream(_) => panic!("Expected a control request"),
+    }
+}
 #[test]
 fn discarded_and_paused_listeners_release_inherited_descriptors() {
     let (dispatch, _incoming) = dispatch();
@@ -76,9 +102,7 @@ fn setup_deadline_releases_trickling_unauthenticated_connections() {
 fn handoff_preserves_pipelined_attach_binary_prefix_and_remote_attribution() {
     let id = daemon();
     let (dispatch, incoming) = dispatch();
-    let server = Server::prepare("127.0.0.1:0".parse().unwrap(), None)
-        .unwrap()
-        .start(dispatch, id);
+    let server = start(dispatch, id);
     let mut peer = TcpStream::connect(server.address).unwrap();
     // One write can be read ahead by either handshake or Attach BufReader.
     let prefix = b"{\"method\":\"clipboard-read-data\",\"pane\":1,\"id\":7,\"size\":6}\na\n\0{}x{\"method\":\"ping\"}\n";
@@ -102,9 +126,7 @@ fn handoff_preserves_pipelined_attach_binary_prefix_and_remote_attribution() {
     encoder.write(prefix, &mut bytes).unwrap();
     encoder.flush(&mut bytes).unwrap();
     peer.write_all(&bytes).unwrap();
-    let Incoming::Stream(stream) = incoming.recv_timeout(Duration::from_secs(2)).unwrap() else {
-        panic!("expected stream")
-    };
+    let stream = next_stream(&incoming);
     let mut owner = super::super::Daemon::empty_for_test();
     owner.id = id;
     owner.admit_remote(stream).unwrap();
@@ -128,9 +150,7 @@ fn handoff_preserves_pipelined_attach_binary_prefix_and_remote_attribution() {
 fn control_pipeline_waits_for_completion_and_drains_after_half_close() {
     let id = daemon();
     let (dispatch, incoming) = dispatch();
-    let server = Server::prepare("127.0.0.1:0".parse().unwrap(), None)
-        .unwrap()
-        .start(dispatch, id);
+    let server = start(dispatch, id);
     let mut peer = connect(&server, id, Channel::Control);
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     peer.write_all(b"{\"method\":\"state\"}\n{\"method\":\"state\"}\n")
@@ -140,10 +160,7 @@ fn control_pipeline_waits_for_completion_and_drains_after_half_close() {
     owner.id = id;
     let worker = crate::persistence::Worker::new(gmux_platform::unix::ipc::Wake::new().unwrap());
     for _ in 0..2 {
-        let Incoming::Control(request) = incoming.recv_timeout(Duration::from_secs(2)).unwrap()
-        else {
-            panic!("expected control")
-        };
+        let request = next_control(&incoming);
         assert!(
             incoming.try_recv().is_err(),
             "A later command passed its pending predecessor"
@@ -167,14 +184,10 @@ fn control_pipeline_waits_for_completion_and_drains_after_half_close() {
 fn revocation_cancels_queued_handoffs_and_controls_without_retaining_slots() {
     let id = daemon();
     let (dispatch, incoming) = dispatch();
-    let server = Server::prepare("127.0.0.1:0".parse().unwrap(), None)
-        .unwrap()
-        .start(dispatch, id);
+    let server = start(dispatch, id);
     let mut peer = connect(&server, id, Channel::Control);
     peer.write_all(b"{\"method\":\"new\"}\n").unwrap();
-    let Incoming::Control(request) = incoming.recv_timeout(Duration::from_secs(2)).unwrap() else {
-        panic!("expected control")
-    };
+    let request = next_control(&incoming);
     server.set_token(Some("new-credential".into()));
     let mut owner = super::super::Daemon::empty_for_test();
     let worker = crate::persistence::Worker::new(gmux_platform::unix::ipc::Wake::new().unwrap());
@@ -186,15 +199,8 @@ fn revocation_cancels_queued_handoffs_and_controls_without_retaining_slots() {
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     server.set_token(None);
-    let mut peer = connect(&server, id, Channel::Stream);
-    write_json(
-        &mut peer,
-        &json!({"method":"attach","version":transport::VERSION,"daemon":id}),
-    )
-    .unwrap();
-    let Incoming::Stream(stream) = incoming.recv_timeout(Duration::from_secs(2)).unwrap() else {
-        panic!("stream")
-    };
+    let _peer = attach(&server, id);
+    let stream = next_stream(&incoming);
     let connection = Arc::downgrade(&stream.connection);
     server.set_token(Some("revoked-before-owner-handoff".into()));
     assert!(!owner.admit_remote(stream).unwrap());
@@ -207,9 +213,7 @@ fn revocation_cancels_queued_handoffs_and_controls_without_retaining_slots() {
 fn tcp_admission_and_shutdown_cover_idle_authenticated_controls() {
     let id = daemon();
     let (dispatch, incoming) = dispatch();
-    let server = Server::prepare("127.0.0.1:0".parse().unwrap(), None)
-        .unwrap()
-        .start(dispatch, id);
+    let server = start(dispatch, id);
     let mut peers = Vec::new();
     for _ in 0..32 {
         peers.push(connect(&server, id, Channel::Control));
@@ -233,12 +237,7 @@ fn partial_control_messages_and_nonreading_replies_have_absolute_deadlines() {
     let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (socket, _) = listener.accept().unwrap();
     socket.set_nonblocking(true).unwrap();
-    let connection = Arc::new(Connection {
-        socket,
-        cancelled: Arc::new(AtomicBool::new(false)),
-        clients: Weak::new(),
-        id: 0,
-    });
+    let connection = Connection::for_test(socket);
     let (dispatch, _incoming) = dispatch();
     let mut control = Control::new(connection, b"{".to_vec(), false);
     let wake = gmux_platform::unix::ipc::Wake::new().unwrap();
@@ -256,44 +255,18 @@ fn partial_control_messages_and_nonreading_replies_have_absolute_deadlines() {
 fn tcp_output_drains_exact_bytes_under_backpressure_after_half_close() {
     let id = daemon();
     let (dispatch, incoming) = dispatch();
-    let server = Server::prepare("127.0.0.1:0".parse().unwrap(), None)
-        .unwrap()
-        .start(dispatch, id);
-    let mut peer = connect(&server, id, Channel::Stream);
-    write_json(
-        &mut peer,
-        &json!({"method":"attach","version":transport::VERSION,"daemon":id}),
-    )
-    .unwrap();
-    let Incoming::Stream(stream) = incoming.recv_timeout(Duration::from_secs(2)).unwrap() else {
-        panic!("stream")
-    };
-    let send_buffer: libc::c_int = 1024;
-    assert_eq!(
-        unsafe {
-            libc::setsockopt(
-                stream.connection.socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                (&send_buffer as *const libc::c_int).cast(),
-                std::mem::size_of_val(&send_buffer) as libc::socklen_t,
-            )
-        },
-        0
-    );
+    let server = start(dispatch, id);
+    let mut peer = attach(&server, id);
+    let stream = next_stream(&incoming);
+    crate::test_support::set_send_buffer(&stream.connection.socket, 1024);
     let mut owner = super::super::Daemon::empty_for_test();
     owner.id = id;
     owner.admit_remote(stream).unwrap();
     let frontend = owner.frontends.values_mut().next().unwrap();
     // Compression must not let the payload fit in the socket buffers.
-    let mut noise = 1u32;
-    let payload: Vec<_> = (0..1024 * 1024)
-        .map(|_| {
-            noise ^= noise << 13;
-            noise ^= noise >> 17;
-            noise ^= noise << 5;
-            noise as u8
-        })
+    let payload: Vec<_> = crate::test_support::noise()
+        .map(|value| value as u8)
+        .take(1024 * 1024)
         .collect();
     frontend.queue_encoded(&payload).unwrap();
     peer.shutdown(Shutdown::Write).unwrap();
@@ -336,9 +309,7 @@ fn tcp_output_drains_exact_bytes_under_backpressure_after_half_close() {
 fn failed_handoff_and_aggregate_rejection_return_the_tcp_slot() {
     let id = daemon();
     let (dispatch, incoming) = dispatch();
-    let server = Server::prepare("127.0.0.1:0".parse().unwrap(), None)
-        .unwrap()
-        .start(dispatch, id);
+    let server = start(dispatch, id);
     let mut owner = super::super::Daemon::empty_for_test();
     owner.id = id;
     let mut local_peers = Vec::new();
@@ -347,25 +318,13 @@ fn failed_handoff_and_aggregate_rejection_return_the_tcp_slot() {
         owner.admit_frontend(socket).unwrap();
         local_peers.push(peer);
     }
-    let mut peer = connect(&server, id, Channel::Stream);
-    write_json(
-        &mut peer,
-        &json!({"method":"attach","version":transport::VERSION,"daemon":id}),
-    )
-    .unwrap();
-    let Incoming::Stream(stream) = incoming.recv_timeout(Duration::from_secs(2)).unwrap() else {
-        panic!("stream")
-    };
+    let _peer = attach(&server, id);
+    let stream = next_stream(&incoming);
     let connection = Arc::downgrade(&stream.connection);
     assert!(!owner.admit_remote(stream).unwrap());
     assert!(connection.upgrade().is_none());
     drop(incoming);
-    let mut peer = connect(&server, id, Channel::Stream);
-    write_json(
-        &mut peer,
-        &json!({"method":"attach","version":transport::VERSION,"daemon":id}),
-    )
-    .unwrap();
+    let mut peer = attach(&server, id);
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     assert_eq!(peer.read(&mut [0]).unwrap(), 0);
 }
@@ -375,9 +334,7 @@ fn direct_controls_share_local_admission_and_return_it_after_reply() {
     let (dispatch, incoming) = dispatch();
     let admission = dispatch.admission.clone();
     let mut occupied: Vec<_> = (0..64).map(|_| admission.acquire().unwrap()).collect();
-    let server = Server::prepare("127.0.0.1:0".parse().unwrap(), None)
-        .unwrap()
-        .start(dispatch, id);
+    let server = start(dispatch, id);
     let mut peer = connect(&server, id, Channel::Control);
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     peer.write_all(b"{\"method\":\"state\"}\n").unwrap();
@@ -391,9 +348,7 @@ fn direct_controls_share_local_admission_and_return_it_after_reply() {
     assert!(incoming.try_recv().is_err());
     occupied.pop();
     peer.write_all(b"{\"method\":\"state\"}\n").unwrap();
-    let Incoming::Control(request) = incoming.recv_timeout(Duration::from_secs(2)).unwrap() else {
-        panic!("control")
-    };
+    let request = next_control(&incoming);
     assert!(admission.acquire().is_none());
     let mut owner = super::super::Daemon::empty_for_test();
     owner.id = id;

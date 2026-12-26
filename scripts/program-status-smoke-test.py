@@ -12,7 +12,7 @@ import time
 from cargo_test_support import cargo_binary
 from progress_test_support import ProgressProbe
 from stream_test_support import Client
-from test_support import AppFixture, scenario, wait_for
+from test_support import AppFixture, cpu_ticks, scenario, wait_for
 
 root = Path(__file__).resolve().parent.parent
 artifacts = root / "artifacts"
@@ -25,11 +25,6 @@ def osc(state, **fields):
         if key in fields:
             fields[key] = base64.b64encode(fields[key].encode()).decode()
     return "\x1b]7501;" + ":".join(f"{key}={value}" for key, value in dict(state=state, **fields).items()) + "\x07"
-
-
-def sample(pid):
-    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-    return sum(map(int, fields[11:13]))
 
 
 with (artifacts / "program-status-smoke.log").open("w") as log, AppFixture() as owner, AppFixture() as receiver:
@@ -134,7 +129,7 @@ with (artifacts / "program-status-smoke.log").open("w") as log, AppFixture() as 
 
         with scenario("rapid hidden reports keep metadata paced and input responsive"):
             before = owner.rpc("status")
-            ticks = sample(before["pid"])
+            ticks = cpu_ticks(before["pid"])
             began = time.monotonic()
             probe.burst([osc("working", msg=str(i)) for i in range(500)] + [osc("blocked", msg="Burst complete")], .001, wait=False)
             other = owner.rpc("new", directory=str(owner.path))["pane"]
@@ -148,14 +143,14 @@ with (artifacts / "program-status-smoke.log").open("w") as log, AppFixture() as 
             assert after["snapshots"] == before["snapshots"], (before, after)
             assert latency < 1, latency
             owner.rpc("close", pane=other)
-            ticks_used = sample(before["pid"]) - ticks
+            ticks_used = cpu_ticks(before["pid"]) - ticks
             measurements = dict(cap=64, retained_bytes=memory, input_roundtrip_ms=latency * 1000,
                 burst_reports=501, burst_elapsed=time.monotonic() - began,
                 daemon_cpu_seconds=ticks_used / os.sysconf("SC_CLK_TCK"), snapshots_added=0)
             # No requests during the idle sample. Status has no heartbeat/expiry.
-            ticks = sample(before["pid"])
+            ticks = cpu_ticks(before["pid"])
             time.sleep(1.2)
-            measurements["hidden_idle_cpu_seconds"] = (sample(before["pid"]) - ticks) / os.sysconf("SC_CLK_TCK")
+            measurements["hidden_idle_cpu_seconds"] = (cpu_ticks(before["pid"]) - ticks) / os.sysconf("SC_CLK_TCK")
             assert measurements["hidden_idle_cpu_seconds"] < .15, measurements
             (artifacts / "program-status-measurements.json").write_text(json.dumps(measurements, indent=2) + "\n")
 

@@ -272,7 +272,7 @@ fn run() -> anyhow::Result<()> {
                 directory
             } else {
                 directory
-                    .map(|path| std::path::absolute(gmux_platform::unix::paths::expand_home(&path)))
+                    .map(|path| gmux_platform::unix::paths::absolute(&path))
                     .transpose()?
             },
         })?,

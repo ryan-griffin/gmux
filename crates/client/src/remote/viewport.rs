@@ -198,8 +198,7 @@ impl Viewport {
         if invalidated {
             self.scroll_defer_until.set(None);
             if self.prediction.take().is_some() {
-                self.revision = self.revision.wrapping_add(1);
-                self.text_revision = self.text_revision.wrapping_add(1);
+                self.advance_text();
                 update.changed = true;
             }
         }
@@ -217,8 +216,7 @@ impl Viewport {
                     prediction.frame.scrollback.total =
                         prediction.frame.scrollback.total.saturating_sub(removed);
                 }
-                self.revision = self.revision.wrapping_add(1);
-                self.text_revision = self.text_revision.wrapping_add(1);
+                self.advance_text();
                 update.changed = true;
             }
             if let Some(target) = self.scroll_target.filter(|row| *row != LIVE_BOTTOM) {
@@ -241,8 +239,7 @@ impl Viewport {
                 let start = prediction.frame.scrollback.offset;
                 if start + prediction.frame.rows as u64 > end {
                     self.prediction = None;
-                    self.revision = self.revision.wrapping_add(1);
-                    self.text_revision = self.text_revision.wrapping_add(1);
+                    self.advance_text();
                     update.changed = true;
                 }
             }
@@ -251,8 +248,7 @@ impl Viewport {
             update.changed |= self.find != find;
             if (find.total != 0 || find.pending) && self.prediction.take().is_some() {
                 self.scroll_defer_until.set(None);
-                self.revision = self.revision.wrapping_add(1);
-                self.text_revision = self.text_revision.wrapping_add(1);
+                self.advance_text();
                 update.changed = true;
             }
             self.find = find;
@@ -370,8 +366,7 @@ impl Viewport {
         self.scroll_target = Some(row);
         let predicted = self.predict(row);
         if predicted {
-            self.revision = self.revision.wrapping_add(1);
-            self.text_revision = self.text_revision.wrapping_add(1);
+            self.advance_text();
         }
         self.scroll_serial.set(self.scroll_serial.get() + 1);
         self.pending_scroll.set(Some(row));
@@ -493,6 +488,10 @@ impl Viewport {
             revision: self.revision,
             text_revision: self.text_revision,
         }
+    }
+    fn advance_text(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.text_revision = self.text_revision.wrapping_add(1);
     }
     fn due_scroll(&self, now: Instant) -> Option<ScrollCommand> {
         if self.scroll_defer_until.get().is_some_and(|at| now < at) {

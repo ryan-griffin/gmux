@@ -7,8 +7,6 @@
 #include <string.h>
 #include <time.h>
 
-// Weak navigation permits a comparison with the bridge before shell support.
-int gmux_engine_prompt(GmuxEngine *, bool) __attribute__((weak));
 static size_t live_bytes, peak_bytes, allocations, events, refs, peak_refs, render_updates;
 static size_t retained_lines;
 static bool counting;
@@ -83,7 +81,7 @@ int main(int argc, char **argv) {
     counting = atoi(argv[4]) != 0;
     GmuxViewBudget *view_budget=gmux_engine_view_budget_new(128 * 1024 * 1024, 10000);
     GmuxEngine *e = gmux_engine_new(NULL, event);
-    assert(e && !gmux_engine_resize(e, 80, 24, 0, 0));
+    assert(e && !gmux_engine_resize(e, 80, 24, 0, 0, 0, 0));
     // Hidden clients must not require viewport extraction for shell events.
     GmuxView *hidden[24];
     for (size_t i = 0; i < 24; i++) {
@@ -101,7 +99,7 @@ int main(int argc, char **argv) {
     size_t before_prune_refs = refs, before_prune_bytes = live_bytes;
     double navigation_ms = 0;
     size_t jumps = 0;
-    if (gmux_engine_prompt && markers) {
+    if (markers) {
         begin = cpu();
         for (size_t i = 0; i < 10000; i++) {
             bool previous = (i / 100) % 2 == 0;
@@ -123,7 +121,7 @@ int main(int argc, char **argv) {
     gmux_engine_view_budget_free(view_budget);
     assert(!refs && !live_bytes);
     assert(!render_updates);
-    if (gmux_engine_prompt) assert(peak_refs <= 2052);
+    assert(peak_refs <= 2052);
     printf("{\"markers\":%d,\"commands\":%zu,\"retained_rows\":%zu,\"counting\":%d,"
         "\"write_ms\":%.3f,\"navigation_ms\":%.3f,\"jumps\":%zu,\"events\":%zu,"
         "\"peak_refs\":%zu,\"retained_refs\":%zu,\"after_prune_refs\":%zu,"

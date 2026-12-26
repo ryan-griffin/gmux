@@ -1,16 +1,12 @@
 #define _POSIX_C_SOURCE 200809L
 // Inspect the native copy path with a larger retained terminal than the default.
-#ifndef GMUX_BRIDGE_SOURCE
-#define GMUX_BRIDGE_SOURCE "../src/ghostty_bridge.c"
-#endif
-#include GMUX_BRIDGE_SOURCE
+#include "../src/ghostty_bridge.c"
 #include <assert.h>
 #include <stdio.h>
 #include <time.h>
 #include <sys/resource.h>
 
 typedef struct { uint8_t *bytes; size_t len, cap; } Output;
-#ifndef GMUX_COPY_BASELINE
 static bool copy_bytes(void *ud, const uint8_t *data, size_t len) {
     Output *out = ud;
     if (len > GMUX_CLIPBOARD_MAX_BYTES - out->len) return false;
@@ -27,18 +23,9 @@ static bool copy_bytes(void *ud, const uint8_t *data, size_t len) {
     out->len = size;
     return true;
 }
-#endif
 static Output copy(GmuxEngine *engine) {
     Output out = {0};
-#ifdef GMUX_COPY_BASELINE
-    assert(gmux_engine_copy(engine, NULL, 0, &out.len) >= 0);
-    assert(out.len <= GMUX_CLIPBOARD_MAX_BYTES);
-    out.bytes = calloc(1, out.len ? out.len : 1);
-    out.cap = out.len;
-    assert(!gmux_engine_copy(engine, out.bytes, out.cap, &out.len));
-#else
     assert(!gmux_engine_copy(engine, false, copy_bytes, &out, NULL));
-#endif
     return out;
 }
 static double seconds(void) {
@@ -51,7 +38,7 @@ int main(int argc, char **argv) {
     bool styled = argc > 2 && !strcmp(argv[2], "styled");
     assert(cells && cells % 1000 == 0 && cells <= GMUX_CLIPBOARD_MAX_BYTES);
     GmuxEngine *engine = gmux_engine_new(NULL, NULL);
-    assert(engine && !gmux_engine_resize(engine, 1000, 100, 0, 0));
+    assert(engine && !gmux_engine_resize(engine, 1000, 100, 0, 0, 0, 0));
     size_t retention = 64 * 1024 * 1024;
     assert(!ghostty_terminal_set(engine->terminal, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &retention));
     const char *pair = styled ? "\x1b[31mx\x1b[32mx" : "xx";

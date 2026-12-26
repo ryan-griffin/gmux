@@ -1,12 +1,12 @@
 use crate::model::PaneRef;
 use crate::{
-    bidi,
     renderer::{Renderer, Scene},
     settings::Settings,
     terminal_canvas::TerminalCanvas,
     theme::Theme,
 };
 use gmux_client::remote::SessionHandle;
+use gmux_protocol::bidi;
 use gmux_protocol::{
     Frame,
     session::SessionUpdate,
@@ -872,9 +872,6 @@ impl Terminal {
             self.root.remove_css_class("active-pane");
         }
         self.area.queue_draw();
-    }
-    pub fn renderer_name(&self) -> &'static str {
-        "gsk"
     }
     pub(crate) fn grid_resize_delta(&self, cols: u16, rows: u16) -> (i32, i32) {
         let (current_cols, current_rows) = self.grid.get();

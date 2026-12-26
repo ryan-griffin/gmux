@@ -135,11 +135,7 @@ mod tests {
             }
         };
         let mut cached = 0..0;
-        let mut noise = 1u32;
-        for step in 0..5000 {
-            noise ^= noise << 13;
-            noise ^= noise >> 17;
-            noise ^= noise << 5;
+        for (step, noise) in (0..5000).zip(crate::test_support::noise()) {
             // Mostly nearby scrolls in both directions, with occasional jumps.
             let distance = noise as u64 / 8 % 60;
             let offset = frame.scrollback.offset;

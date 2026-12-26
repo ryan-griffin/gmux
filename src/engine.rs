@@ -46,28 +46,22 @@ unsafe extern "C" fn capture_cell(ud: *mut c_void, index: usize, raw: *const Gmu
 const _: () = assert!(GMUX_GRAPHEME_MAX_CODEPOINTS == 65);
 const _: () = assert!(GMUX_GRAPHEME_MAX_BYTES as usize == gmux_protocol::cells::MAX_GRAPHEME_BYTES);
 
-#[path = "engine/glyphs.rs"]
 mod glyphs;
 use glyphs::{GlyphState, glyph_hold};
-#[path = "engine/graphics.rs"]
 mod graphics;
 pub(crate) mod kitty_media;
 pub(crate) use graphics::{GraphicsBudget, GraphicsLayout, GraphicsViewport, ImageSource};
 use graphics::{GraphicsState, capture_hold};
 
 #[cfg(test)]
-#[path = "engine/selection_tests.rs"]
 mod selection_tests;
 
 #[cfg(test)]
-#[path = "engine/view_resource_tests.rs"]
 mod view_resource_tests;
 
 #[cfg(test)]
-#[path = "engine/retention_tests.rs"]
 mod retention_tests;
 
-#[path = "engine/copy_html.rs"]
 mod copy_html;
 mod export;
 
@@ -571,6 +565,43 @@ fn native_retention_limits(
     })
 }
 
+/// Bytes collected from the bridge, growing geometrically without exceeding a limit.
+struct BoundedOutput {
+    bytes: Vec<u8>,
+    limit: usize,
+    over_budget: bool,
+}
+impl BoundedOutput {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+            over_budget: false,
+        }
+    }
+    unsafe extern "C" fn write(ud: *mut c_void, data: *const u8, len: usize) -> bool {
+        let out = unsafe { &mut *ud.cast::<Self>() };
+        if len > out.limit - out.bytes.len() {
+            out.over_budget = true;
+            return false;
+        }
+        let required = out.bytes.len() + len;
+        if required > out.bytes.capacity() {
+            let capacity = required.max(out.bytes.capacity() * 2).min(out.limit);
+            if out
+                .bytes
+                .try_reserve_exact(capacity - out.bytes.len())
+                .is_err()
+            {
+                return false;
+            }
+        }
+        out.bytes
+            .extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
+        true
+    }
+}
+
 impl Engine {
     pub(crate) fn command_state(&self) -> gmux_protocol::shell::CommandState {
         let mut state = self.events.command.clone();
@@ -909,47 +940,17 @@ impl Engine {
         self.capture_checkpoint(limit).map(|(bytes, _)| bytes)
     }
     pub(crate) fn capture_checkpoint(&self, limit: usize) -> anyhow::Result<(Vec<u8>, bool)> {
-        struct Output {
-            bytes: Vec<u8>,
-            limit: usize,
-            over_budget: bool,
-        }
-        unsafe extern "C" fn write(ud: *mut c_void, data: *const u8, len: usize) -> bool {
-            let out = unsafe { &mut *ud.cast::<Output>() };
-            if len > out.limit - out.bytes.len() {
-                out.over_budget = true;
-                return false;
-            }
-            let required = out.bytes.len() + len;
-            if required > out.bytes.capacity() {
-                let capacity = required.max(out.bytes.capacity() * 2).min(out.limit);
-                if out
-                    .bytes
-                    .try_reserve_exact(capacity - out.bytes.len())
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-            out.bytes
-                .extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
-            true
-        }
         anyhow::ensure!(
             limit != 0,
             "Terminal snapshot exceeds checkpoint byte budget"
         );
-        let mut out = Output {
-            bytes: Vec::new(),
-            limit: limit.min(MAX_PANE_BYTES),
-            over_budget: false,
-        };
+        let mut out = BoundedOutput::new(limit.min(MAX_PANE_BYTES));
         let mut has_images = false;
         let mut result = unsafe {
             gmux_engine_checkpoint(
                 self.raw.as_ptr(),
-                Some(write),
-                (&mut out as *mut Output).cast(),
+                Some(BoundedOutput::write),
+                (&mut out as *mut BoundedOutput).cast(),
                 true,
                 &mut has_images,
             )
@@ -961,8 +962,8 @@ impl Engine {
             result = unsafe {
                 gmux_engine_checkpoint(
                     self.raw.as_ptr(),
-                    Some(write),
-                    (&mut out as *mut Output).cast(),
+                    Some(BoundedOutput::write),
+                    (&mut out as *mut BoundedOutput).cast(),
                     false,
                     std::ptr::null_mut(),
                 )
@@ -1418,24 +1419,11 @@ impl Engine {
         limit: usize,
         format: impl FnOnce(GmuxWriterFn, *mut c_void) -> i32,
     ) -> anyhow::Result<Vec<u8>> {
-        struct Output {
-            bytes: Vec<u8>,
-            limit: usize,
-        }
-        unsafe extern "C" fn write(ud: *mut c_void, data: *const u8, len: usize) -> bool {
-            let out = unsafe { &mut *ud.cast::<Output>() };
-            if len > out.limit - out.bytes.len() {
-                return false;
-            }
-            out.bytes
-                .extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
-            true
-        }
-        let mut out = Output {
-            bytes: Vec::new(),
-            limit,
-        };
-        let result = format(Some(write), (&mut out as *mut Output).cast());
+        let mut out = BoundedOutput::new(limit);
+        let result = format(
+            Some(BoundedOutput::write),
+            (&mut out as *mut BoundedOutput).cast(),
+        );
         anyhow::ensure!(
             result == 0,
             "Could not copy terminal selection within its size limit"
@@ -1831,6 +1819,28 @@ mod tests {
         ) -> Vec<u8> {
             self.encode_key(name, layout, mods, action, text).unwrap()
         }
+        pub(super) fn finish_find(&mut self) {
+            while self.find_pending() {
+                self.poll_find();
+            }
+        }
+        fn restored(&self) -> Engine {
+            Engine::restore(
+                &self.checkpoint(MAX_PANE_BYTES).unwrap(),
+                Default::default(),
+            )
+            .unwrap()
+        }
+    }
+
+    impl ActiveView<'_> {
+        pub(super) fn finish_find(&mut self) {
+            self.engine.finish_find();
+        }
+    }
+
+    fn assert_scrollback(engine: &Engine, total: u64, offset: u64, len: u64) {
+        assert_eq!(engine.frame.scrollback, Scrollback { total, offset, len });
     }
 
     fn finish_compression(engine: &mut Engine) -> CompressionResult {
@@ -1858,18 +1868,12 @@ mod tests {
         let query: String = cached.iter().take(8).map(Cell::text).collect();
         assert!(query.starts_with("row "));
         // Compare checkpoints captured before and after compression.
-        let mut reference = Engine::restore(
-            &engine.checkpoint(MAX_PANE_BYTES).unwrap(),
-            Default::default(),
-        )
-        .unwrap();
+        let mut reference = engine.restored();
         reference.snapshot().unwrap();
         let recovered_cache = reference.cache_rows(20..24).unwrap();
         let recovered_query: String = recovered_cache.0.iter().take(8).map(Cell::text).collect();
         reference.find(&recovered_query);
-        while reference.find_pending() {
-            reference.poll_find();
-        }
+        reference.finish_find();
         let recovered_matches = reference.find_state().total;
         assert_eq!(recovered_matches, 1);
         let mut view = engine.new_view().unwrap();
@@ -1931,9 +1935,7 @@ mod tests {
             })
             .unwrap();
         engine.find(&query);
-        while engine.find_pending() {
-            engine.poll_find();
-        }
+        engine.finish_find();
         assert_eq!(engine.find_state().total, 1);
         if before.compression_supported {
             assert_ne!(
@@ -1943,19 +1945,13 @@ mod tests {
             );
         }
         finish_compression(&mut engine);
-        let mut fresh = Engine::restore(
-            &engine.checkpoint(MAX_PANE_BYTES).unwrap(),
-            Default::default(),
-        )
-        .unwrap();
+        let mut fresh = engine.restored();
         fresh.snapshot().unwrap();
         let (restored_cache, restored_flags) = fresh.cache_rows(20..24).unwrap();
         assert!(restored_cache == recovered_cache.0);
         assert_eq!(restored_flags, recovered_cache.1);
         fresh.find(&recovered_query);
-        while fresh.find_pending() {
-            fresh.poll_find();
-        }
+        fresh.finish_find();
         assert_eq!(fresh.find_state().total, recovered_matches);
         let complete = engine.text().unwrap();
         engine.write(b"\x1b[?2026h\r\x1b[2Kpartial");
@@ -2110,9 +2106,7 @@ mod tests {
         assert!(engine.frame.scrollback.total > 3);
         engine.select((0, 0), (2, 0), SelectionMode::Cell).unwrap();
         engine.find("old");
-        while engine.find_pending() {
-            engine.poll_find();
-        }
+        engine.finish_find();
         assert_eq!(engine.find_state().total, 12);
 
         engine.clear_screen().unwrap();
@@ -2122,18 +2116,12 @@ mod tests {
         assert_eq!((engine.frame.cursor_x, engine.frame.cursor_y), (0, 0));
         assert_eq!(engine.text().unwrap(), "");
         assert!(engine.selection().is_none());
-        while engine.find_pending() {
-            engine.poll_find();
-        }
+        engine.finish_find();
         assert_eq!(engine.find_state().total, 0);
         assert!(engine.mode(2004));
         assert_eq!(engine.metadata(false), "Keep title");
         assert_eq!(engine.metadata(true), "file:///tmp");
-        let mut restored = Engine::restore(
-            &engine.checkpoint(MAX_PANE_BYTES).unwrap(),
-            Default::default(),
-        )
-        .unwrap();
+        let mut restored = engine.restored();
         assert_eq!(restored.text().unwrap(), "");
 
         engine.write(b"old\x1b[6n");
@@ -2141,9 +2129,7 @@ mod tests {
         assert_eq!(engine.text().unwrap(), "old");
         assert_eq!(engine.cells[0].fg, Theme::adwaita(true).palette[1]);
         assert_eq!(engine.take_events().0, b"\x1b[1;4R");
-        while engine.find_pending() {
-            engine.poll_find();
-        }
+        engine.finish_find();
         assert_eq!(engine.find_state().total, 1);
     }
 
@@ -2227,9 +2213,7 @@ mod tests {
                 engine.scroll_to(0);
                 engine.select((1, 0), (1, 0), SelectionMode::Word).unwrap();
                 engine.find("one");
-                while engine.find_pending() {
-                    engine.poll_find();
-                }
+                engine.finish_find();
                 assert!(engine.text().unwrap().starts_with("one"));
                 assert_eq!(engine.copy().unwrap(), "one");
             })
@@ -2257,9 +2241,7 @@ mod tests {
             .with_view(&mut first, |engine| {
                 assert!(engine.text().unwrap().starts_with("one"));
                 assert_eq!(engine.copy().unwrap(), "one");
-                while engine.find_pending() {
-                    engine.poll_find();
-                }
+                engine.finish_find();
                 assert_eq!(engine.find_state().total, 1);
             })
             .unwrap();
@@ -2464,9 +2446,7 @@ mod tests {
                 assert_eq!(engine.frame().scrollback.offset, 0);
                 assert_eq!(engine.frame().background, light.background);
                 assert_eq!(engine.copy().unwrap(), "one");
-                while engine.find_pending() {
-                    engine.poll_find();
-                }
+                engine.finish_find();
                 assert_eq!(engine.find_state().total, 1);
             })
             .unwrap();
@@ -2546,9 +2526,7 @@ mod tests {
                     .contains("你好 e\u{301} 🦀 wrapped plain\n\nDOUBLECURLYDOTDASH\nATTR\nFINAL")
             );
             fresh.find("你好 e\u{301} 🦀 wrapped");
-            while fresh.find_pending() {
-                fresh.poll_find();
-            }
+            fresh.finish_find();
             assert_eq!(fresh.find_state().total, 1);
         }
         fresh.scroll(0, true);
@@ -2573,8 +2551,7 @@ mod tests {
         let mut old = Engine::new().unwrap();
         old.set_theme(&Theme::adwaita(true)).unwrap();
         old.write(b"\x1b]4;1;rgb:01/02/03\x1b\\\x1b]10;rgb:04/05/06\x1b\\\x1b[31mI\x1b[0mD\x1b[38;2;7;8;9mR\x1b[32mT");
-        let mut fresh =
-            Engine::restore(&old.checkpoint(MAX_PANE_BYTES).unwrap(), Default::default()).unwrap();
+        let mut fresh = old.restored();
         for dark in [false, true] {
             let theme = Theme::adwaita(dark);
             fresh.set_theme(&theme).unwrap();
@@ -2593,8 +2570,7 @@ mod tests {
         old.resize(12, 3, 0, 0).unwrap();
         old.set_theme(&Theme::adwaita(true)).unwrap();
         old.write("\x1b[31;44mA\x1b[0m\x1b[4CB\x1b[32;45mC\x1b[0m\x1b[2CD\r\n\r\n\x1b[31;44m你好 e\u{301} 🦀\x1b[0m\x1b[2CZ wrapped\r\n".as_bytes());
-        let mut fresh =
-            Engine::restore(&old.checkpoint(MAX_PANE_BYTES).unwrap(), Default::default()).unwrap();
+        let mut fresh = old.restored();
         fresh.set_theme(&Theme::adwaita(true)).unwrap();
         old.scroll_to(0);
         fresh.scroll_to(0);
@@ -2715,9 +2691,7 @@ mod tests {
         for cols in [12, 19] {
             fresh.resize(cols, 3, 0, 0).unwrap();
             fresh.find(line);
-            while fresh.find_pending() {
-                fresh.poll_find();
-            }
+            fresh.finish_find();
             assert_eq!(fresh.find_state().total, 1);
             fresh.snapshot().unwrap();
             let total = fresh.frame.scrollback.total;
@@ -2743,9 +2717,7 @@ mod tests {
             old.write(b"\x1b]2;old title\x07\x1b]8;;https://example.com\x07primary history\x1b]8;;\x07\r\n\x1b[?1h\x1b[?1004h\x1b[?2004h\x1b[?1000h\x1b[?5;2031h\x1b[?1049halternate content\x1b[>31u\x1b[4 q\x1b[?2026h");
             old.write(unfinished);
             old.snapshot().unwrap();
-            let mut fresh =
-                Engine::restore(&old.checkpoint(MAX_PANE_BYTES).unwrap(), Default::default())
-                    .unwrap();
+            let mut fresh = old.restored();
             assert!(fresh.mode(0));
             assert!(fresh.mode(1004));
             assert!(fresh.mode(2004));
@@ -3418,9 +3390,7 @@ mod tests {
             engine.find_pending(),
             "History scans must yield between batches"
         );
-        while engine.find_pending() {
-            engine.poll_find();
-        }
+        engine.finish_find();
         engine.snapshot().unwrap();
         assert!(engine.frame.scrollback.offset > 0);
         engine.find_advance(false);
@@ -3463,9 +3433,7 @@ mod tests {
         engine.resize(30, 3, 9, 18).unwrap();
         assert!(engine.find.pending);
         assert_eq!(engine.find.next, next);
-        while engine.find_pending() {
-            engine.poll_find();
-        }
+        engine.finish_find();
         assert_eq!(engine.find_state().total, 200);
         engine.resize(30, 3, 10, 20).unwrap();
         assert!(!engine.find_pending());
@@ -3648,81 +3616,32 @@ mod tests {
         let mut engine = Engine::new().unwrap();
         engine.resize(12, 3, 8, 16).unwrap();
         engine.snapshot().unwrap();
-        assert_eq!(
-            engine.frame.scrollback,
-            Scrollback {
-                total: 3,
-                offset: 0,
-                len: 3
-            }
-        );
+        assert_scrollback(&engine, 3, 0, 3);
         engine.write(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
         engine.snapshot().unwrap();
-        assert_eq!(
-            engine.frame.scrollback,
-            Scrollback {
-                total: 5,
-                offset: 2,
-                len: 3
-            }
-        );
+        assert_scrollback(&engine, 5, 2, 3);
         engine.scroll_to(1);
         assert_eq!(engine.text().unwrap(), "two\nthree\nfour");
         assert_eq!(engine.frame.scrollback.offset, 1);
         engine.write(b"\r\nsix");
         engine.snapshot().unwrap();
-        assert_eq!(
-            engine.frame.scrollback,
-            Scrollback {
-                total: 6,
-                offset: 1,
-                len: 3
-            }
-        );
+        assert_scrollback(&engine, 6, 1, 3);
         engine.scroll_to(u64::MAX);
         assert_eq!(engine.text().unwrap(), "four\nfive\nsix");
         assert_eq!(engine.frame.scrollback.offset, 3);
         engine.write(b"\x1b[?1049halternate");
         engine.scroll_to(100);
         engine.snapshot().unwrap();
-        assert_eq!(
-            engine.frame.scrollback,
-            Scrollback {
-                total: 3,
-                offset: 0,
-                len: 3
-            }
-        );
+        assert_scrollback(&engine, 3, 0, 3);
         engine.write(b"\x1b[?1049l");
         engine.snapshot().unwrap();
-        assert_eq!(
-            engine.frame.scrollback,
-            Scrollback {
-                total: 6,
-                offset: 3,
-                len: 3
-            }
-        );
+        assert_scrollback(&engine, 6, 3, 3);
         engine.resize(12, 4, 8, 16).unwrap();
         engine.snapshot().unwrap();
-        assert_eq!(
-            engine.frame.scrollback,
-            Scrollback {
-                total: 6,
-                offset: 2,
-                len: 4
-            }
-        );
+        assert_scrollback(&engine, 6, 2, 4);
         engine.write(b"\x1b[3J");
         engine.snapshot().unwrap();
-        assert_eq!(
-            engine.frame.scrollback,
-            Scrollback {
-                total: 4,
-                offset: 0,
-                len: 4
-            }
-        );
+        assert_scrollback(&engine, 4, 0, 4);
     }
 
     #[test]
@@ -3731,24 +3650,10 @@ mod tests {
         engine.resize(12, 3, 8, 16).unwrap();
         engine.write(b"one\r\ntwo\r\nthree\x1b[?2026h\r\nfour\r\nfive");
         engine.snapshot().unwrap();
-        assert_eq!(
-            engine.frame.scrollback,
-            Scrollback {
-                total: 3,
-                offset: 0,
-                len: 3
-            }
-        );
+        assert_scrollback(&engine, 3, 0, 3);
         engine.write(b"\x1b[?2026l");
         engine.snapshot().unwrap();
-        assert_eq!(
-            engine.frame.scrollback,
-            Scrollback {
-                total: 5,
-                offset: 2,
-                len: 3
-            }
-        );
+        assert_scrollback(&engine, 5, 2, 3);
     }
 
     #[test]
@@ -4773,9 +4678,7 @@ mod hyperlink_tests;
 mod shell_tests;
 
 #[cfg(test)]
-#[path = "engine/program_status_tests.rs"]
 mod program_status_tests;
 
 #[cfg(test)]
-#[path = "engine/grapheme_tests.rs"]
 mod grapheme_tests;

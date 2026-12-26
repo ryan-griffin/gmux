@@ -2,9 +2,6 @@
 //! Run on a native display with `cargo run --release --example renderer-benchmark`.
 
 #[allow(dead_code)]
-#[path = "../src/bidi.rs"]
-mod bidi;
-#[allow(dead_code)]
 #[path = "../src/render.rs"]
 mod render;
 #[allow(dead_code)]
@@ -381,7 +378,11 @@ fn main() -> anyhow::Result<()> {
                 ALLOCATED_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
                 COUNT_ALLOCATIONS.store(true, std::sync::atomic::Ordering::Relaxed);
                 if iteration == 0 || text_changed {
-                    bidi = bidi::Grid::update(options.cols as usize, &cells, bidi.as_ref());
+                    bidi = gmux_protocol::bidi::Grid::update(
+                        options.cols as usize,
+                        &cells,
+                        bidi.as_ref(),
+                    );
                 }
                 let scene = Scene {
                     frame,

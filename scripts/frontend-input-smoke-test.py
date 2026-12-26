@@ -9,14 +9,13 @@ from pathlib import Path
 import shlex
 import socket
 import statistics
-import struct
 import subprocess
 import threading
 import time
 
 from cargo_test_support import cargo_binary
-from stream_test_support import PROTOCOL_VERSION, decode_cells
-from test_support import AppFixture, scenario, wait_for
+from stream_test_support import Client, PROTOCOL_VERSION, decode_cells
+from test_support import AppFixture, cpu_ticks, memory_kib, scenario, wait_for
 
 
 def wire(method, **params):
@@ -24,55 +23,27 @@ def wire(method, **params):
                        separators=(",", ":")) + "\n").encode()
 
 
-class Client:
+class FrontendClient(Client):
     def __init__(self, fixture, pane):
-        self.pane = pane
-        self.reply_bytes = self.viewport_rows = self.cache_rows = 0
-        self.socket = socket.socket(socket.AF_UNIX)
-        self.socket.settimeout(6)
-        self.socket.connect(fixture.env["GMUX_SOCKET"] + ".stream")
-        self.send("attach", version=PROTOCOL_VERSION, daemon=fixture.rpc("_hello")["daemon"])
+        super().__init__(fixture, pane, subscribe=False, graphics=False)
+        self.viewport_rows = self.cache_rows = 0
         self.send("frame-interval", micros=args.frame_interval_us)
-
-    def send(self, method, **params):
-        self.socket.sendall(wire(method, pane=self.pane, **params))
-
-    def exact(self, size):
-        data = bytearray()
-        while len(data) < size:
-            part = self.socket.recv(size - len(data))
-            assert part, "Frontend disconnected"
-            data.extend(part)
-        return data
 
     def until(self, predicate):
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
-            size, = struct.unpack("<I", self.exact(4))
-            assert 4 <= size <= 64 * 1024 * 1024
-            body = self.exact(size)
-            self.reply_bytes += size + 4
-            header_size, kind = struct.unpack("<II", body[:8])
-            if kind != 1:
+            if (record := self.read_record()) is None:
                 continue
-            header = json.loads(body[16:16 + header_size])
+            header, cells = record
+            if header["event_type"] != "pane":
+                continue
             if header["meta"]["id"] == self.pane and header["frame"]:
                 self.viewport_rows += len(header["rows"])
                 self.cache_rows += len((header.get("cache") or {}).get("row_flags", []))
-            cells = body[16 + header_size:]
             text = "".join(cell[0] for cell in decode_cells(cells))
             if predicate(header, text):
                 return header
         raise AssertionError("Frontend did not receive the expected reply")
-
-    def close(self):
-        self.socket.close()
-
-
-def memory(pid):
-    fields = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines()
-                  if ":" in line)
-    return {name: int(fields[name].split()[0]) for name in ("VmRSS", "VmHWM")}
 
 
 @contextmanager
@@ -151,7 +122,7 @@ while True:
     for target in (pane, other):
         wait_for(lambda: "PASSWORD_MODE" in fixture.rpc("read", pane=target)["text"])
     assert fixture.rpc("links", pane=pane)["frame"].get("cursor_password_input", False)
-    client = Client(fixture, pane)
+    client = FrontendClient(fixture, pane)
     try:
         for target, visible in ((pane, [pane]), (other, [pane, other])):
             client.send("subscribe", panes=visible)
@@ -215,7 +186,7 @@ while True:
     hidden = fixture.rpc("split", pane=pane)["pane"]
     for target in (pane, hidden):
         wait_for(lambda: "READY" in fixture.rpc("read", pane=target)["text"])
-    client = Client(fixture, pane)
+    client = FrontendClient(fixture, pane)
     try:
         client.send("subscribe", panes=[pane])
         client.until(lambda h, text: h["meta"]["id"] == pane and "READY" in text)
@@ -267,7 +238,7 @@ while True:
             limit = int((time.monotonic() - start) / cadence) + 3
             assert 2 <= len(frames) <= limit, f"Streaming output produced {len(frames)} viewport packets"
         with scenario("connections independently follow high and low refresh intervals"):
-            slow = Client(fixture, pane)
+            slow = FrontendClient(fixture, pane)
             try:
                 slow.send("subscribe", panes=[pane])
                 slow.until(lambda h, text: h["meta"]["id"] == pane and h["frame"])
@@ -338,8 +309,8 @@ while True:
             initial = client.until(lambda h, text: h["meta"]["id"] == pane
                                    and h["frame"] and h["scroll_serial"] == 1)
             generation = initial["generation"]
-            before = client.reply_bytes, client.viewport_rows, client.cache_rows
-            rss = memory(daemon.pid)
+            before = client.received_bytes, client.viewport_rows, client.cache_rows
+            rss = memory_kib(daemon.pid)
             started = time.monotonic()
             for serial in range(2, 66):
                 client.send("scroll-to", row=base_row + serial - 1, serial=serial)
@@ -354,9 +325,9 @@ while True:
             report = dict(kind="scroll-bandwidth", steps=64,
                           frame_interval_us=args.frame_interval_us,
                           elapsed_ms=(time.monotonic() - started) * 1000,
-                          reply_bytes=client.reply_bytes - before[0], viewport_rows=viewport_rows,
+                          reply_bytes=client.received_bytes - before[0], viewport_rows=viewport_rows,
                           cache_rows=cache_rows, full_grid_cell_bytes=64 * frame["cols"] * frame["rows"] * 14,
-                          daemon_rss_before_kib=rss["VmRSS"], daemon_rss_after_kib=memory(daemon.pid)["VmRSS"])
+                          daemon_rss_before_kib=rss["VmRSS"], daemon_rss_after_kib=memory_kib(daemon.pid)["VmRSS"])
             assert viewport_rows == 64, report
             assert cache_rows <= 2 * frame["rows"] * 5, report
             assert report["reply_bytes"] < report["full_grid_cell_bytes"] / 2, report
@@ -396,7 +367,7 @@ for kind in ("valid-input-scroll", "empty-lines-input"):
         wait_for(lambda: fixture.rpc("status"))
         pane = fixture.rpc("new")["pane"]
         other = fixture.rpc("split", pane=pane)["pane"]
-        noisy, observer = Client(fixture, pane), Client(fixture, other)
+        noisy, observer = FrontendClient(fixture, pane), FrontendClient(fixture, other)
         try:
             observer.send("subscribe", panes=[other])
             observer.until(lambda h, text: h["meta"]["id"] == other and h["frame"])
@@ -409,7 +380,7 @@ for kind in ("valid-input-scroll", "empty-lines-input"):
                 payload = (command + wire("scroll", pane=pane)) * 1024
             else:
                 payload = b"\n" * 65536 + command
-            before = memory(daemon.pid)
+            before = memory_kib(daemon.pid)
             controls, echoes = [], []
             with flood(noisy, payload) as writer:
                 for index in range(6):
@@ -423,7 +394,7 @@ for kind in ("valid-input-scroll", "empty-lines-input"):
                     observer.send("input", bytes=list(f"printf '{marker}\\n'\n".encode()))
                     observer.until(lambda h, text: h["meta"]["id"] == other and marker in text)
                     echoes.append(time.monotonic() - start)
-            after = memory(daemon.pid)
+            after = memory_kib(daemon.pid)
             result = dict(workload=kind, control_ms=[n * 1000 for n in controls],
                           other_pane_ms=[n * 1000 for n in echoes], before_kib=before, after_kib=after)
             results.append(result)
@@ -456,7 +427,7 @@ with scenario("buffered attach and fragmented 4 MiB UTF-8 paste"), AppFixture() 
             incompatible.sendall(wire("focused", active=False) * 128 + wire("attach", version=0, daemon=fixture.rpc("_hello")["daemon"]))
             assert incompatible.recv(4) == b"", "Incompatible buffered Attach stayed connected"
 
-        client = Client(fixture, pane)
+        client = FrontendClient(fixture, pane)
         text = "é界🙂" * (4 * 1024 * 1024 // 9)
         raw = text.encode()
         digest = hashlib.sha256(raw).hexdigest()
@@ -517,12 +488,9 @@ with scenario("many synchronized-output holds yield without busy polling"), AppF
     gate.touch()
     wait_for(lambda: len(list(fixture.path.glob("held-ready-*"))) == 40)
 
-    def ticks():
-        fields = Path(f"/proc/{process.pid}/stat").read_text().rsplit(")", 1)[1].split()
-        return int(fields[11]) + int(fields[12])
-    before = ticks()
+    before = cpu_ticks(process.pid)
     time.sleep(.3)
-    used = ticks() - before
+    used = cpu_ticks(process.pid) - before
     assert used <= os.sysconf("SC_CLK_TCK") * .1, f"Held panes busy-polled: {used} CPU ticks"
 
 if args.report:

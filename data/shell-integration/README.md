@@ -1,8 +1,7 @@
 # Shell integration resources
 
 The Bash and Zsh scripts come from Ghostty 1.4.0 revision
-`83fb95624b0439ee660c2679b43b38c8b63769cd`, matching
-`scripts/bootstrap-ghostty.py`:
+`83fb95624b0439ee660c2679b43b38c8b63769cd`:
 
 - `bash/ghostty.bash`, `zsh/.zshenv`, and `zsh/ghostty-integration` are
   GPL-3.0-or-later. Their original license notices remain in each file.

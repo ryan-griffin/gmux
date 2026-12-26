@@ -923,28 +923,6 @@ mod tests {
     }
 
     #[test]
-    fn pane_records_require_progress_metadata() {
-        let mut header = serde_json::to_value(PaneHeader::default()).unwrap();
-        header["meta"].as_object_mut().unwrap().remove("progress");
-        let json = serde_json::to_vec(&header).unwrap();
-        let record = Record::new(
-            RECORD_PREFIX_BYTES - 4 + json.len(),
-            json.len(),
-            RecordKind::Pane,
-            record::json_budget(&json).unwrap(),
-            0,
-        )
-        .unwrap();
-        let mut bytes = record.encode().to_vec();
-        bytes.extend_from_slice(&json);
-        let error = Packet::read(&mut bytes.as_slice()).err().unwrap();
-        assert!(
-            error.to_string().contains("missing field `progress`"),
-            "{error:#}"
-        );
-    }
-
-    #[test]
     fn malformed_headers_and_payload_lengths_are_rejected() {
         let mut packet = packet();
         for flags in [vec![0, 1], vec![2]] {

@@ -2164,7 +2164,6 @@ int gmux_engine_select(GmuxEngine *e, uint16_t sx, uint32_t sy, uint16_t ex, uin
         if (!e->selection_start && track_selection_point(e, &e->selection_start, start)) return -1;
         return track_selection_point(e, &e->selection_end, end);
     }
-    if (mode > 2) return -1;
     // Track the click separately so reversal and reflow retain its complete unit.
     if (!e->selection_anchor && track_selection_point(e, &e->selection_anchor, start)) return -1;
     GhosttyPointCoordinate anchor;

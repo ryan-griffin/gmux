@@ -598,7 +598,6 @@ fn check_not_local(remote: DaemonId, identity_path: &std::path::Path) -> anyhow:
     Ok(())
 }
 
-/// Watch atomic catalog changes across CLI and graphical clients without polling the disk.
 #[cfg(test)]
 mod tests {
     use super::*;

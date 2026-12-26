@@ -14,7 +14,7 @@ from history_test_support import (
     HISTORY_SHELL, binary_metadata, distribution, idle_sample, prepare_history, process_sample,
 )
 from stream_test_support import Client
-from test_support import AppFixture, scenario, wait_for
+from test_support import cpu_model, AppFixture, scenario, wait_for
 
 DEFAULTS = dict(max_bytes=10_000_000, max_lines="unlimited")
 
@@ -344,8 +344,7 @@ def main():
         parser.error("Use 1..24 panes, at least 4000 lines, and at least one latency sample")
     args.report.parent.mkdir(parents=True, exist_ok=True)
     binary = (args.binary or cargo_binary("gmux")).resolve()
-    cpu = next((line.partition(":")[2].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
-                if line.startswith("model name")), platform.machine())
+    cpu = cpu_model()
     report = dict(platform=platform.platform(), cpu=cpu,
                   binary=binary_metadata(binary), correctness=correctness(binary, args.report))
     if args.measure:

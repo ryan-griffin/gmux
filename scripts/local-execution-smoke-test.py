@@ -17,7 +17,7 @@ from gi.repository import Atspi, Gdk
 
 from cargo_test_support import cargo_binary
 from daemon_test_support import stop_daemon
-from test_support import AppFixture, AccessibilityFixture, assert_stays, create_tab_when_connected, descendants, scenario, wait_accessible, wait_for
+from test_support import AppFixture, AccessibilityFixture, assert_stays, create_tab_when_connected, descendants, scenario, showing_objects, wait_accessible, wait_for
 from wayland_test_support import ensure_wayland_session, WaylandInput
 
 ensure_wayland_session()
@@ -34,8 +34,7 @@ with (artifacts / "local-execution-smoke.log").open("w") as log, \
     wait_for(lambda: local.rpc("renderer-info", check=False).get("gtk"))
 
     def objects():
-        return [obj for obj in descendants(Atspi.get_desktop(0))
-                if obj.get_process_id() == app.pid and obj.get_state_set().contains(Atspi.StateType.SHOWING)]
+        return showing_objects(app.pid)
 
     def find(name, role=None):
         return next((obj for obj in objects() if obj.get_name() == name
@@ -43,10 +42,6 @@ with (artifacts / "local-execution-smoke.log").open("w") as log, \
 
     def widget(name, role=None):
         return wait_accessible(lambda: find(name, role), message=f"Missing {name} ({role})")
-
-    def key(symbol):
-        native.key(symbol, True)
-        native.key(symbol, False)
 
     def click(name, role=None):
         def ready():
@@ -61,9 +56,9 @@ with (artifacts / "local-execution-smoke.log").open("w") as log, \
             for _ in range(24):
                 obj.clear_cache()
                 if obj.get_state_set().contains(Atspi.StateType.FOCUSED):
-                    key(Gdk.KEY_space)
+                    native.tap(Gdk.KEY_space)
                     return
-                key(Gdk.KEY_Tab)
+                native.tap(Gdk.KEY_Tab)
                 time.sleep(.04)
             raise AssertionError(f"Could not focus {name}")
 
@@ -269,7 +264,7 @@ with (artifacts / "local-execution-smoke.log").open("w") as log, \
         assert local.rpc("status")["local_clients"] == 2
         click("Save", "button")
         widget("Stop Daemon", "button")
-        key(Gdk.KEY_Escape)
+        native.tap(Gdk.KEY_Escape)
         widget("Save", "button")
         widget("Local Connection", "dialog")
         assert not widget("Local Daemon", "switch").get_state_set().contains(Atspi.StateType.CHECKED)

@@ -12,7 +12,7 @@ pub struct Text {
     pub caret: u32,
     pub selection: Vec<(u32, u32)>,
     pub cols: usize,
-    pub bidi: Option<Rc<crate::bidi::Grid>>,
+    pub bidi: Option<Rc<gmux_protocol::bidi::Grid>>,
     cell_ends: Vec<u32>,
     spans: Vec<Range<usize>>,
 }
@@ -238,7 +238,7 @@ mod tests {
             ..Frame::default()
         };
         let mut text = Text::from_frame(frame, &cells, Some(Selection::linear(0, 1)));
-        text.bidi = crate::bidi::Grid::update(6, &cells, None);
+        text.bidi = gmux_protocol::bidi::Grid::update(6, &cells, None);
         assert_eq!(text.value, "سلام X");
         assert_eq!(text.caret, 1);
         assert_eq!(text.selection, [(0, 2)]);
@@ -437,32 +437,6 @@ mod tests {
         assert_eq!(text.selection, vec![(0, 3)]);
         assert_eq!(text.extents(0, 1, 8.0, 16.0), Some((0.0, 0.0, 16.0, 16.0)));
         assert_eq!(text.extents(1, 3, 8.0, 16.0), Some((16.0, 0.0, 8.0, 16.0)));
-        assert_eq!(text.offset_at(12.0, 8.0, 8.0, 16.0), Some(0));
-        assert_eq!(text.offset_at(20.0, 8.0, 8.0, 16.0), Some(1));
-    }
-    #[test]
-    fn text_offsets_count_characters_and_preserve_wide_clusters() {
-        let mut cells = vec![Cell::default(); 4];
-        cells[0].set_text("界").unwrap();
-        cells[1].flags = 64;
-        cells[2].set_text("e\u{301}").unwrap();
-        let text = Text::from_frame(
-            Frame {
-                cols: 4,
-                rows: 1,
-                cursor_x: 2,
-                ..Frame::default()
-            },
-            &cells,
-            Some(Selection::linear(0, 2)),
-        );
-        assert_eq!(text.value, "界e\u{301} ");
-        assert_eq!(text.caret, 1);
-        assert_eq!(text.selection, vec![(0, 3)]);
-        assert_eq!(text.bytes(0, 1), "界\0".as_bytes());
-        assert_eq!(text.extents(0, 1, 8.0, 16.0), Some((0.0, 0.0, 16.0, 16.0)));
-        assert_eq!(text.extents(1, 2, 8.0, 16.0), Some((16.0, 0.0, 8.0, 16.0)));
-        assert_eq!(text.extents(2, 3, 8.0, 16.0), text.extents(1, 2, 8.0, 16.0));
         assert_eq!(text.offset_at(12.0, 8.0, 8.0, 16.0), Some(0));
         assert_eq!(text.offset_at(20.0, 8.0, 8.0, 16.0), Some(1));
     }

@@ -49,6 +49,9 @@ a fresh-shell handoff, and filtering of control characters in decoded text cells
 and updates Glyph Protocol placement and responses. The
 [Kitty limits patch](../scripts/patches/ghostty-kitty-limits.patch) bounds
 transfer and storage resources. The
+[Kitty budget patch](../scripts/patches/ghostty-kitty-budget.patch) and the
+[Kitty media patch](../scripts/patches/ghostty-kitty-media.patch) let the daemon
+share one image budget between panes and read image files off its main thread. The
 [Kitty animation patch](../scripts/patches/ghostty-kitty-animation.patch) ticks
 visible images and reports changed frames. The
 [Kitty geometry patch](../scripts/patches/ghostty-kitty-geometry.patch) preserves

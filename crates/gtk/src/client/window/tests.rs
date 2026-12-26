@@ -413,27 +413,3 @@ fn exits_remain_until_every_completed_update_is_applied() {
     c.settled(first);
     assert!(c.pending.is_empty() && c.exits.is_empty());
 }
-
-#[test]
-#[ignore = "implicit target resolution measurement; run alone with --nocapture"]
-fn measure_implicit_target_resolution() {
-    let tabs: Vec<_> = (0..512).map(|i| saved(1, i * 2 + 1)).collect();
-    let active = tabs.last().unwrap().id;
-    let start = std::time::Instant::now();
-    for _ in 0..10_000 {
-        let active_pane = tabs
-            .iter()
-            .find(|tab| tab.id == active)
-            .map(|tab| tab.active);
-        let mut command = Command::Tab(TabCommand::Split {
-            pane: None,
-            down: false,
-        });
-        Controller::resolve(&mut command, Some(active), active_pane, TabFilter::All).unwrap();
-        std::hint::black_box(command);
-    }
-    eprintln!(
-        "implicit_target_resolution tabs=512 iterations=10000 elapsed_us={}",
-        start.elapsed().as_micros()
-    );
-}

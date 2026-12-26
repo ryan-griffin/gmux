@@ -160,16 +160,12 @@ impl Desktop {
             self.finish(ReadStatus::Busy, true);
         }
     }
-    fn clear_controls(controls: &super::Banner) {
-        controls.dismiss();
-    }
-
     fn finish(&self, status: ReadStatus, send: bool) {
         let Some(op) = self.active.borrow_mut().take() else {
             return;
         };
         op.cancel.cancel();
-        Self::clear_controls(&op.controls);
+        op.controls.dismiss();
         if let Some(paste) = op.paste {
             match paste {
                 Paste::Reading => return,
@@ -182,16 +178,7 @@ impl Desktop {
             return;
         }
         if send && let Some(session) = op.session.upgrade() {
-            let _ = session.borrow().clipboard_reply(
-                ReadResult {
-                    id: op.id,
-                    status,
-                    epoch: 0,
-                    available: vec![],
-                    contents: vec![],
-                },
-                vec![],
-            );
+            Self::fail(&session, op.id, status);
         }
     }
     fn fail(session: &SessionHandle, id: u64, status: ReadStatus) {
@@ -436,7 +423,7 @@ impl Desktop {
                 return;
             };
             op.started = true;
-            Self::clear_controls(&op.controls);
+            op.controls.dismiss();
             (
                 op.cancel.clone(),
                 self.epochs[request.destination as usize].get(),

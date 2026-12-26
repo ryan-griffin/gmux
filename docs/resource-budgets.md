@@ -472,7 +472,7 @@ Both workloads support complete results with the default four views. Add
 `--case sparse` for one match per generated row. Larger view counts and denser
 retained histories can reach the explicit search limit. Existing scrollback
 retention determines how much of the generated history survives. Run benchmarks
-alone against matching release binaries; use `--protocol-version` when measuring a preserved older binary.
+alone against matching release binaries.
 The daemon search unit benchmark isolates allocated search capacities and excludes
 native storage, allocator overhead, and process RSS. Use the native multi-window probe
 above for GTK rendering and window-lifecycle measurements.

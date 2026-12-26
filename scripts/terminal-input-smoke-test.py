@@ -9,14 +9,12 @@ import base64
 from clipboard_test_support import check_html
 from contextlib import contextmanager
 from functools import partial
-from test_support import rpc as shared_rpc, wait_for as shared_wait_for, descendants, DelayedViewport, create_tab_when_connected, assert_stays
+from test_support import AccessibilityFixture, AppFixture, DelayedViewport, assert_stays, create_tab_when_connected, descendants, stop_process, wait_for as shared_wait_for
 import os
 from pathlib import Path
-from test_support import AccessibilityFixture
 from cargo_test_support import cargo_binary
 import shlex
 import subprocess
-import tempfile
 import time
 
 import gi
@@ -25,7 +23,6 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
 from gi.repository import Atspi, Gdk, GLib, Gtk
 
-from daemon_test_support import stop_daemon
 from wayland_test_support import ensure_wayland_session, WaylandInput, REMOTE
 
 ensure_wayland_session()
@@ -37,19 +34,12 @@ artifacts.mkdir(exist_ok=True)
 wait_for = partial(shared_wait_for, exceptions=(OSError, GLib.Error))
 
 
-with tempfile.TemporaryDirectory(prefix="gmux-terminal-input-") as directory:
-    temp = Path(directory)
-    rcfile = temp / "bashrc"
-    rcfile.write_text("PS1=$'\\e[48;2;30;90;180mGMUX_INPUT> \\e[0m'\nPROMPT_COMMAND=''\nstty -echo\n")
-    shell = temp / "shell"
-    shell.write_text(f"#!/bin/sh\nexec /bin/bash --noprofile --rcfile {shlex.quote(str(rcfile))} -i\n")
-    shell.chmod(0o700)
-    config = temp / "config/gmux"
-    config.mkdir(parents=True)
-    (config / "clients/gtk").mkdir(parents=True, exist_ok=True)
-    (config / "clients/gtk/settings.json").write_text(json.dumps(dict(
-        local_daemon_enabled=True, use_system_font=False, font="Monospace", font_size=12, appearance="dark",
-        show_sidebar=False, desktop_notifications=False)))
+with AppFixture(dict(use_system_font=False, font="Monospace", font_size=12, appearance="dark",
+                     show_sidebar=False, desktop_notifications=False), prefix="gmux-terminal-input-",
+                shell_script='#!/bin/sh\nexec /bin/bash --noprofile --rcfile "$(dirname "$0")/bashrc" -i\n',
+                env=dict(GTK_A11Y="atspi", GTK_IM_MODULE="simple")) as fixture:
+    temp, env, rpc = fixture.path, fixture.env, fixture.rpc
+    (temp / "bashrc").write_text("PS1=$'\\e[48;2;30;90;180mGMUX_INPUT> \\e[0m'\nPROMPT_COMMAND=''\nstty -echo\n")
     # A private URI scheme records literal argv. No browser or shell handles targets.
     data_home = temp / "data"
     applications = data_home / "applications"
@@ -67,10 +57,8 @@ with tempfile.TemporaryDirectory(prefix="gmux-terminal-input-") as directory:
     compose.parent.mkdir(parents=True)
     compose.write_text('<F12> <e> : "é" U00E9\n')
     (compose.parent / "settings.ini").write_text("[Settings]\ngtk-enable-animations=false\n")
-    env = dict(os.environ, GTK_A11Y="atspi", SHELL=str(shell),
-               GTK_IM_MODULE="simple",
-               GMUX_SOCKET=str(temp / "socket"), XDG_CONFIG_HOME=str(temp / "config"), XDG_DATA_HOME=str(data_home))
-    app = daemon = None
+    env["XDG_DATA_HOME"] = str(data_home)
+    app = None
     pane = None
     observed_keys = None
     observed_layouts = None
@@ -85,13 +73,10 @@ with tempfile.TemporaryDirectory(prefix="gmux-terminal-input-") as directory:
             observed_keys.append((request["name"], request["action"], request["unshifted"],
                                   request["mods"], request["text"]))
 
-    def rpc(method, **params):
-        return shared_rpc(env["GMUX_SOCKET"], method, check=True, **params)
-
     with (artifacts / "terminal-input-smoke.log").open("w") as log, WaylandInput() as native, \
             DelayedViewport(env["GMUX_SOCKET"], temp / "frontend", observe_request=observe_request) as proxy, AccessibilityFixture():
         try:
-            daemon = subprocess.Popen([str(cargo_binary("gmux")), "serve"], env=env, stdout=log, stderr=log)
+            fixture.start(cargo_binary("gmux"), "serve", stdout=log, stderr=log)
             wait_for(lambda: rpc("status"))
             app = subprocess.Popen([str(cargo_binary("gmux-gtk"))],
                 env=dict(env, GMUX_SOCKET=proxy.proxy_path), stdout=log, stderr=log)
@@ -205,8 +190,8 @@ done.touch()
             geometry = appearance()
             sx, sy, _, sb = wait_for(lambda: native.frame(timeout=.1, fresh=False).color_bounds((33, 122, 77)))
             native.move(sx + geometry["cell_width"] * .5, (sy + sb) / 2)
-            native.call(REMOTE, native.remote, REMOTE + ".Session", "NotifyPointerButton", "(ib)", (273, True))
-            native.call(REMOTE, native.remote, REMOTE + ".Session", "NotifyPointerButton", "(ib)", (273, False))
+            native.button(True, 273)
+            native.button(False, 273)
             item = wait_for(lambda: next((obj for obj in descendants(Atspi.get_desktop(0))
                 if obj.get_process_id() == app.pid and obj.get_name() == "Copy Command Output"), None))
             Atspi.Action.do_action(item.get_action_iface(), 0)
@@ -258,8 +243,8 @@ done.touch()
             wait_for(lambda: native.clipboard_text() == clipboard_text)
             # Paste primary through the terminal's middle-button action while
             # the raw input probe records exactly what GTK delivers.
-            native.call(REMOTE, native.remote, REMOTE + ".Session", "NotifyPointerButton", "(ib)", (274, True))
-            native.call(REMOTE, native.remote, REMOTE + ".Session", "NotifyPointerButton", "(ib)", (274, False))
+            native.button(True, 274)
+            native.button(False, 274)
             wait_for(lambda: primary_text.encode() in appearance_events.read_bytes(), context=GLib.MainContext.default())
             assert native.clipboard_text() == clipboard_text
             def paste_control(name):
@@ -272,7 +257,7 @@ done.touch()
             wait_for(lambda: native.clipboard_text() == "MENU_UNSAFE\n")
             for button in (274, 273):
                 for pressed in (True, False):
-                    native.call(REMOTE, native.remote, REMOTE + ".Session", "NotifyPointerButton", "(ib)", (button, pressed))
+                    native.button(pressed, button)
                 if button == 273:
                     item = wait_for(lambda: paste_control("Paste"))
                     Atspi.Action.do_action(item.get_action_iface(), 0)
@@ -390,8 +375,8 @@ done.touch()
             # The contextual copy uses the OSC target, including a wide continuation.
             native.key(Gdk.KEY_Control_L, True)
             wait_for(lambda: underline(True))
-            native.call(REMOTE, native.remote, REMOTE + ".Session", "NotifyPointerButton", "(ib)", (273, True))
-            native.call(REMOTE, native.remote, REMOTE + ".Session", "NotifyPointerButton", "(ib)", (273, False))
+            native.button(True, 273)
+            native.button(False, 273)
             item = wait_for(lambda: next((obj for obj in descendants(Atspi.get_desktop(0))
                 if obj.get_process_id() == app.pid and obj.get_name() == "Copy Link Address"), None))
             wait_for(lambda: underline(False))
@@ -1052,8 +1037,7 @@ finally:
             native.key(Gdk.KEY_Control_L, True)
             for button in (275, 276):  # BTN_SIDE, BTN_EXTRA
                 for pressed in (True, False):
-                    native.call(REMOTE, native.remote, REMOTE + ".Session",
-                                "NotifyPointerButton", "(ib)", (button, pressed))
+                    native.button(pressed, button)
             native.key(Gdk.KEY_Control_L, False)
             for axis in (1, 0):
                 for step in (-1, 1):
@@ -1071,9 +1055,6 @@ finally:
             assert reported == before + expected + b"x", reported
             # Every press needs its release, including when the pointer moves
             # with a side button held or a second button joins the first.
-            def pointer_button(button, pressed):
-                native.call(REMOTE, native.remote, REMOTE + ".Session",
-                            "NotifyPointerButton", "(ib)", (button, pressed))
             def events_until_x(message="The program did not receive x"):
                 """Type x and return everything reported since the last check."""
                 start = len(reported)
@@ -1081,22 +1062,22 @@ finally:
                 native.key(Gdk.KEY_x, False)
                 wait_for(lambda: mouse_result.read_bytes()[start:].endswith(b"x"), message=message)
                 return mouse_result.read_bytes()[start:]
-            pointer_button(275, True)
+            native.button(True, 275)
             move_cell(3, 0)
-            pointer_button(275, False)
+            native.button(False, 275)
             for button, pressed in ((272, True), (273, True), (273, False), (272, False)):
-                pointer_button(button, pressed)
+                native.button(pressed, button)
             events = events_until_x()
             reported += events
             assert events == (b"\x1b[<128;2;1M\x1b[<128;4;1m\x1b[<0;4;1M\x1b[<2;4;1M"
                               b"\x1b[<2;4;1m\x1b[<0;4;1mx"), events
             # A side button released outside the pane never reaches it.
-            pointer_button(275, True)
+            native.button(True, 275)
             wait_for(lambda: mouse_result.read_bytes()[len(reported):].endswith(b"M"))
             native.move(left + cw * 3.5, top - 100)  # header bar
             wait_for(lambda: mouse_result.read_bytes()[len(reported):].endswith(b"m"),
                      message="Leaving the pane kept a side button held")
-            pointer_button(275, False)
+            native.button(False, 275)
             move_cell(3, 0)
             events = events_until_x()
             reported += events
@@ -1117,10 +1098,10 @@ finally:
             # Outside the pane, a held button survives the release of another.
             # The main menu takes the pointer and its physical release.
             native.button(True)
-            pointer_button(273, True)
+            native.button(True, 273)
             for y in (top - 20, top - 100):  # header bar, outside the window
                 native.move(left + cw * 3.5, y)
-            pointer_button(273, False)
+            native.button(False, 273)
             for y in (top - 20, top - 100):
                 native.move(left + cw * 3.5, y)
             wait_for(lambda: mouse_result.read_bytes()[len(reported):].endswith(b"m"))
@@ -1186,8 +1167,8 @@ finally:
                   lambda: button(False), lambda: finger(0, 3, False)),
                  b"\x1b[<0;4;1M\x1b[<0;4;1m"),
                 ((lambda: finger(0, 3, True), lambda: move_cell(4, 0),
-                  lambda: native.key(Gdk.KEY_Shift_L, True), lambda: pointer_button(273, True),
-                  lambda: pointer_button(273, False), lambda: native.key(Gdk.KEY_Shift_L, False),
+                  lambda: native.key(Gdk.KEY_Shift_L, True), lambda: native.button(True, 273),
+                  lambda: native.button(False, 273), lambda: native.key(Gdk.KEY_Shift_L, False),
                   lambda: finger(0, 3, False)),
                  b"\x1b[<0;4;1M\x1b[<0;4;1m"),
                 # A release outside the pane keeps its modifiers.
@@ -1206,8 +1187,8 @@ finally:
             # The menu cannot take the pointer from a button that is still held.
             native.button(True)
             native.key(Gdk.KEY_Shift_L, True)
-            pointer_button(273, True)
-            pointer_button(273, False)
+            native.button(True, 273)
+            native.button(False, 273)
             native.key(Gdk.KEY_Shift_L, False)
             native.button(False)
             events = events_until_x("Shift and secondary click with a held button blocked input")
@@ -1745,9 +1726,4 @@ finally:
                 rpc("screenshot", path=str(artifacts / "terminal-input-failed.png"))
             raise
         finally:
-            if app is not None and app.poll() is None:
-                app.terminate()
-                app.wait(timeout=8)
-            stop_daemon(env["GMUX_SOCKET"])
-            if daemon is not None:
-                daemon.wait(timeout=8)
+            stop_process(app)

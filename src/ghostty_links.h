@@ -1,5 +1,5 @@
 // Private sparse viewport snapshots. Targets are interned, never stored in cells.
-// Bounds match gmux-client::hyperlinks; overflow discards the whole map.
+// Bounds match gmux_protocol::hyperlinks; overflow discards the whole map.
 #define LINK_URI_MAX GMUX_LINK_MAX_URI_BYTES
 #define LINK_BYTES_MAX GMUX_LINK_MAX_TARGET_BYTES
 #define LINK_SPANS_MAX GMUX_LINK_MAX_SPANS

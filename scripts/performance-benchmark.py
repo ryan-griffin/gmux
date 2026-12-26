@@ -6,6 +6,7 @@ Run python3 scripts/performance-benchmark.py --binary target/release/gmux-gtk
 with XWayland disabled, a private PipeWire server, settings, sockets, and shells.
 """
 import argparse
+from functools import partial
 import hashlib
 import json
 import math
@@ -20,7 +21,7 @@ import tempfile
 import time
 
 from daemon_test_support import stop_daemon
-from test_support import rpc as socket_rpc, create_tab_when_connected
+from test_support import cpu_model, rpc as socket_rpc, create_tab_when_connected, wait_for as shared_wait_for
 from wayland_test_support import ensure_wayland_session, WaylandInput
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -46,16 +47,7 @@ args.output.parent.mkdir(parents=True, exist_ok=True)
 clock_ticks = os.sysconf("SC_CLK_TCK")
 
 
-def wait_for(predicate, timeout=12):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            if value := predicate():
-                return value
-        except (OSError, ValueError, KeyError):
-            pass
-        time.sleep(0.025)
-    raise AssertionError("Benchmark did not reach the expected state")
+wait_for = partial(shared_wait_for, exceptions=(OSError, ValueError, KeyError))
 
 
 def process_sample(pid):
@@ -187,7 +179,7 @@ try:
             report = dict(binary=str(args.binary), date=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                 binary_sha256=hashlib.sha256(args.binary.read_bytes()).hexdigest(),
                 daemon_sha256=hashlib.sha256(args.binary.with_name("gmux").read_bytes()).hexdigest(),
-                cpu_model=next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines() if line.startswith("model name")),
+                cpu_model=cpu_model(),
                 kernel=platform.release(), gtk=subprocess.check_output(["pkg-config", "--modversion", "gtk4"], text=True).strip(),
                 renderer=renderer, gtk_debug=env.get("GDK_DEBUG", ""),
                 compositor=subprocess.check_output(["mutter", "--version"], text=True, stderr=subprocess.STDOUT).strip(),

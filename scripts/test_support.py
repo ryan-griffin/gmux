@@ -4,6 +4,7 @@ import json
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import platform
 import socket
 import subprocess
 import tempfile
@@ -105,6 +106,32 @@ def descendants(element):
         child = element.get_child_at_index(index)
         if child:
             yield from descendants(child)
+
+
+def showing_objects(pid):
+    """Return a process's accessible objects that are visible on screen."""
+    from gi.repository import Atspi
+    return [obj for obj in descendants(Atspi.get_desktop(0))
+            if obj.get_process_id() == pid and obj.get_state_set().contains(Atspi.StateType.SHOWING)]
+
+
+def cpu_model():
+    return next((line.partition(":")[2].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
+                 if line.startswith("model name")), platform.machine())
+
+
+def process_status(pid):
+    return dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines())
+
+
+def memory_kib(pid):
+    status = process_status(pid)
+    return {name: int(status[name].split()[0]) for name in ("VmRSS", "VmHWM")}
+
+
+def cpu_ticks(pid):
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return int(fields[11]) + int(fields[12])
 
 
 def stop_process(process):
@@ -243,7 +270,6 @@ class DelayedViewport:
                 self._reply_prefix.clear()
 
     def __enter__(self):
-        import socket
         Path(self.proxy_path).symlink_to(self.socket_path)
         Path(self.socket_path + ".ui").symlink_to(self.proxy_path + ".ui")
         listener = socket.socket(socket.AF_UNIX)
@@ -306,7 +332,6 @@ class DelayedViewport:
         self.forwarding.set()
 
     def __exit__(self, *_):
-        import socket
         self.closed.set()
         self.forwarding.set()
         for connection in self.sockets:

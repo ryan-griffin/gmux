@@ -4,22 +4,14 @@
 Run python3 scripts/notifications-smoke-test.py.
 Uses private settings, sockets, and shells.
 """
-import json
 from functools import partial
-from test_support import (create_tab_when_connected, rpc as shared_rpc,
-                          wait_for as shared_wait_for)
-import os
+from test_support import AppFixture, create_tab_when_connected, stop_process, wait_for as shared_wait_for
 from pathlib import Path
 from cargo_test_support import cargo_binary
-from stream_test_support import PROTOCOL_VERSION
-import socket
-import struct
-import subprocess
-import tempfile
+from stream_test_support import Client
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from daemon_test_support import stop_daemon
 from wayland_test_support import ensure_wayland_session, wait_for as wait_desktop
 from gi.repository import Gio, GLib
 
@@ -54,32 +46,21 @@ artifacts.mkdir(exist_ok=True)
 wait_for = partial(shared_wait_for, exceptions=(OSError, ValueError, KeyError))
 
 
-with tempfile.TemporaryDirectory(prefix="gmux-notifications-") as directory:
-    temp = Path(directory)
-    config = temp / "config/gmux"
-    config.mkdir(parents=True)
-    (config / "clients/gtk").mkdir(parents=True, exist_ok=True)
-    (config / "clients/gtk/settings.json").write_text(json.dumps(dict(local_daemon_enabled=True, desktop_notifications=True)))
-    shell = temp / "shell"
-    shell.write_text("#!/bin/sh\nexport PS1=''\nstty -echo\nexec /bin/bash --noprofile --norc -i\n")
-    shell.chmod(0o700)
-    env = dict(os.environ, XDG_CONFIG_HOME=str(temp / "config"), GMUX_SOCKET=str(temp / "socket"),
-               SHELL=str(shell), GTK_A11Y="none", GNOTIFICATION_BACKEND="gtk")
+with AppFixture(dict(desktop_notifications=True), prefix="gmux-notifications-",
+                env=dict(GTK_A11Y="none", GNOTIFICATION_BACKEND="gtk")) as fixture:
+    temp, env, rpc = fixture.path, fixture.env, fixture.rpc
     app = None
     stream = None
     with (artifacts / "notifications-smoke.log").open("w") as log:
-        def rpc(method, **params):
-            return shared_rpc(env["GMUX_SOCKET"], method, check=True, **params)
-
         def tab(identifier):
             return next(tab for tab in rpc("list")["tabs"] if tab["id"] == identifier)
 
         def start():
             global app
-            app = subprocess.Popen([str(cargo_binary("gmux-gtk"))], env=env, stdout=log, stderr=log)
+            app = fixture.start(cargo_binary("gmux-gtk"), stdout=log, stderr=log)
             wait_for(lambda: rpc("status")["local_clients"])
             wait_for(lambda: rpc("renderer-info")["gtk"])
-            expected = {tab["id"] for tab in shared_rpc(env["GMUX_SOCKET"], "list", client=False)["tabs"]}
+            expected = {tab["id"] for tab in rpc("list", client=False)["tabs"]}
             wait_for(lambda: expected <= {tab["id"] for tab in rpc("list")["tabs"] if tab["connected"]})
 
         def detach():
@@ -94,32 +75,8 @@ with tempfile.TemporaryDirectory(prefix="gmux-notifications-") as directory:
 
         def attach_stream():
             global stream
-            stream = socket.socket(socket.AF_UNIX)
-            stream.settimeout(6)
-            stream.connect(env["GMUX_SOCKET"] + ".stream")
-            command("attach", version=PROTOCOL_VERSION, daemon=rpc("_hello")["daemon"])
-
-        def command(method, **params):
-            stream.sendall((json.dumps(dict(method=method, **params)) + "\n").encode())
-
-        def exact(size):
-            result = bytearray()
-            while len(result) < size:
-                part = stream.recv(size - len(result))
-                assert part
-                result.extend(part)
-            return result
-
-        def packet(pane):
-            while True:
-                size, = struct.unpack("<I", exact(4))
-                body = exact(size)
-                header_size, kind = struct.unpack("<II", body[:8])
-                if kind != 1:
-                    continue
-                header = json.loads(body[16:16 + header_size])
-                if header["meta"]["id"] == pane:
-                    return header
+            stream = Client(fixture, background["pane"], subscribe=False, graphics=False)
+            return stream.until(lambda h: h["event_type"] == "pane" and h["meta"]["id"] == stream.pane)
 
         try:
             start()
@@ -165,16 +122,15 @@ with tempfile.TemporaryDirectory(prefix="gmux-notifications-") as directory:
             queued = background["pane"]
             for index in range(100):
                 rpc("notify", pane=queued, title=f"Job {index}", message=f"cli-{index}")
-            attach_stream()
-            header = packet(queued)
+            header = attach_stream()
             assert header["notifications"] == [dict(title=f"Job {i}", body=f"cli-{i}") for i in range(36, 100)], header
             sequence = header["meta"]["unread_sequence"]
             rpc("notify", pane=queued, message="NEWER_ALERT")
-            command("mark-read", pane=queued, through=sequence)
+            stream.send("mark-read", through=sequence)
             newer = wait_for(lambda: (value := rpc("_metadata", pane=queued)["meta"]["unread_sequence"]) > sequence and value)
             time.sleep(0.1)
             assert rpc("_metadata", pane=queued)["meta"]["unread_sequence"] == newer, "A stale acknowledgement must preserve a new alert"
-            command("mark-read", pane=queued, through=newer)
+            stream.send("mark-read", through=newer)
             wait_for(lambda: rpc("_metadata", pane=queued)["meta"]["unread_sequence"] == 0)
             stream.close()
             stream = None
@@ -183,8 +139,7 @@ with tempfile.TemporaryDirectory(prefix="gmux-notifications-") as directory:
             previous = newer
             send(queued, "for i in $(seq 0 99); do printf '\\033]777;notify;Build;osc-%s\\007' \"$i\"; done")
             wait_for(lambda: rpc("_metadata", pane=queued)["meta"]["unread_sequence"] >= previous + 100)
-            attach_stream()
-            header = packet(queued)
+            header = attach_stream()
             assert header["notifications"] == [dict(title="Build", body=f"osc-{i}") for i in range(36, 100)], header
             stream.close()
             stream = None
@@ -196,7 +151,5 @@ with tempfile.TemporaryDirectory(prefix="gmux-notifications-") as directory:
         finally:
             if stream:
                 stream.close()
-            if app and app.poll() is None:
-                app.terminate()
-                app.wait(timeout=8)
-            stop_daemon(env["GMUX_SOCKET"])
+            # Stop the app first, or it could start another daemon.
+            stop_process(app)

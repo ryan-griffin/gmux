@@ -5,9 +5,8 @@ import fcntl
 import json
 from pathlib import Path
 from cargo_test_support import cargo_binary
-from stream_test_support import PROTOCOL_VERSION, decode_cells
+from stream_test_support import Client
 import runpy
-import socket
 import struct
 import subprocess
 
@@ -25,56 +24,14 @@ colored_output = ("\\033[31;44mINDEX\\033[38;5;201;48;5;22mEXTENDED\\033[0m\\n"
                   "\\033[0mPLAIN_OUTPUT\\n")
 
 
-class History:
+class History(Client):
     def __init__(self, fixture, pane):
-        self.fixture, self.pane = fixture, pane
-        self.frame, self.cells = None, {}
-        self.socket = socket.socket(socket.AF_UNIX)
-        self.socket.settimeout(8)
-        self.socket.connect(str(fixture.path / "socket.stream"))
-        self.send("attach", version=PROTOCOL_VERSION, daemon=fixture.rpc("_hello")["daemon"])
-        self.send("subscribe", panes=[pane])
-
-    def send(self, method, **params):
-        self.socket.sendall((json.dumps(dict(method=method, pane=self.pane, **params)) + "\n").encode())
-
-    def exact(self, size):
-        result = bytearray()
-        while len(result) < size:
-            part = self.socket.recv(size - len(result))
-            assert part, "Stream disconnected"
-            result.extend(part)
-        return result
+        super().__init__(fixture, pane, graphics=False)
+        self.fixture = fixture
 
     def packet(self, predicate):
-        while True:
-            size, = struct.unpack("<I", self.exact(4))
-            assert size <= 64 * 1024 * 1024
-            body = self.exact(size)
-            header_size, kind = struct.unpack("<II", body[:8])
-            if kind != 1:
-                continue
-            header = json.loads(body[16:16 + header_size])
-            if header["meta"]["id"] == self.pane and header["frame"] is not None:
-                frame = header["frame"]
-                cells = decode_cells(body[16 + header_size:])
-                assert len(cells) == (len(header["rows"]) + len((header.get("cache") or {}).get("row_flags", []))) * frame["cols"]
-                if self.frame is None or (frame["cols"], frame["rows"]) != (self.frame["cols"], self.frame["rows"]):
-                    self.cells = {}
-                shift = header.get("row_shift", 0)
-                if shift:
-                    self.cells = {(row, col): cell for (old_row, col), cell in self.cells.items()
-                                  if 0 <= (row := old_row - shift) < frame["rows"]}
-                self.frame = frame
-                for index, row in enumerate(header["rows"]):
-                    for col in range(frame["cols"]):
-                        start = index * frame["cols"] + col
-                        cell = cells[start]
-                        text = cell[0]
-                        fg, bg, flags = cell[1:4]
-                        self.cells[row, col] = (text, fg, bg, flags, cell[4], cell[5])
-            if header["meta"]["id"] == self.pane and predicate(header):
-                return header
+        return self.until(lambda header: header["event_type"] == "pane" and header["meta"]["id"] == self.pane
+                          and predicate(header))
 
     def rendition(self):
         self.packet(lambda header: header["frame"] is not None)
@@ -82,7 +39,7 @@ class History:
         for serial, row in enumerate(range(0, self.frame["scrollback"]["total"], self.frame["rows"]), 1):
             self.send("scroll-to", row=row, serial=serial)
             self.packet(lambda header: header["scroll_serial"] == serial)
-            for (y, x), cell in self.cells.items():
+            for (y, x), cell in self.cell_values.items():
                 if cell[0] and cell[3] & 64 == 0:
                     result[self.frame["scrollback"]["offset"] + y, x] = cell
         return [result[position] for position in sorted(result)]
@@ -92,9 +49,6 @@ class History:
         self.send("select", start=[0, 0], end=[frame["cols"] - 1, frame["scrollback"]["total"] - 1])
         self.packet(lambda header: header["selection"] is not None)
         return self.fixture.rpc("_copy", pane=self.pane)["text"]
-
-    def close(self):
-        self.socket.close()
 
 
 with AppFixture({"appearance": "dark"}, prefix="gmux-scrollback-") as fixture, (artifacts / "scrollback-smoke.log").open("w") as log:
@@ -349,8 +303,8 @@ with AppFixture({"appearance": "dark"}, prefix="gmux-scrollback-") as fixture, (
         assert (frame["cols"], frame["rows"], frame["cursor_style"], frame["cursor_blink"]) == (42, 12, 1, 0), frame
         assert frame["cursor_visible"]
         assert header["meta"]["modes"] == [False, False, False]
-        assert probe.cells[1, 5][0:2] == ("P", bytes([12, 34, 56]))
-        assert probe.cells[7, 5][0] == "B"
+        assert probe.cell_values[1, 5][0:2] == ("P", bytes([12, 34, 56]))
+        assert probe.cell_values[7, 5][0] == "B"
         reply = fixture.rpc("links", pane=pane)
         assert reply["hyperlinks"]["targets"] == ["https://example.com/primary"], reply
         # Query both the new PTY and the terminal's in-band cell-size report.
@@ -368,10 +322,10 @@ with AppFixture({"appearance": "dark"}, prefix="gmux-scrollback-") as fixture, (
         assert r"\x1b[6;400000000;120000000t" in text, text
         # The old shell's alternate-screen entry saved its red pen and row 2.
         send(pane, r"printf '\0338RESET_CURSOR'")
-        probe.packet(lambda header: probe.cells.get((0, 0), ("",))[0] == "R")
-        assert probe.cells[0, 0][1] == bytes([255, 255, 255])
+        probe.packet(lambda header: probe.cell_values.get((0, 0), ("",))[0] == "R")
+        assert probe.cell_values[0, 0][1] == bytes([255, 255, 255])
         send(pane, r"printf '\033[?47h'")
-        probe.packet(lambda header: probe.cells.get((3, 8), ("",))[0] == "A")
+        probe.packet(lambda header: probe.cell_values.get((3, 8), ("",))[0] == "A")
         assert fixture.rpc("links", pane=pane)["hyperlinks"]["targets"] == ["https://example.com/alternate"]
         send(pane, r"printf '\033[?47l'")
         probe.close()

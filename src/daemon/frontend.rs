@@ -2260,6 +2260,51 @@ mod tests {
     use super::*;
     use std::net::Shutdown;
 
+    fn send(
+        daemon: &mut Daemon,
+        id: u64,
+        frontend: &mut Frontend,
+        pane: u64,
+        command: StreamCommand,
+    ) {
+        daemon
+            .input(id, frontend, StreamRequest::pane(pane, command))
+            .unwrap();
+    }
+
+    fn show<const N: usize>(panes: [u64; N]) -> StreamCommand {
+        StreamCommand::Subscribe {
+            window_visible: true,
+            panes: panes.into(),
+        }
+    }
+
+    fn git_subscribe<const N: usize>(panes: [u64; N]) -> StreamCommand {
+        StreamCommand::GitSubscribe {
+            panes: panes.into(),
+        }
+    }
+
+    fn update(daemon: &mut Daemon, frontend: &mut Frontend, force: bool) {
+        daemon
+            .update_frontend(frontend, force, &mut HashMap::new())
+            .unwrap();
+    }
+
+    fn update_one_pane(daemon: &mut Daemon) {
+        let mut budget = gmux_platform::work::Budget::new(Duration::from_secs(60), 1);
+        daemon.updates_budgeted(false, &mut budget);
+    }
+
+    fn reader(peer: UnixStream) -> std::io::BufReader<UnixStream> {
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        std::io::BufReader::new(peer)
+    }
+
+    fn read_pane(peer: &mut impl std::io::BufRead) -> gmux_protocol::transport::PaneUpdate {
+        Packet::read(peer).unwrap().into_pane().unwrap()
+    }
+
     #[test]
     fn sparse_frames_settle_and_keep_work_added_during_a_continuation() {
         let mut daemon = Daemon::empty_for_test();
@@ -2281,8 +2326,7 @@ mod tests {
         // slice must settle after two visits, without idle continuations.
         daemon.changed.insert(3);
         for _ in 0..2 {
-            let mut budget = gmux_platform::work::Budget::new(Duration::from_secs(60), 1);
-            daemon.updates_budgeted(false, &mut budget);
+            update_one_pane(&mut daemon);
         }
         assert!(daemon.next_update().is_none());
         assert!(daemon.frontends.values().all(|f| f.frame_panes.is_empty()));
@@ -2291,12 +2335,10 @@ mod tests {
         // next frame, even when another broadcast consumes shared dirty IDs.
         daemon.frontends.remove(&2);
         daemon.changed.extend([1, 2]);
-        let mut budget = gmux_platform::work::Budget::new(Duration::from_secs(60), 1);
-        daemon.updates_budgeted(false, &mut budget);
+        update_one_pane(&mut daemon);
         assert_eq!(daemon.frontends[&1].frame_panes, [2]);
         daemon.changed.insert(3);
-        let mut budget = gmux_platform::work::Budget::new(Duration::from_secs(60), 1);
-        daemon.updates_budgeted(false, &mut budget);
+        update_one_pane(&mut daemon);
         assert!(daemon.frontends[&1].panes[&3].terminal_changed);
         assert!(daemon.changed.is_empty());
         assert!(daemon.next_update().is_some());
@@ -2318,38 +2360,14 @@ mod tests {
         let (mut frontend, peer) = connection();
         frontend.attached = true;
         frontend.state_revision = Some(0);
-        daemon
-            .update_frontend(&mut frontend, true, &mut HashMap::new())
-            .unwrap();
-        daemon
-            .input(
-                1,
-                &mut frontend,
-                StreamRequest::pane(
-                    1,
-                    StreamCommand::GitSubscribe {
-                        panes: HashSet::from([1, 2]),
-                    },
-                ),
-            )
-            .unwrap();
+        update(&mut daemon, &mut frontend, true);
+        send(&mut daemon, 1, &mut frontend, 1, git_subscribe([1, 2]));
         let mut budget = gmux_platform::work::Budget::new(Duration::from_secs(60), 1);
         daemon
             .update_frontend_budgeted(&mut frontend, &mut HashMap::new(), &mut budget)
             .unwrap();
         assert_eq!(frontend.frame_panes, [2]);
-        daemon
-            .input(
-                1,
-                &mut frontend,
-                StreamRequest::pane(
-                    1,
-                    StreamCommand::GitSubscribe {
-                        panes: HashSet::from([1, 2, 3]),
-                    },
-                ),
-            )
-            .unwrap();
+        send(&mut daemon, 1, &mut frontend, 1, git_subscribe([1, 2, 3]));
         let mut budget = gmux_platform::work::Budget::new(Duration::from_secs(60), 1);
         daemon
             .update_frontend_budgeted(&mut frontend, &mut HashMap::new(), &mut budget)
@@ -2362,8 +2380,7 @@ mod tests {
         );
         daemon.updates(false);
         assert!(daemon.next_update().is_none());
-        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let mut peer = std::io::BufReader::new(peer);
+        let mut peer = reader(peer);
         let mut git_ids = Vec::new();
         while git_ids.len() < 3 {
             if let Packet::Git(meta) = Packet::read(&mut peer).unwrap() {
@@ -2373,18 +2390,7 @@ mod tests {
         assert_eq!(git_ids, [1, 2, 3]);
         // Repeating subscriptions must not dirty their pane metadata.
         let mut frontend = daemon.frontends.remove(&1).unwrap();
-        daemon
-            .input(
-                1,
-                &mut frontend,
-                StreamRequest::pane(
-                    1,
-                    StreamCommand::GitSubscribe {
-                        panes: HashSet::from([1, 2, 3]),
-                    },
-                ),
-            )
-            .unwrap();
+        send(&mut daemon, 1, &mut frontend, 1, git_subscribe([1, 2, 3]));
         assert!(frontend.panes.values().all(|pane| !pane.metadata_changed));
     }
 
@@ -2404,8 +2410,7 @@ mod tests {
             peers.push(peer);
         }
         for turn in 1..=6 {
-            let mut budget = gmux_platform::work::Budget::new(Duration::from_secs(60), 1);
-            daemon.updates_budgeted(false, &mut budget);
+            update_one_pane(&mut daemon);
             let serviced = daemon
                 .frontends
                 .values()
@@ -2479,58 +2484,35 @@ mod tests {
         for frontend in [&mut fast, &mut slow] {
             frontend.attached = true;
             frontend.state_revision = Some(0);
-            daemon
-                .input(
-                    1,
-                    frontend,
-                    StreamRequest::pane(
-                        1,
-                        StreamCommand::Subscribe {
-                            window_visible: true,
-                            panes: HashSet::from([1]),
-                        },
-                    ),
-                )
-                .unwrap();
+            send(&mut daemon, 1, frontend, 1, show([1]));
         }
         daemon.frontends = HashMap::from([(1, fast), (2, slow)]);
         daemon.updates(true);
         for peer in [&mut fast_peer, &mut slow_peer] {
-            assert!(
-                Packet::read(peer)
-                    .unwrap()
-                    .into_pane()
-                    .unwrap()
-                    .header
-                    .frame
-                    .is_some()
-            );
+            assert!(read_pane(peer).header.frame.is_some());
         }
         let mut slow = daemon.frontends.remove(&2).unwrap();
         slow.next_frame = Instant::now() + Duration::from_secs(60);
         slow.focused = true;
-        daemon
-            .input(
-                2,
-                &mut slow,
-                StreamRequest::pane(1, StreamCommand::ScrollTo { row: 0, serial: 7 }),
-            )
-            .unwrap();
-        daemon
-            .input(
-                2,
-                &mut slow,
-                StreamRequest::pane(
-                    1,
-                    StreamCommand::Select {
-                        start: (0, 0),
-                        end: (4, 0),
-                        mode: Default::default(),
-                        serial: 9,
-                    },
-                ),
-            )
-            .unwrap();
+        send(
+            &mut daemon,
+            2,
+            &mut slow,
+            1,
+            StreamCommand::ScrollTo { row: 0, serial: 7 },
+        );
+        send(
+            &mut daemon,
+            2,
+            &mut slow,
+            1,
+            StreamCommand::Select {
+                start: (0, 0),
+                end: (4, 0),
+                mode: Default::default(),
+                serial: 9,
+            },
+        );
         daemon.frontends.insert(2, slow);
         daemon.frontends.get_mut(&1).unwrap().next_frame = Instant::now();
         daemon.changed.insert(1);
@@ -2538,11 +2520,7 @@ mod tests {
         daemon.errors.insert(1, "pending error".into());
         daemon.queue_notifications(1, [Notification::new("Job", "paced-alert")]);
         daemon.updates(false);
-        let fast = Packet::read(&mut fast_peer)
-            .unwrap()
-            .into_pane()
-            .unwrap()
-            .header;
+        let fast = read_pane(&mut fast_peer).header;
         assert_eq!(fast.scroll_serial, 0);
         assert_eq!(fast.selection_serial, 0);
         assert!(fast.selection.is_none());
@@ -2556,11 +2534,7 @@ mod tests {
         daemon.updates(false);
         daemon.frontends.get_mut(&2).unwrap().next_frame = Instant::now();
         daemon.updates(false);
-        let slow = Packet::read(&mut slow_peer)
-            .unwrap()
-            .into_pane()
-            .unwrap()
-            .header;
+        let slow = read_pane(&mut slow_peer).header;
         assert_eq!(slow.scroll_serial, 7);
         assert_eq!(slow.selection_serial, 9);
         assert!(slow.selection.is_some());
@@ -2577,37 +2551,11 @@ mod tests {
             frontend.attached = true;
             frontend.state_revision = Some(0);
             if id != 3 {
-                daemon
-                    .input(
-                        id,
-                        &mut frontend,
-                        StreamRequest::pane(
-                            1,
-                            StreamCommand::Subscribe {
-                                window_visible: true,
-                                panes: HashSet::from([1]),
-                            },
-                        ),
-                    )
-                    .unwrap();
+                send(&mut daemon, id, &mut frontend, 1, show([1]));
             }
-            daemon
-                .update_frontend(&mut frontend, true, &mut HashMap::new())
-                .unwrap();
+            update(&mut daemon, &mut frontend, true);
             if id == 2 {
-                daemon
-                    .input(
-                        id,
-                        &mut frontend,
-                        StreamRequest::pane(
-                            1,
-                            StreamCommand::Subscribe {
-                                window_visible: true,
-                                panes: HashSet::new(),
-                            },
-                        ),
-                    )
-                    .unwrap();
+                send(&mut daemon, id, &mut frontend, 1, show([]));
                 assert!(frontend.view(1).is_some());
                 assert_eq!(frontend.retained_screens(), 0);
             } else if id == 3 {
@@ -2616,31 +2564,17 @@ mod tests {
             } else {
                 assert!(frontend.retained_screens() > 0);
             }
-            daemon
-                .input(
-                    id,
-                    &mut frontend,
-                    StreamRequest::pane(
-                        1,
-                        StreamCommand::GitSubscribe {
-                            panes: HashSet::from([1]),
-                        },
-                    ),
-                )
-                .unwrap();
-            daemon
-                .input(
-                    id,
-                    &mut frontend,
-                    StreamRequest::pane(
-                        1,
-                        StreamCommand::PasteBegin {
-                            size: 100,
-                            options: Default::default(),
-                        },
-                    ),
-                )
-                .unwrap();
+            send(&mut daemon, id, &mut frontend, 1, git_subscribe([1]));
+            send(
+                &mut daemon,
+                id,
+                &mut frontend,
+                1,
+                StreamCommand::PasteBegin {
+                    size: 100,
+                    options: Default::default(),
+                },
+            );
             frontend.pane_error(1, "held".into()).unwrap();
             daemon.frontends.insert(id, frontend);
             peers.push(peer);
@@ -2670,19 +2604,7 @@ mod tests {
         assert!(daemon.next_update().is_none());
         // A stale queued subscription cannot recreate a closed pane owner.
         let mut frontend = daemon.frontends.remove(&1).unwrap();
-        daemon
-            .input(
-                1,
-                &mut frontend,
-                StreamRequest::pane(
-                    1,
-                    StreamCommand::Subscribe {
-                        window_visible: true,
-                        panes: HashSet::from([1]),
-                    },
-                ),
-            )
-            .unwrap();
+        send(&mut daemon, 1, &mut frontend, 1, show([1]));
         assert!(frontend.panes.is_empty());
     }
 
@@ -2784,8 +2706,7 @@ mod tests {
         let mut daemon = Daemon::empty_for_test();
         daemon.sessions.insert(1, session(1));
         let (mut frontend, peer) = client((80, 24, 8, 16, 640, 384));
-        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let mut peer = std::io::BufReader::new(peer);
+        let mut peer = reader(peer);
         for (output, alternate) in [
             ("primary", false),
             ("\x1b[?1049h", true),
@@ -2798,10 +2719,8 @@ mod tests {
         ] {
             let (changed, _) = daemon.sessions.get_mut(&1).unwrap().feed(output.as_bytes());
             frontend.panes.get_mut(&1).unwrap().terminal_changed = changed;
-            daemon
-                .update_frontend(&mut frontend, false, &mut HashMap::new())
-                .unwrap();
-            let pane = Packet::read(&mut peer).unwrap().into_pane().unwrap();
+            update(&mut daemon, &mut frontend, false);
+            let pane = read_pane(&mut peer);
             assert_eq!(pane.header.meta.modes[2], alternate, "{output:?}");
         }
     }
@@ -2813,31 +2732,19 @@ mod tests {
         session.feed(b"one two one two");
         daemon.sessions.insert(1, session);
         let (mut frontend, peer) = client((80, 24, 8, 16, 640, 384));
-        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut peer = std::io::BufReader::new(peer);
+        let mut peer = reader(peer);
         for (query, start) in [("one", 0), ("two", 4)] {
-            daemon
-                .input(
-                    1,
-                    &mut frontend,
-                    StreamRequest::pane(
-                        1,
-                        StreamCommand::Find {
-                            query: query.into(),
-                        },
-                    ),
-                )
-                .unwrap();
-            daemon
-                .update_frontend(&mut frontend, false, &mut HashMap::new())
-                .unwrap();
-            let state = Packet::read(&mut peer)
-                .unwrap()
-                .into_pane()
-                .unwrap()
-                .header
-                .find
-                .unwrap();
+            send(
+                &mut daemon,
+                1,
+                &mut frontend,
+                1,
+                StreamCommand::Find {
+                    query: query.into(),
+                },
+            );
+            update(&mut daemon, &mut frontend, false);
+            let state = read_pane(&mut peer).header.find.unwrap();
             assert_eq!(state.total, 2);
             assert_eq!(
                 state.highlights,
@@ -2854,28 +2761,17 @@ mod tests {
         session.feed(b"zero\r\nfirst\r\nsecond\r\nthird\r\n         abc");
         daemon.sessions.insert(1, session);
         let (mut frontend, peer) = client((10, 4, 8, 16, 80, 64));
-        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let mut peer = std::io::BufReader::new(peer);
+        let mut peer = reader(peer);
         for command in [
             StreamCommand::ScrollTo { row: 1, serial: 1 },
             StreamCommand::Find {
                 query: "abc".into(),
             },
         ] {
-            daemon
-                .input(1, &mut frontend, StreamRequest::pane(1, command))
-                .unwrap();
+            send(&mut daemon, 1, &mut frontend, 1, command);
         }
-        daemon
-            .update_frontend(&mut frontend, false, &mut HashMap::new())
-            .unwrap();
-        let first = Packet::read(&mut peer)
-            .unwrap()
-            .into_pane()
-            .unwrap()
-            .header
-            .find
-            .unwrap();
+        update(&mut daemon, &mut frontend, false);
+        let first = read_pane(&mut peer).header.find.unwrap();
         assert_eq!(first.highlights, [(39, 40, 2)]);
         assert_eq!(first.total, 1);
         assert!(!first.pending);
@@ -2889,10 +2785,8 @@ mod tests {
             .unwrap()
             .feed(b"\x1b[4;1Hzzabc\x1b[4;3H");
         frontend.panes.get_mut(&1).unwrap().terminal_changed = true;
-        daemon
-            .update_frontend(&mut frontend, false, &mut HashMap::new())
-            .unwrap();
-        let header = Packet::read(&mut peer).unwrap().into_pane().unwrap().header;
+        update(&mut daemon, &mut frontend, false);
+        let header = read_pane(&mut peer).header;
         assert!(header.frame.is_none());
         assert!(header.rows.is_empty());
         let second = header.find.unwrap();
@@ -2910,17 +2804,15 @@ mod tests {
         session.feed(&vec![b'a'; 16000]);
         daemon.sessions.insert(1, session);
         let (mut frontend, _peer) = client((80, 24, 8, 16, 640, 384));
-        daemon
-            .input(
-                1,
-                &mut frontend,
-                StreamRequest::pane(1, StreamCommand::Find { query: "a".into() }),
-            )
-            .unwrap();
+        send(
+            &mut daemon,
+            1,
+            &mut frontend,
+            1,
+            StreamCommand::Find { query: "a".into() },
+        );
         for _ in 0..10 {
-            daemon
-                .update_frontend(&mut frontend, false, &mut HashMap::new())
-                .unwrap();
+            update(&mut daemon, &mut frontend, false);
             if !frontend.panes[&1].find_pending() {
                 break;
             }
@@ -3370,8 +3262,7 @@ mod tests {
         let mut daemon = Daemon::empty_for_test();
         daemon.sessions.insert(1, session(1));
         let (mut frontend, peer) = connection();
-        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut peer = std::io::BufReader::new(peer);
+        let mut peer = reader(peer);
         let attach = StreamRequest::connection(StreamCommand::Attach {
             version: transport::VERSION,
             daemon: daemon.id,
@@ -3423,7 +3314,7 @@ mod tests {
         }
         let bytes = reader.join().unwrap();
         let mut frames = &bytes[backlog.len()..];
-        let update = Packet::read(&mut frames).unwrap().into_pane().unwrap();
+        let update = read_pane(&mut frames);
         assert_eq!(update.header.error.as_deref(), Some("rejected"));
         assert!(frames.is_empty());
     }
@@ -3435,8 +3326,7 @@ mod tests {
         session.feed("line\r\n".repeat(200).as_bytes());
         daemon.sessions.insert(1, session);
         let (mut frontend, peer) = connection();
-        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut peer = std::io::BufReader::new(peer);
+        let mut peer = reader(peer);
         frontend.attached = true;
         frontend.state_revision = Some(daemon.revision);
         frontend.panes.entry(1).or_default().set_visible(true);
@@ -3519,17 +3409,10 @@ mod tests {
     #[test]
     fn a_stalled_connection_is_backlogged_after_its_queue_empties() {
         let (mut frontend, _peer) = remote_connection();
-        let mut noise = 1u32;
+        let mut noise = crate::test_support::noise().map(|value| value as u8);
         while !frontend.socket.output_pending() {
             assert!(!frontend.backlogged());
-            let record: Vec<_> = (0..16 * 1024)
-                .map(|_| {
-                    noise ^= noise << 13;
-                    noise ^= noise >> 17;
-                    noise ^= noise << 5;
-                    noise as u8
-                })
-                .collect();
+            let record: Vec<_> = noise.by_ref().take(16 * 1024).collect();
             frontend.queue_encoded(&record).unwrap();
             frontend.flush().unwrap();
         }
@@ -3546,14 +3429,9 @@ mod tests {
         frontend.state_revision = Some(daemon.revision);
         frontend.panes.entry(1).or_default().set_visible(true);
         // Noise fills the socket buffers despite compression.
-        let mut noise = 1u32;
-        let pixels = (0..4 * 2048 * 1024)
-            .map(|_| {
-                noise ^= noise << 13;
-                noise ^= noise >> 17;
-                noise ^= noise << 5;
-                noise as u8
-            })
+        let pixels = crate::test_support::noise()
+            .map(|value| value as u8)
+            .take(4 * 2048 * 1024)
             .collect();
         let image = gmux_protocol::graphics::Image {
             key: 1,

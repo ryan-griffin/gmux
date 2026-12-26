@@ -338,20 +338,8 @@ impl Drop for IdWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::test_directory;
     use std::{sync::mpsc, time::Duration};
-
-    fn test_directory() -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "gmux-ids-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&path).unwrap();
-        path
-    }
 
     #[test]
     fn identity_and_reservation_initialize_atomically_and_keep_one_id_under_contention() {

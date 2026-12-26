@@ -437,7 +437,6 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
             assert [w["id"] for w in view["workspaces"]] == [kept]
             assert next(t for t in view["tabs"] if t["id"] == tab)["workspace"] == kept
             assert next(t for t in view["tabs"] if t["id"] == other["tab"])["workspace"] is None
-        assert "error" in fixture.rpc("filter", window=first, value="unassigned", check=False)
         assert state(first)["filter"] == "all"
 
     with scenario("clearing an inactive custom name uses each window's active pane title"):

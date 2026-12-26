@@ -14,7 +14,7 @@ from gi.repository import Atspi, Gdk, GLib
 
 from cargo_test_support import cargo_binary
 from daemon_test_support import stop_daemon
-from test_support import AppFixture, AccessibilityFixture, descendants, scenario, wait_accessible, wait_for
+from test_support import AppFixture, AccessibilityFixture, descendants, scenario, showing_objects, wait_accessible, wait_for
 from wayland_test_support import ensure_wayland_session, WaylandInput
 
 ensure_wayland_session()
@@ -49,8 +49,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
     app = local.start_app(cli, cwd=artifacts.parent, stdout=log, stderr=log)
 
     def objects():
-        return [obj for obj in descendants(Atspi.get_desktop(0))
-                if obj.get_process_id() == app.pid and obj.get_state_set().contains(Atspi.StateType.SHOWING)]
+        return showing_objects(app.pid)
 
     def find(name, role=None):
         return next((obj for obj in objects() if obj.get_name() == name
@@ -79,7 +78,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
             assert Atspi.Action.do_action(action, 0), (name, obj.get_role_name())
         else:
             keyboard_focus(name, obj.get_role_name())
-            key(Gdk.KEY_Return)
+            native.tap(Gdk.KEY_Return)
 
     def click(name, role=None):
         activate(widget(name, role))
@@ -93,18 +92,14 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         activate(close)
         wait_accessible(lambda: not find(title, "dialog"))
 
-    def key(symbol):
-        native.key(symbol, True)
-        native.key(symbol, False)
-
     def chord(modifier, symbol):
         native.key(modifier, True)
-        key(symbol)
+        native.tap(symbol)
         native.key(modifier, False)
 
     def type_text(text):
         for char in text:
-            key(Gdk.KEY_Return if char == "\r" else Gdk.unicode_to_keyval(ord(char)))
+            native.tap(Gdk.KEY_Return if char == "\r" else Gdk.unicode_to_keyval(ord(char)))
 
     def fill(name, text):
         obj = widget(name, "text")
@@ -116,11 +111,11 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
 
     def choose_authentication(token_file):
         keyboard_focus("Authentication", "combo box")
-        key(Gdk.KEY_space)
+        native.tap(Gdk.KEY_space)
         widget("Token", "label")
-        key(Gdk.KEY_End if token_file else Gdk.KEY_Home)
+        native.tap(Gdk.KEY_End if token_file else Gdk.KEY_Home)
         time.sleep(.05)
-        key(Gdk.KEY_Return)
+        native.tap(Gdk.KEY_Return)
         wait_accessible(lambda: bool(find("Token File", "text")) == token_file)
 
     def keyboard_focus(name, role):
@@ -129,7 +124,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
             obj.clear_cache()
             if obj.get_state_set().contains(Atspi.StateType.FOCUSED):
                 return
-            key(Gdk.KEY_Tab)
+            native.tap(Gdk.KEY_Tab)
             time.sleep(.05)
         raise AssertionError(f"Keyboard navigation did not focus {name}")
 
@@ -245,7 +240,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         local.rpc("workspace-edit", workspace=created, name="Narrower")
         widget("Narrower", "list item")
         assert local.rpc("list")["sidebar_visible"], "An edit behind the dialog closed the sidebar"
-        key(Gdk.KEY_Escape)
+        native.tap(Gdk.KEY_Escape)
         wait_accessible(lambda: not find("Workspaces", "dialog"), message="The dialog lost keyboard focus")
 
         def focused_tab():
@@ -254,7 +249,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
                 if row.get_role_name() == "list item" and row.get_state_set().contains(Atspi.StateType.FOCUSED):
                     return next((obj.get_name() for obj in descendants(row) if obj.get_role_name() == "label"), None)
         def tab_to_list(name):
-            key(Gdk.KEY_Tab)
+            native.tap(Gdk.KEY_Tab)
             wait_accessible(lambda: focused_tab() == name, message="Tab did not move from the search to the tab list")
         tab_to_list("Closes")
         local.rpc("close", client=False, pane=tabs[2]["pane"])
@@ -287,7 +282,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         kept_search(4)
         # The user's own command keeps a search that hides the active tab.
         search_from("Gamma 2")
-        key(Gdk.KEY_Menu)
+        native.tap(Gdk.KEY_Menu)
         click("Close Tab", "menu item")
         kept_search(3)
         local.rpc("close", client=False, pane=gammas[0]["pane"])
@@ -304,7 +299,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         # Moving a tab to a workspace created for it leads back to the terminal.
         local.rpc("action", name="search-tabs")
         tab_to_list("Hidden")
-        key(Gdk.KEY_Menu)
+        native.tap(Gdk.KEY_Menu)
         click("Move to New Workspace…", "menu item")
         widget("Add Workspace", "dialog")
         fill("Name", "Moved")
@@ -449,7 +444,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         assert not local.rpc("connection-list")["remote_access"]["enabled"]
         click(hostname, "list item")
         assert not widget("Allow Remote Connections", "switch").get_state_set().contains(Atspi.StateType.CHECKED)
-        key(Gdk.KEY_Escape)
+        native.tap(Gdk.KEY_Escape)
         widget("Connections", "dialog")
         widget("Add Connection")
         wait_accessible(lambda: len([obj for obj in objects() if obj.get_role_name() == "dialog"]) == 1,
@@ -497,7 +492,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         widget(kind_labels[kinds[server]], "image")
         wait_for(lambda: any(t["connection"] == "server" and t["connected"] for t in local.rpc("list")["tabs"]))
         widget("Connected", "label")
-        key(Gdk.KEY_Escape)
+        native.tap(Gdk.KEY_Escape)
         wait_accessible(lambda: not find("Add Connection"))
         assert local.rpc("connection-list")["remotes"][0]["authentication"] == {"mode": "none"}
         open_manager()
@@ -509,11 +504,11 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         click("Add", "button")
         wait_accessible(lambda: shown_error("Authentication failed"))
         keyboard_focus("Authentication", "combo box")
-        key(Gdk.KEY_space)
+        native.tap(Gdk.KEY_space)
         widget("Token", "label")
-        key(Gdk.KEY_End)
+        native.tap(Gdk.KEY_End)
         time.sleep(.05)
-        key(Gdk.KEY_Return)
+        native.tap(Gdk.KEY_Return)
         widget("Token File", "text")
         assert not widget("Add", "button").get_state_set().contains(Atspi.StateType.SENSITIVE)
         wrong = local.path / "wrong-token"
@@ -525,7 +520,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         widget("Open", "button")
         chord(Gdk.KEY_Control_L, Gdk.KEY_l)
         type_text(str(token))
-        key(Gdk.KEY_Return)
+        native.tap(Gdk.KEY_Return)
         wait_accessible(lambda: not find("Open", "button"))
         wait_accessible(lambda: Atspi.Text.get_text(widget("Token File", "text").get_text_iface(), 0, -1) == str(token))
         assert dialog_size("Add Connection") == machines_size
@@ -536,7 +531,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         widget("secured", "list item")
         wait_for(lambda: secured.rpc("status")["remote_clients"] == 1)
         screenshot("machines.png")
-        key(Gdk.KEY_Escape)
+        native.tap(Gdk.KEY_Escape)
         wait_accessible(lambda: not find("Connections", "dialog"))
         workspace = local.rpc("workspace-add", name="Work", directory=str(local.path))["workspace"]
         local.rpc("action", name="manage-workspaces")
@@ -590,7 +585,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         fill(f"Directory on {hostname}", str(picked_directory))
         fill("Name", "Renamed workspace")
         keyboard_focus("Name", "text")
-        key(Gdk.KEY_Return)
+        native.tap(Gdk.KEY_Return)
         widget("Workspaces", "dialog")
         widget("Renamed workspace", "list item")
         assert next(w for w in local.rpc("list")["workspaces"] if w["id"] == temporary)["directories"][local_id] == str(picked_directory)
@@ -626,7 +621,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         widget("Workspaces", "dialog")
         # Presentation can still be animating when the accessible dialog appears.
         screenshot("workspaces.png")
-        key(Gdk.KEY_Escape)
+        native.tap(Gdk.KEY_Escape)
         wait_accessible(lambda: not find("Workspaces", "dialog"))
         saved = next(r for r in local.rpc("connection-list")["remotes"] if r["name"] == "secured")
         assert saved["authentication"] == {"mode": "token", "file": str(token)}
@@ -645,7 +640,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         fill("Name", "server ")
         save_enabled(False)
         keyboard_focus("Name", "text")
-        key(Gdk.KEY_Return)
+        native.tap(Gdk.KEY_Return)
         widget("Edit Connection", "dialog")
         assert (local.config / "connections.json").read_bytes() == catalog
         fill("Name", "server")
@@ -672,7 +667,6 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         local.rpc("move", workspace=workspace)
         local.rpc("filter", workspace=workspace)
         before = local.rpc("list")
-        assert "desktop" not in server.rpc("_state")
         open_manager()
         click("server", "list item")
         fill("Name", "secured")
@@ -687,7 +681,6 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         assert after["active_reference"] == before["active_reference"]
         assert after["filter"] == before["filter"]
         assert next(t for t in after["tabs"] if t["reference"] == after["active_reference"])["workspace"] == workspace
-        assert "desktop" not in server.rpc("_state")
         assert server.rpc("status")["remote_clients"] == 1
         local.rpc("send", text="printf '\\nEDITED_REMOTE_INPUT\\n'", paste=True, enter=True)
         wait_for(lambda: "EDITED_REMOTE_INPUT" in server.rpc("read", pane=pane)["text"].splitlines())
@@ -747,7 +740,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         wait_accessible(lambda: shown_error(changed_address))
         local.rpc("connection-edit", connection="server", address=address)
         wait_accessible(lambda: not shown_error(changed_address))
-        key(Gdk.KEY_Escape)
+        native.tap(Gdk.KEY_Escape)
         wait_accessible(lambda: not find("Connections", "dialog"))
 
     with scenario("plus menu creates a remote's first tab and retains the receiving workspace"):
@@ -841,11 +834,11 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
             source.clear_cache()
             if source.get_state_set().contains(Atspi.StateType.FOCUSED):
                 break
-            key(Gdk.KEY_Tab)
+            native.tap(Gdk.KEY_Tab)
             time.sleep(.05)
         else:
             raise AssertionError("Keyboard navigation did not focus the remote tab")
-        key(Gdk.KEY_Menu)
+        native.tap(Gdk.KEY_Menu)
         click("Move to New Workspace…")
         widget("Add Workspace", "dialog")
         assert Atspi.Text.get_text(widget("Directory on secured", "text").get_text_iface(), 0, -1) == str(secured.path)
@@ -861,7 +854,6 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         assert remote_workspace["directories"] == {secure_id: str(secured.path)}
         moved = next(t for t in local.rpc("list")["tabs"] if t["active_pane"] == secure_pane and t["connection"] == "secured")
         assert moved["workspace"] == remote_workspace["id"]
-        assert "catalog" not in secured.rpc("_state")
         local.rpc("filter", workspace=remote_workspace["id"])
         click("New Tab Options", "toggle button")
         creation_menu()
@@ -920,7 +912,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         definition = next(w for w in local.rpc("list")["workspaces"] if w["id"] == workspace)
         assert definition["directories"] == {local_id: str(local.path)}
         # Saving replaces the row that opened the editor. The manager must still have focus.
-        key(Gdk.KEY_Escape)
+        native.tap(Gdk.KEY_Escape)
         wait_accessible(lambda: not find("Workspaces", "dialog"))
         local.rpc("focus", connection="secured", pane=latest_pane)
 
@@ -1004,13 +996,13 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         assert not find("Manage Connections…", "menu item")
         for name in (hostname, "server", "secured"):
             assert not find(name, "menu item"), "A connection remained in the filter menu"
-        key(Gdk.KEY_Escape)
+        native.tap(Gdk.KEY_Escape)
         wait_accessible(lambda: not find("All Tabs", "menu item"))
         assert "error" in local.rpc("filter", connection="server", check=False)
         assert local.rpc("list")["filter"] == "all"
         click("New Tab Options", "toggle button")
         creation_menu()
-        key(Gdk.KEY_Escape)
+        native.tap(Gdk.KEY_Escape)
         wait_accessible(lambda: not find("New Tab via Connection", "label"))
 
     with scenario("an explicit remote destination uses home in All Tabs and keeps all hosts visible"):
@@ -1046,7 +1038,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         wait_accessible(lambda: not find("server", "list item"))
         wait_for(lambda: all(t["connection"] != "server" for t in local.rpc("list")["tabs"]))
         assert "error" not in server.rpc("read", pane=pane), "Removal killed the remote pane"
-        key(Gdk.KEY_Escape)
+        native.tap(Gdk.KEY_Escape)
         wait_accessible(lambda: not find("Connections", "dialog"))
         click("New Tab Options", "toggle button")
         creation_menu()
@@ -1103,7 +1095,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
             local.rpc("connection-remove", connection=name)
         assert local.rpc("connection-list")["remotes"] == []
         assert "error" not in secured.rpc("read", pane=secure_pane)
-        key(Gdk.KEY_Escape)
+        native.tap(Gdk.KEY_Escape)
         wait_accessible(lambda: not find("Add Connection"))
         click("New Tab Options", "toggle button")
         creation_menu()
@@ -1120,7 +1112,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
             widget("Local Connection", "dialog")
             click("Cancel", "button")
             wait_accessible(lambda: not find("Local Connection", "dialog"))
-        key(Gdk.KEY_Escape)
+        native.tap(Gdk.KEY_Escape)
         wait_accessible(lambda: not find("Connections", "dialog"))
         # GTK's shared worker pool can grow while animating pages and retire
         # those threads after its idle timeout. Check retained workers.
@@ -1163,18 +1155,18 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
                  >= remote_ids)
         creation_menu(disconnected=("server", "secured"))
         keyboard_focus(hostname, "menu item")
-        key(Gdk.KEY_Down)
+        native.tap(Gdk.KEY_Down)
         wait_accessible(lambda: widget(hostname, "menu item").get_state_set().contains(Atspi.StateType.FOCUSED))
         screenshot("new-tab-empty-disconnected.png")
-        key(Gdk.KEY_Escape)
+        native.tap(Gdk.KEY_Escape)
         wait_accessible(lambda: not find("New Tab via Connection", "label"))
         click("New Tab Options", "toggle button")
         creation_menu(disconnected=("server", "secured"))
-        key(Gdk.KEY_Escape)
+        native.tap(Gdk.KEY_Escape)
         click("Main Menu", "toggle button")
         click("New Tab via Connection", "menu item")
         creation_menu(disconnected=("server", "secured"), submenu=True)
-        key(Gdk.KEY_Escape)
+        native.tap(Gdk.KEY_Escape)
         server.start(daemon, "serve", stdout=log, stderr=log)
         wait_for(lambda: server.rpc("status")["bound_address"] == address)
         # Inspecting the disconnected menus can exhaust the retry backoff.

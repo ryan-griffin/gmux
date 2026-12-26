@@ -67,57 +67,12 @@ On hybrid CPUs, `--daemon-cpu N --frontend-cpu M` pins those main threads to
 separate chosen cores after writer creation. Existing writers and other threads
 retain their normal affinity. Use the same choices for both builds.
 
-On an i7-13700H with GTK 4.24.1, Mutter 51.1 and OpenGL, two release runs per
-revision produced these ranges of per-run quantiles. The baseline was
-`4bfdd91`; reports retain binary hashes. All runs used the workload above,
-without competing builds or tests. CPU affinity was not pinned.
-
-| Latency, ms | Baseline | Budgeted |
-| --- | ---: | ---: |
-| Visible input p95 | 84.1–85.6 | 81.7–89.9 |
-| Visible input p99 | 90.9–94.2 | 90.4–94.3 |
-| Hidden input p95 | 65.5–72.4 | 64.0–78.6 |
-| Hidden input p99 | 74.6–76.9 | 69.4–81.6 |
-| Visible daemon Status p95 | 11.1–11.6 | 6.1–6.1 |
-| Hidden daemon Status p95 | 11.1–11.8 | 6.1–6.3 |
-| Visible GTK renderer-info p95 | 5.2–6.1 | 1.1–2.9 |
-| Hidden GTK renderer-info p95 | 4.3–5.8 | 1.1–3.8 |
-
-Control responsiveness improved in both runs. Composited input tails did not
-improve consistently. Idle input p95 stayed near 33–34 ms.
-
-| Resource or throughput | Baseline | Budgeted |
-| --- | ---: | ---: |
-| Visible output, MiB/s | 38.3–59.8 | 48.6–52.8 |
-| Hidden output, MiB/s | 39.8–41.0 | 39.1 |
-| Detached output, MiB/s | 49.1–49.3 | 49.6–49.8 |
-| Visible frontend CPU, % of one core | 53.8–65.7 | 55.8–60.4 |
-| Hidden frontend CPU, % of one core | 47.1–50.4 | 50.8–52.4 |
-| Busy frontend median RSS, MiB | 221.0–223.5 | 220.7–221.9 |
-| Busy daemon median RSS, MiB | 116.0–116.8 | 116.5–117.3 |
-
-The busy daemon used about 98–99% of one core in both revisions. Visible frontend
-main-thread CPU was 44–53% before and 45–48% after; hidden main-thread CPU was
-38–40% and 40–42%. Daemon main-thread context switches under attached output
-were 111–217/s before and 178–297/s after. These counts include preemption and
-IPC, not just scheduler continuations. Every writer progressed in every busy
-sample. The slowest detached writer increased from about 2.2 to 3.6 MiB/s.
-Detached idle recorded zero CPU ticks and context switches in both revisions.
-Attached idle recorded zero daemon ticks, and zero or one frontend tick per
-three-second interval. Smaller batches improve control responsiveness with a
-small hidden-output throughput/CPU cost in this fixture; the visible throughput
-variation prevents a stronger claim.
-
 The budgets are cooperative. Single packets, native snapshots, commands, GTK
 presentation updates, readiness/deadline scans, frame planning and dirty-state
-fan-out can exceed a slice.
-The RPC measurements are responsiveness proxies, including worker and socket
-costs, rather than direct event-loop instrumentation. PipeWire capture includes
-compositor/observer latency and excludes physical display scanout. Two runs with
-200 input samples per scenario do not establish a stable p99 or a general
-throughput bound. Three-second CPU/RSS samples include caches and allocator
-arenas; CPU resolution is about 0.33% of one core. These runs cover local streams
-and multiple windows, not noisy remote networks or several daemons per window.
+fan-out can exceed a slice. The RPC measurements are responsiveness proxies,
+including worker and socket costs, rather than direct event-loop instrumentation.
+PipeWire capture includes compositor/observer latency and excludes physical
+display scanout. Three-second CPU/RSS samples include caches and allocator arenas.
 The remote-window suite separately checks routing, stalls, reconnection and
 independent window selections.
 
@@ -214,16 +169,6 @@ An i7-13700H run with GTK 4.24.1, Monospace 12 and Cairo measured these
 | Every cell | 0.268 ms | 0.369 ms |
 | Alternating cells | 0.342 ms | 0.952 ms |
 
-Every warmed phase sample rebuilt zero rows, created zero glyph nodes and made
-zero Rust allocations. Ordinary static preparation before/after blink support
-was 0.071/0.082 ms for ASCII, 0.312/0.292 ms for mixed Unicode, and 0.423/0.414 ms
-for decorated text. Ordinary full-row update preparation was 0.459/0.436,
-2.480/2.500 and 3.430/3.479 ms respectively, with identical allocation counts,
-shape-cache entries and glyph-node counts. These are individual run medians,
-rather than regression thresholds. Completed rendering includes texture readback
-and costs more than preparation; alternating decoration fragments increase that
-cost even though their nodes remain retained.
-
 The native 84 × 28 decorated viewport used the following frontend CPU across
 five-second intervals on the same machine:
 
@@ -251,35 +196,16 @@ Run `python3 scripts/keyboard-benchmark.py` to measure the native encoder bridge
 and the production GTK layout lookup/device snapshot in a private Wayland
 display. It builds the release GTK example and an optimized C probe, and writes
 samples, source/binary hashes and summaries to `artifacts/keyboard-benchmark.json`.
-The native desktop prerequisites in [testing](testing.md) apply. To compare an
-older bridge, pass `--baseline-source /path/to/ghostty_bridge.c` with its matching
-header alongside it. The C probe uses an indirect call to preserve the FFI
-boundary, and the public Ghostty allocator API to count key-object allocations.
+The native desktop prerequisites in [testing](testing.md) apply. The C probe uses
+an indirect call to preserve the FFI boundary, and the public Ghostty allocator
+API to count key-object allocations. The C workload cycles press, repeat and
+release of Shift+A. Metadata timing covers the layout lookup and lock-state
+snapshot, excluding event dispatch, JSON, IPC, PTY handling and presentation.
 
-An x86-64 Linux run on an Intel Core i7-13700H with GTK 4.24.1 used seven samples
-of one million operations. The baseline was `bb733cf`, using the same pinned
-library and media-key patch. Median CPU nanoseconds per operation were:
-
-| Path | Baseline | Current |
-| --- | ---: | ---: |
-| Native bridge, legacy | 241.5 | 62.2 |
-| Native bridge, Kitty | 341.7 | 157.1 |
-| GTK metadata, Wayland | unavailable | 564.6 |
-
-Median wall times were 62.5/158.2 ns for the current legacy/Kitty bridge and
-558.5 ns for Wayland metadata. The C workload cycles press, repeat and
-release of Shift+A; both revisions emit identical bytes. Metadata timing covers
-the layout lookup and lock-state snapshot, excluding event dispatch, JSON, IPC,
-PTY handling and presentation. The frontend-input smoke test separately checks
-socket-to-viewport responsiveness under output and metadata loads.
-
-The measured loops made zero native key-object allocations and zero Rust
-metadata allocations. GDK's C allocations are not counted by the Rust probe.
-The compiled physical-key lookup occupied 780 bytes of read-only data. Consumed
-shortcuts bypass layout translation. Lock notifications use a fixed pair of
-handlers and maintain a shared snapshot between focus-entry queries.
-Wayland translates base characters
-directly, without allocating a keymap entry list.
+The measured loops make zero native key-object allocations and zero Rust metadata
+allocations. GDK's C allocations are not counted. Consumed shortcuts bypass
+layout translation, and Wayland translates base characters without allocating a
+keymap entry list.
 
 ## Application clipboard writes
 
@@ -388,12 +314,6 @@ fixed 16-pixel slot and retain three GTK widgets, with no additional report stor
 The ignored benchmark above measures protocol-specific and combined aggregation
 with 1, 16, 64 and 256 panes.
 
-The existing native shell benchmark with 300,000 commands and 24 hidden views
-measured median write CPU of 270 ms without shell markers and 376 ms with them.
-The main-branch bridge measured 283 ms and 370 ms respectively with the same
-library and compiler flags. Both performed zero render updates. Interleave
-revisions when repeating this comparison to reduce machine-load differences.
-
 Measure visible, hidden and detached reporting alongside real input:
 
 ```sh
@@ -428,9 +348,7 @@ snapshots for both visible status-only changes and hidden reporting.
 
 The renderer resolves rectangle columns and wide-glyph edges once per visible
 row. It retains the existing row caches and creates no selection object per
-cell. A frontend's optional selection occupies 24 bytes on x86-64, the same as
-the previous optional endpoint tuple. The native engine and each native view
-use eight more bytes for shape and screen ownership.
+cell.
 
 Measure changing selection boundaries on unchanged text with the release
 renderer. The fixture runs in the private Wayland session and checks rectangle
@@ -475,8 +393,7 @@ Mode 0 is linear and mode 3 is rectangular. Timings use process CPU time;
 copying formats the final selection, whose output differs by shape. Rectangle
 copy uses Ghostty's formatter per physical row, then restores trailing unwritten
 cell padding. Selection updates reuse the two tracked corners and do not scan
-history. Compile with `GMUX_LINEAR_BASELINE` and the older bridge's headers and
-source to compare its linear path.
+history.
 
 ## Application
 
@@ -601,42 +518,6 @@ Neither detached daemon woke its main thread during the final 5.5-second idle
 observation. Byte zero erased remaining history while preserving active-page
 allocations, so native page bytes did not fall further in that step.
 
-## Checkpoint restart
-
-A Linux x86-64 release-build comparison on an Intel i7-13700H used 12 samples
-per build and workload. The [history fixture](../scripts/history_test_support.py)
-generated indexed colors, Unicode, and OSC 8 links across four panes. The
-6,500-line workload produced 13.7 MiB of snapshots. The 25,000-line workload
-hit the default retention budget and produced 21.4 MiB.
-
-Startup ran from launching `gmux serve` to the first successful control
-handshake. Both builds read identical Ghostty payloads with their respective Gmux
-headers. Stop ran from the control request to the durable reply after generating
-the same live history on each build. Peak RSS came from `/proc/<pid>/status` at
-each endpoint.
-
-| Generated lines per pane | Checkpoint path | Median Stop | Median startup | Median peak RSS at Stop | Median peak RSS at startup | Rows per pane after restart |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 6,500 | Two-pass capture and history replay | 77.2 ms | 154.0 ms | 45.0 MiB | 32.9 MiB | 6,502 |
-| 6,500 | Streaming capture and native restore | 57.0 ms | 117.6 ms | 45.5 MiB | 15.3 MiB | 6,502 |
-| 25,000 | Two-pass capture and history replay | 101.7 ms | 182.4 ms | 65.2 MiB | 40.0 MiB | 7,812 |
-| 25,000 | Streaming capture and native restore | 71.6 ms | 170.8 ms | 66.1 MiB | 19.4 MiB | 10,104 |
-
-The 25,000-line workload had 10,103 saved rows per pane. Sizing the decoded
-hyperlink tables preserved all of them within the same retention limit, and
-the new shell added one row.
-
-Native restore installs the decoded terminal and compresses history as pages
-load. Restoration runs one pane at a time before the daemon's interactive
-loop starts.
-
-With 32 panes containing short text, batching checkpoint directory syncs took
-median Stop latency from 88.2 ms to 56.0 ms across six release runs per build
-on a local Linux filesystem. Each Stop synced 33 files and two directories,
-including the layout. The per-pane sync path made 33 directory sync calls,
-which took a median of 35.4 ms in total. The batched path spent 2.2 ms in
-directory sync calls.
-
 ## Idle scrollback compression
 
 The daemon starts compressing a pane after its libghostty compression activity
@@ -662,19 +543,19 @@ continuations.
 ```sh
 python3 scripts/cargo_build.py --release gmux
 python3 scripts/compression-smoke-test.py --binary target/release/gmux \
-  --baseline artifacts/gmux-before-compression \
+  --baseline artifacts/gmux-baseline \
   --report artifacts/compression.json
 ```
 
 Save the baseline executable before building the comparison revision, and use
-the same pinned library for both. Omit `--baseline` for a single-build check.
+the same pinned library for both. The baseline must use the same stream protocol
+version. Omit `--baseline` for a single-build check.
 The Linux probe generates colored Unicode logs with hyperlinks in four panes,
 first detached, then with one visible pane and the remaining panes hidden. It
 records library page storage, process RSS and CPU, incremental work duration,
 and socket-input-to-changed-cell latency during and after compression. The
 latency includes the worker's PTY response and daemon frame pacing. It excludes
-GTK and presentation. Baseline binaries without memory statistics still report
-process samples. The comparison build uses the same observation duration and
+GTK and presentation. The baseline build uses the same observation duration and
 input sampling window as the candidate.
 
 The default run keeps production retention, so old generated lines may already
@@ -683,17 +564,13 @@ limit with many panes:
 
 ```sh
 python3 scripts/compression-smoke-test.py --binary target/release/gmux \
-  --baseline artifacts/gmux-before-compression --history-mib 64 \
+  --baseline artifacts/gmux-baseline --history-mib 64 \
   --lines 20000 --panes 24 --samples 100 \
   --report artifacts/compression-large.json
 ```
 
-`--history-mib` sets the candidate daemon's saved scrollback byte limit before
-creating panes. A Linux `LD_PRELOAD` interposer sets the same public libghostty
-limit at terminal creation for older baseline builds without retention controls.
-The temporary interposer applies to test daemons and their children. Reports
-identify this override and hash the binaries. Keep these results separate from
-production-retention measurements.
+`--history-mib` sets the saved scrollback byte limit before creating panes. Keep
+these results separate from production-retention measurements.
 Process CPU includes control sampling and input work; `work_ns` measures only
 the elapsed time inside compression calls and may include preemption.
 
@@ -701,9 +578,7 @@ The probe observes the detached main thread through `/proc` without sending
 requests for 5.5 seconds after completion and after removing all panes. Both
 intervals must have zero voluntary context switches, catching continued timer
 wakeups beyond the idle delay. Resident-byte reductions and RSS reductions are
-separate observations. Compression support depends on the platform; macOS may
-reclaim the discarded physical memory lazily, so RSS can exceed library
-resident-byte statistics. This probe does not measure macOS reclamation.
+separate observations.
 
 ## Rendering
 
@@ -772,7 +647,7 @@ The counters exclude allocations inside the shared Ghostty library.
 
 ```sh
 mkdir -p artifacts
-cc -O2 -std=c11 -DGMUX_VERSION='"benchmark"' -DGMUX_BENCH_INCREMENTAL -I.deps/ghostty/include -Isrc \
+cc -O2 -std=c11 -DGMUX_VERSION='"benchmark"' -I.deps/ghostty/include -Isrc \
   scripts/hyperlink-benchmark.c -L.deps/ghostty/lib \
   -Wl,-rpath,"$PWD/.deps/ghostty/lib" -Wl,--wrap=malloc \
   -Wl,--wrap=calloc -Wl,--wrap=realloc \
@@ -828,9 +703,8 @@ indexed colors, and 1.73 ms with heavy styles. Reported peak growth stayed below
 1 MiB. RSS varies with allocator state and page accounting. These are engine
 measurements; destination paste performance varies.
 
-The native plain-copy comparison includes the former size-query pass and the
-new streaming allocation. `copy-benchmark.c` temporarily permits 64 MiB of
-retained terminal data so large selections do not prune themselves:
+`copy-benchmark.c` measures native plain-text copies and temporarily permits 64 MiB
+of retained terminal data so large selections do not prune themselves:
 
 ```sh
 ghostty_prefix=${GHOSTTY_PREFIX:-"$PWD/.deps/ghostty"}
@@ -839,14 +713,6 @@ cc -O2 -std=c11 -DGMUX_VERSION='"benchmark"' -I"$ghostty_prefix/include" \
   -Wl,-rpath,"$ghostty_prefix/lib" -lghostty-vt -o artifacts/copy-benchmark
 artifacts/copy-benchmark 4000000 styled
 ```
-
-To compare another bridge, define `GMUX_BRIDGE_SOURCE` as its quoted absolute C
-source path and `GMUX_COPY_BASELINE` for the former buffer API. Five-process
-median CPU time fell from 0.40 to 0.19 ms for 100,000 uniform characters and
-from 15.97 to 8.05 ms for 4,000,000. Alternating indexed colors took 16.28 ms
-before and 8.34 ms after at 4,000,000 characters. Streaming buffer growth raised
-peak copy scratch from about 4 to 6 MiB at that size. All buffers are temporary;
-plain-only requests allocate no HTML storage.
 
 ## Copy formatter reuse
 
@@ -868,8 +734,7 @@ The arguments enable HTML and rectangular selection, respectively; use `0` to
 disable either. The report records process CPU per copy, formatter constructions,
 and output bytes and hash. CPU includes the counting/hash writer, but excludes
 fixture ingestion, GTK, Rust HTML normalization, and socket delivery.
-Override `GMUX_BRIDGE_SOURCE` as in the plain-copy benchmark to
-compare another bridge against the same library. Byte counts and hashes must match.
+Byte counts and hashes must match between revisions.
 
 ## Client connections
 

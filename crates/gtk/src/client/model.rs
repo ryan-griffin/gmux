@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
 };
 
-pub use gmux_platform::unix::paths::{expand_home, home};
+pub use gmux_platform::unix::paths::home;
 pub use gmux_protocol::model::{
     CursorStyle, DaemonId, ExecutionSnapshot, ExecutionTab, Machine, MachineKind, PaneRef,
     PaneTree, TabRef, is_machine_directory,
@@ -34,40 +34,18 @@ impl Layout {
             Self::Split { first, second, .. } => first.contains(target) || second.contains(target),
         }
     }
+    /// Adopt saved ratios for each split that still divides the same panes the same way.
     pub fn update_ratios(&mut self, saved: &Self) {
-        // For unchanged topology, verify pane identity and grouping once, then
-        // copy ratios without repeatedly collecting every subtree's panes.
-        fn same_panes(layout: &Layout, saved: &Layout) -> bool {
-            match (layout, saved) {
-                (Layout::Pane(id), Layout::Pane(saved_id)) => id == saved_id,
-                (
-                    Layout::Split { first, second, .. },
-                    Layout::Split {
-                        first: saved_first,
-                        second: saved_second,
-                        ..
-                    },
-                ) => same_panes(first, saved_first) && same_panes(second, saved_second),
-                _ => false,
-            }
-        }
-
-        // Record each split's first-branch leaf count in preorder. A branch with
-        // n leaves occupies n - 1 entries, so copying can skip mismatched branches.
-        fn index(layout: &Layout, splits: &mut Vec<usize>) -> usize {
+        fn leaves(layout: &Layout) -> usize {
             match layout {
                 Layout::Pane(_) => 1,
-                Layout::Split { first, second, .. } => {
-                    let split = splits.len();
-                    splits.push(0);
-                    let first_len = index(first, splits);
-                    splits[split] = first_len;
-                    first_len + index(second, splits)
-                }
+                Layout::Split { first, second, .. } => leaves(first) + leaves(second),
             }
         }
 
-        fn copy(layout: &mut Layout, saved: &Layout, spans: Option<(&[usize], &[usize])>) {
+        // Both sides hold the same panes in order, so equal first branches also
+        // mean equal second branches.
+        fn copy(layout: &mut Layout, saved: &Layout) {
             let (
                 Layout::Split {
                     vertical,
@@ -85,56 +63,18 @@ impl Layout {
             else {
                 return;
             };
-            if vertical != saved_vertical {
+            if vertical != saved_vertical || leaves(first) != leaves(saved_first) {
                 return;
             }
-            let (first_spans, second_spans) = if let Some((splits, saved_splits)) = spans {
-                if splits[0] != saved_splits[0] {
-                    return;
-                }
-                let (first, second) = splits[1..].split_at(splits[0] - 1);
-                let (saved_first, saved_second) = saved_splits[1..].split_at(saved_splits[0] - 1);
-                (Some((first, saved_first)), Some((second, saved_second)))
-            } else {
-                (None, None)
-            };
             if saved_ratio.is_finite() {
                 *ratio = saved_ratio.clamp(0.05, 0.95);
             }
-            copy(first, saved_first, first_spans);
-            copy(second, saved_second, second_spans);
+            copy(first, saved_first);
+            copy(second, saved_second);
         }
 
-        let (
-            Self::Split { vertical, .. },
-            Self::Split {
-                vertical: saved_vertical,
-                ..
-            },
-        ) = (&*self, saved)
-        else {
-            return;
-        };
-        if vertical != saved_vertical {
-            return;
-        }
-        if same_panes(self, saved) {
-            copy(self, saved, None);
-        } else {
-            // Different grouping can still have matching ancestors. Compare the
-            // full leaf order once, then use branch boundaries to check each split.
-            let split_count = {
-                let ids = self.ids();
-                if ids != saved.ids() {
-                    return;
-                }
-                ids.len() - 1
-            };
-            let mut splits = Vec::with_capacity(split_count);
-            let mut saved_splits = Vec::with_capacity(split_count);
-            index(self, &mut splits);
-            index(saved, &mut saved_splits);
-            copy(self, saved, Some((&splits, &saved_splits)));
+        if matches!(self, Self::Split { .. }) && self.ids() == saved.ids() {
+            copy(self, saved);
         }
     }
     pub fn ids(&self) -> Vec<PaneRef> {
