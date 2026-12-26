@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
 """Run Rust checks and smoke tests. Add --native for the isolated Wayland suite."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 
 HEADLESS = ["serve", "daemon", "directories", "mutation", "ownership", "remote", "remote-transport", "git", "multi-client", "visibility", "frontend-input", "daemon-resource", "scrollback", "scrollback-limits", "compression", "progress", "hyperlinks", "clipboard", "clipboard-read", "shell", "program-status", "text-blink", "grapheme", "glyphs", "graphics", "graphics-local"]
 DESKTOP = ["local-execution", "smoke", "multi-window", "visibility-ui", "remote-window", "remotes-ui", "terminal-input", "terminal-feedback", "notifications", "renderer", "progress-ui", "program-status-ui", "clipboard-ui", "clipboard-read-ui"]
+# These fail when CPU, memory, or latency exceeds tight limits, so other suites
+# must not run beside them. Suites that only record timings can share the machine.
+EXCLUSIVE = ["serve", "daemon", "git", "frontend-input", "daemon-resource", "compression", "progress",
+             "clipboard", "program-status"]
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--native", action="store_true")
@@ -21,9 +30,13 @@ parser.add_argument("--build-timeout", type=int, default=1200,
                     help="Deadline in seconds for each Cargo command (default: 1200)")
 parser.add_argument("--smoke-timeout", type=int, default=300,
                     help="Deadline in seconds for each smoke suite (default: 300)")
+parser.add_argument("--jobs", type=int, default=max(1, min(4, (os.cpu_count() or 1) // 4)),
+                    help="Headless smoke suites to run at once (default: %(default)s on this machine)")
 args = parser.parse_args()
 if args.build_timeout <= 0 or args.smoke_timeout <= 0:
     parser.error("Timeouts must be positive numbers of seconds.")
+if args.jobs <= 0:
+    parser.error("--jobs must be a positive number.")
 if args.headless and args.native:
     parser.error("--headless excludes the GTK frontend and cannot be combined with --native.")
 if args.skip_smoke and (args.only or args.native or args.skip_build):
@@ -52,6 +65,94 @@ if missing:
 def run(command, timeout):
     print("Running " + " ".join(command), flush=True)
     subprocess.run(command, cwd=root, timeout=timeout, check=True)
+
+
+def smoke_command(name, file):
+    command = [sys.executable, str(file)]
+    if args.native and name in ("smoke", "daemon"):
+        command.append("--native")
+    if args.headless and name == "daemon":
+        command.append("--headless")
+    return command
+
+
+def run_parallel(suites):
+    """Run suites side by side, printing each one's output when it finishes."""
+    interrupted = threading.Event()
+    failed = threading.Event()
+
+    def finish(process):
+        if process.poll() is None:
+            # Interrupt first so the suite's fixtures stop their detached daemons.
+            process.send_signal(signal.SIGINT)
+            try:
+                process.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                pass
+        # Then end whatever remains in the suite's session, however it exited.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+
+    def run_suite(command):
+        if interrupted.is_set() or failed.is_set():
+            return None
+        started = time.monotonic()
+        failure = None
+        # A file, unlike a pipe, cannot block on a daemon that outlives its suite.
+        with tempfile.TemporaryFile("w+", errors="replace") as output:
+            # Its own session keeps Ctrl+C from reaching the suite a second time during cleanup.
+            process = subprocess.Popen(command, cwd=root, stdout=output, stderr=subprocess.STDOUT,
+                                       start_new_session=True)
+            while failure is None:
+                try:
+                    if status := process.wait(timeout=0.2):
+                        failure = f"exit status {status}"
+                    break
+                except subprocess.TimeoutExpired:
+                    if interrupted.is_set():
+                        failure = "interrupted"
+                    elif time.monotonic() - started > args.smoke_timeout:
+                        failure = f"timed out after {args.smoke_timeout} seconds"
+            if failure:
+                # Let running suites finish, but start no more.
+                failed.set()
+            finish(process)
+            output.seek(0)
+            return failure, output.read(), time.monotonic() - started
+
+    # Suites in their own sessions outlive a terminated runner unless it stops them.
+    # Signals the caller ignored, as nohup does, stay ignored here. A handler does
+    # that for SIGINT so suites, which would inherit the setting, can still clean up.
+    previous = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    if previous[signal.SIGINT] is signal.SIG_IGN:
+        signal.signal(signal.SIGINT, lambda *_: None)
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        if previous[number] is not signal.SIG_IGN:
+            signal.signal(number, lambda number, _: sys.exit(128 + number))
+    failures = []
+    try:
+        with ThreadPoolExecutor(args.jobs) as executor:
+            try:
+                pending = {executor.submit(run_suite, smoke_command(name, file)): name for name, file in suites}
+                for future in as_completed(pending):
+                    if (result := future.result()) is None:
+                        continue
+                    failure, output, elapsed = result
+                    name = pending[future]
+                    print(f"== {name} ({elapsed:.1f}s) ==\n{output}", end="", flush=True)
+                    if failure:
+                        failures.append(f"{name} ({failure})")
+            except BaseException:
+                interrupted.set()
+                raise
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+    if failures:
+        raise SystemExit("Failed smoke suites: " + ", ".join(failures))
 
 
 from cargo_build import build_artifacts, compiler_artifacts
@@ -110,13 +211,15 @@ if not args.headless:
 help_text = subprocess.check_output([str(cargo_binary("gmux")), "--help"], text=True)
 assert all(command not in help_text for command in ("workspace", "screenshot", "focus", "move")), help_text
 print("The standalone daemon and its management CLI exclude GTK and client organization commands.", flush=True)
-for name, file in zip(names, files):
-    command = [sys.executable, str(file)]
-    if args.native and name in ("smoke", "daemon"):
-        command.append("--native")
-    if args.headless and name == "daemon":
-        command.append("--headless")
-    run(command, args.smoke_timeout)
+suites = list(zip(names, files))
+# Desktop suites share one compositor, whose focus and input belong to one suite at a time.
+parallel = [(name, file) for name, file in suites if args.jobs > 1 and name in HEADLESS
+            and name not in EXCLUSIVE]
+if parallel:
+    run_parallel(parallel)
+for name, file in suites:
+    if (name, file) not in parallel:
+        run(smoke_command(name, file), args.smoke_timeout)
 print("Passed smoke suites: " + ", ".join(names) + "." if names else "Smoke suites skipped (--skip-smoke).")
 print("Rust checks skipped (--skip-build)." if args.skip_build else "Rust checks passed.")
 if not args.skip_smoke and not any(name in DESKTOP or (args.native and name == "daemon") for name in names):

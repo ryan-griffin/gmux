@@ -19,12 +19,24 @@ The bootstrap pins Zig 0.17.0 and its Linux x86-64 and AArch64 archive checksums
 Bootstrap builds only the VT library, with SIMD enabled, `ReleaseFast`
 optimization, and the architecture's baseline CPU target. After downloading the
 archives and compiler, the build resolves all Zig packages offline through
-`--system` and the release dependency bundle. Source archives,
-patched trees, compiler packages, and build caches
-stay under this checkout's `.deps/`. It does not install Zig or Ghostty globally.
-Source cache names include the library version and patch digest; the build stamp
-also covers the bootstrap and architecture. Run and install scripts refresh it.
-CI caches `.deps/` by the bootstrap and patch contents.
+`--system` and the release dependency bundle. The downloaded archives and the
+compiler's cache stay under this checkout's `.deps/`. Bootstrap does not install
+Zig or Ghostty globally. Run and install scripts refresh the library when its
+build ID changes.
+
+Finished builds are shared between checkouts and worktrees in
+`~/.cache/gmux/libghostty/`, or `$XDG_CACHE_HOME/gmux/libghostty/`. The build ID
+covers the bootstrap script, patch contents, and architecture, so checkouts with
+different patches never share a library. Each checkout gets its own copy in
+`.deps/ghostty`, and only builds from freshly extracted and patched sources enter
+the cache. Entries are about 40 MB each and are not pruned; delete the directory
+when no bootstrap is running to reclaim space.
+
+| Option | Effect |
+| --- | --- |
+| `--rebuild` | Builds again and replaces the installed and cached copies. |
+| `--no-cache` | Neither reads nor writes the shared cache. CI uses this and caches `.deps/` itself. |
+| `--source` | Extracts the patched source in `.deps/` for reading or patch work, without building. Edits there do not affect bootstrap builds; add them to a patch. |
 
 The [media-key patch](../scripts/patches/ghostty-media-keys.patch) adds seven Kitty
 functional codes still absent in the release. It changes no public headers or

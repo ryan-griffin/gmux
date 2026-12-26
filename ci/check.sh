@@ -24,19 +24,7 @@ import runpy
 pins = runpy.run_path("scripts/bootstrap-ghostty.py")
 print(f"libghostty-vt {pins['VERSION']} ({pins['REVISION']}); Zig {pins['ZIG_VERSION']}")
 PY
-./scripts/bootstrap-ghostty.sh
-python3 - <<'PY'
-import hashlib
-from pathlib import Path
-import runpy
-pins = runpy.run_path("scripts/bootstrap-ghostty.py")
-for suffix, expected in (("", pins["SOURCE_SHA256"]), ("-deps", pins["DEPS_SHA256"])):
-    archive = Path(".deps") / f"libghostty-vt-{pins['VERSION']}{suffix}.tar.gz"
-    with archive.open("rb") as source:
-        checksum = hashlib.file_digest(source, "sha256").hexdigest()
-    assert checksum == expected
-    print(f"{checksum}  {archive}")
-PY
+./scripts/bootstrap-ghostty.sh --no-cache
 python3 scripts/check.py --headless
 python3 - <<'PY'
 import hashlib

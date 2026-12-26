@@ -53,7 +53,8 @@ def session_environment(directory):
         "wireplumber.profiles = { video-only = { hardware.video-capture = disabled } }\n")
     for name in ("GDK_DEBUG", "WAYLAND_SOCKET", "AT_SPI_BUS_ADDRESS", "LANGUAGE",
                  "FONTCONFIG_FILE", "FONTCONFIG_PATH", "GTK_THEME", "GTK_PATH", "GSETTINGS_SCHEMA_DIR",
-                 "DBUS_SESSION_BUS_ADDRESS", "DBUS_SESSION_BUS_PID", "DBUS_SESSION_BUS_WINDOWID"):
+                 "DBUS_SESSION_BUS_ADDRESS", "DBUS_SESSION_BUS_PID", "DBUS_SESSION_BUS_WINDOWID",
+                 "GMUX_APP_ID"):
         env.pop(name, None)
     # The isolated compositor owns these tests; avoid starting desktop portals
     # whose document FUSE mount can outlive the private D-Bus session.

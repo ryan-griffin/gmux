@@ -64,6 +64,23 @@ only before connecting; failed and canceled replies remain errors. The `serve` s
 checks simultaneous explicit starts and GTK acquisition races through the CLI,
 detachment, log permissions, immediate stop/restart, and daemon-owned socket cleanup.
 
+## Run a development build
+
+```sh
+./scripts/run.sh --isolated
+```
+
+This runs the checkout's build beside an installed Gmux without touching its
+daemon, windows, or saved state. Each checkout keeps its own settings and layout in
+`artifacts/isolated/`, and starts with the local daemon enabled. The script prints
+the environment for controlling the instance with `gmux` and `gmux-gtk`.
+Running it again activates the same instance; add `--new-window` for another window.
+After a rebuild, it waits for the older instance to exit. Once the
+app exits, the script stops the daemon too. Programs in its panes inherit
+the private `XDG_CONFIG_HOME`, so they do not read settings from `~/.config`.
+
+`GMUX_APP_ID` overrides the application ID that keeps the two apps separate.
+
 ## Select checks
 
 ```sh
@@ -83,6 +100,12 @@ previous runner build in `artifacts/cargo-build.jsonl`, or
 setting as that build. Rebuild after source or build-configuration changes.
 Running a smoke script directly builds its executables through Cargo unless
 given explicit binary paths.
+
+Headless suites run in parallel, up to four at once depending on the CPU count.
+Set `--jobs` to change that, or `--jobs 1` to run them in order with live output.
+Suites with tight memory, CPU, or latency limits run alone afterward, as do desktop
+suites, which share one compositor. Other suites may record timings while sharing
+the machine; use `--jobs 1` to compare those.
 
 `--skip-smoke` runs Rust, build, and linkage checks without smoke suites.
 
