@@ -46,17 +46,14 @@ with (artifacts / "ownership-smoke.log").open("w") as log, \
         path = a.config / "execution.json"
         before = path.read_bytes()
         for method, params in [("workspace-add",dict(name="Project")),("move",dict(tab=x["tab"],workspace=1)),
-                               ("_presentation",dict(session={})),
                                ("focus",dict(pane=x["pane"])),("new",dict(workspace=1))]:
             assert "error" in a.rpc(method, check=False, **params), method
         assert path.read_bytes() == before
         state = a.rpc("_state")
-        assert "desktop" not in state and "catalog" not in state
         assert set(state["execution"]) == {"tabs"}, state
         assert all("workspace" not in tab and "active" not in tab for tab in state["execution"]["tabs"])
         assert invalid_client.read_text() == "{invalid client state"
         assert a.settings_path.read_text() == "invalid preferences"
-        assert not (a.config / "desktop.json").exists() and not (a.config / "workspaces.json").exists()
 
     with scenario("persistence failures remain warnings on successful command outcomes and snapshots"):
         path = a.config / "execution.json"
@@ -84,7 +81,6 @@ with (artifacts / "ownership-smoke.log").open("w") as log, \
         assert first.wait(timeout=8) == 0
         saved = json.loads((a.config / "execution.json").read_text())
         ids = json.loads((a.config / "daemon-id.json").read_text())
-        assert "last_id" not in saved
         assert ids["daemon"] == identity
         assert ids["reserved_through"] >= greatest
         assert saved["scrollback"], "Stop must publish checkpoint references on disk"
@@ -118,7 +114,7 @@ with (artifacts / "ownership-smoke.log").open("w") as log, \
         assert first.wait(timeout=8) == 0
         saved = json.loads((a.config / "execution.json").read_text())
         ids = json.loads((a.config / "daemon-id.json").read_text())
-        assert not saved["tabs"] and "last_id" not in saved
+        assert not saved["tabs"]
         assert ids["daemon"] == identity
         assert ids["reserved_through"] >= replacement["pane"]
         first = start(a, log)

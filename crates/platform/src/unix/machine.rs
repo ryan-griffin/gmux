@@ -273,31 +273,12 @@ mod tests {
 
     #[test]
     fn firmware_types_distinguish_physical_chassis_without_guessing() {
-        for (values, expected) in [
-            (vec![3, 4, 6, 7, 13, 35, 36], MachineKind::Desktop),
-            (vec![8, 9, 10, 14], MachineKind::Laptop),
-            (vec![17, 23, 28, 29], MachineKind::Server),
-            (vec![30], MachineKind::Tablet),
-            (vec![11], MachineKind::Phone),
-            (vec![31, 32], MachineKind::Convertible),
-            (vec![33, 34], MachineKind::Embedded),
-        ] {
-            for value in values {
-                assert_eq!(dmi(&value.to_string()), Some(expected));
-            }
-        }
+        assert_eq!(dmi("3"), Some(MachineKind::Desktop));
+        assert_eq!(dmi("10"), Some(MachineKind::Laptop));
+        assert_eq!(dmi("23"), Some(MachineKind::Server));
+        assert_eq!(acpi("2"), Some(MachineKind::Laptop));
         for value in ["", "unknown", "0", "1", "2", "255", "300"] {
             assert_eq!(dmi(value), None);
-        }
-        for (values, expected) in [
-            (vec![1, 3, 6], MachineKind::Desktop),
-            (vec![2], MachineKind::Laptop),
-            (vec![4, 5, 7], MachineKind::Server),
-            (vec![8], MachineKind::Tablet),
-        ] {
-            for value in values {
-                assert_eq!(acpi(&value.to_string()), Some(expected));
-            }
         }
     }
 

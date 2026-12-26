@@ -109,9 +109,7 @@ fn unwinding_restores_native_view_search_and_normal_or_held_snapshot_scratch() {
             .with_view(&mut first, |active| active.scroll_to(0))
             .unwrap();
         engine.find("a");
-        while engine.find_pending() {
-            engine.poll_find();
-        }
+        engine.finish_find();
         engine.snapshot().unwrap();
         let root_cells = engine.cells.as_ptr();
         let root_frame = engine.frame;
@@ -126,9 +124,7 @@ fn unwinding_restores_native_view_search_and_normal_or_held_snapshot_scratch() {
                     assert!(active.text().unwrap().starts_with("alpha"));
                     active.select((0, 0), (4, 0), SelectionMode::Cell).unwrap();
                     active.find("alpha");
-                    while active.find_pending() {
-                        active.poll_find();
-                    }
+                    active.finish_find();
                     panic!("unwind an entered view");
                 })
                 .unwrap();

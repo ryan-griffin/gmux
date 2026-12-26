@@ -536,19 +536,7 @@ mod tests {
         let (socket, mut reader) = UnixStream::pair().unwrap();
         socket.set_nonblocking(true).unwrap();
         reader.set_nonblocking(true).unwrap();
-        let size = 4096i32;
-        assert_eq!(
-            unsafe {
-                libc::setsockopt(
-                    socket.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_SNDBUF,
-                    (&size as *const i32).cast(),
-                    std::mem::size_of_val(&size) as libc::socklen_t,
-                )
-            },
-            0
-        );
+        crate::test_support::set_send_buffer(&socket, 4096);
         let mut frontend = Frontend::new(socket, &resources::OutputBudget::default());
         frontend.attached = true;
         let packet = |text| {

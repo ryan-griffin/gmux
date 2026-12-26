@@ -147,9 +147,7 @@ fn complete_native_clusters_survive_views_history_transport_copy_search_and_refl
             .collect();
         assert!(content.html.as_ref().unwrap().contains(&escaped));
         engine.find(&format!("{expected}X"));
-        while engine.find_pending() {
-            engine.poll_find();
-        }
+        engine.finish_find();
         assert_eq!(engine.find_state().total, 1);
         let saved = engine.checkpoint(MAX_PANE_BYTES).unwrap();
         let mut restored = Engine::restore(&saved, Default::default()).unwrap();

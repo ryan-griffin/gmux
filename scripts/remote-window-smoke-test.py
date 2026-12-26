@@ -355,7 +355,6 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
     created = command(a, "new", "--directory", "relative", cwd=a.path)
     assert next(tab for tab in a.rpc("list")["tabs"] if tab["id"] == created["tab"])["panes"][0]["directory"] == str(a.path / "relative")
     command(a, "close-tab", "--tab", created["tab"])
-    assert "desktop" not in b.rpc("_state")
     app = a.start_app(cli, stdout=log, stderr=log)
     first = a.rpc("windows")["windows"][0]["id"]
 
@@ -376,7 +375,6 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         assert all(t["visible"] and t["connected"] for t in view()["tabs"])
         assert tab(identities[1], own[1]["tab"]).get("workspace") is None
         assert view()["workspaces"] == []
-        assert "desktop" not in b.rpc("_state")
         existing = [f.rpc("list", client=False)["tabs"][0] for f in (a, b, c)]
         expected = sorted(existing, key=lambda t: (-t["created_at"], t["reference"]["daemon"], -t["id"]))
         assert references() == [t["reference"] for t in expected], "Imported tabs must use their original creation times"
@@ -623,7 +621,6 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         # An implicit command uses the selected remote pane.
         assert a.rpc("close")["daemon"] == identities[1]
         wait_for(lambda: len(tab(identities[1], created["tab"])["panes"]) == 1)
-        assert "desktop" not in b.rpc("_state")
 
     with scenario("All Tabs creates locally when a remote tab is selected"):
         remote_counts = [len(f.rpc("list")["tabs"]) for f in (b, c)]
@@ -664,7 +661,6 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         assert added["daemon"] == identities[1] and added .get("workspace") is None
         assert tab(identities[1], added["tab"])["workspace"] == workspace
         assert next(t for t in b.rpc("_state")["execution"]["tabs"] if t["id"] == added["tab"]).get("workspace") is None
-        assert "catalog" not in b.rpc("_state")
         a.rpc("filter", value="all")
         a.rpc("search-tabs", query="other")
         assert [t["connection"] for t in view()["tabs"] if t["visible"]] == ["other"]

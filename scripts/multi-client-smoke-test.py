@@ -5,7 +5,6 @@ from pathlib import Path
 import shlex
 import socket
 import subprocess
-import time
 
 from cargo_test_support import cargo_binary
 from stream_test_support import clipboard_value, Client

@@ -656,14 +656,17 @@ impl TerminalSession {
         // A failed encoder may have emitted an incomplete OSC. Close the PTY
         // rather than allowing unrelated bytes to continue inside that frame.
         self.pty.take();
+        self.exited = true;
+        self.clear_read();
+        self.output_tail.clear();
+    }
+    fn clear_read(&mut self) {
         self.engine.discard_read();
         self.engine.clear_grants();
-        self.exited = true;
         self.read_responding = false;
         self.read_reservation.set(0);
         self.clipboard_queued.set(0);
         self.after_response.take();
-        self.output_tail.clear();
     }
     pub(crate) fn user_paste(
         &mut self,
@@ -861,12 +864,7 @@ impl TerminalSession {
         }
         if self.exited {
             update.changed |= self.engine.set_pty_password_input(false);
-            self.engine.discard_read();
-            self.engine.clear_grants();
-            self.read_responding = false;
-            self.read_reservation.set(0);
-            self.clipboard_queued.set(0);
-            self.after_response.take();
+            self.clear_read();
             self.pty.take();
             self.engine.clear_progress();
             self.engine.program_status_mut().end_execution();

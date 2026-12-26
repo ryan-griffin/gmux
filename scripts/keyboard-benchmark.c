@@ -1,9 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #define GMUX_VERSION "benchmark"
-#ifndef GMUX_BRIDGE_SOURCE
-#define GMUX_BRIDGE_SOURCE "../src/ghostty_bridge.c"
-#endif
-#include GMUX_BRIDGE_SOURCE
+#include "../src/ghostty_bridge.c"
 #include <assert.h>
 #include <stdio.h>
 
@@ -49,14 +46,12 @@ int main(int argc, char **argv) {
     // Match the FFI call boundary. Do not let the compiler specialize constant
     // key names/identities or inline the entire bridge into this benchmark.
     __typeof__(&gmux_engine_key) volatile encode = gmux_engine_key;
-#ifndef GMUX_KEYBOARD_BASELINE
     // These physical distinctions have no separate functional code in Kitty.
     assert(key_for(86, "less") == GHOSTTY_KEY_INTL_BACKSLASH);
     assert(key_for(89, "backslash") == GHOSTTY_KEY_INTL_RO);
     assert(key_for(124, "backslash") == GHOSTTY_KEY_INTL_YEN);
     assert(key_for(0, "a") == GHOSTTY_KEY_UNIDENTIFIED);
     assert(key_for(65535, "unknown") == GHOSTTY_KEY_UNIDENTIFIED);
-#endif
     for (unsigned kitty = 0; kitty < 2; kitty++) {
         const char *mode = kitty ? "\x1b[=31u" : "\x1b[=0u";
         gmux_engine_write(engine, (const uint8_t *)mode, strlen(mode));
@@ -67,14 +62,10 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < iterations; i++) {
             uint8_t action = i % 3;
             const char *text = action == GMUX_KEY_ACTION_RELEASE ? "" : "A";
-#ifdef GMUX_KEYBOARD_BASELINE
-            bytes += encode(engine, "A", 65, 1, action, text, strlen(text), out, sizeof(out));
-#else
             size_t written;
             int result = encode(engine, "A", 30, 97, 1, 1, action, text, strlen(text), out, sizeof(out), &written);
             if (result || written > sizeof(out)) return 1;
             bytes += written;
-#endif
         }
         wall = seconds(CLOCK_MONOTONIC) - wall;
         cpu = seconds(CLOCK_PROCESS_CPUTIME_ID) - cpu;

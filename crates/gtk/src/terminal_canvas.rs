@@ -351,7 +351,7 @@ impl TerminalCanvas {
         &self,
         screen: &gmux_protocol::session::ScreenSnapshot<'_>,
         selection: Option<gmux_protocol::selection::Selection>,
-        bidi: Option<Rc<crate::bidi::Grid>>,
+        bidi: Option<Rc<gmux_protocol::bidi::Grid>>,
     ) {
         let imp = self.imp();
         let key = (

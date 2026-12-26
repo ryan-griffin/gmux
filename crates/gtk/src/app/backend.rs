@@ -293,7 +293,7 @@ impl Ui {
                 if !connected {
                     continue;
                 }
-                self.restore_tab(saved, false)?;
+                self.restore_tab(saved)?;
                 continue;
             }
             let new_ids: Vec<_> = {
@@ -471,6 +471,17 @@ impl Ui {
                 .collect(),
         }
     }
+    fn ensure_workspace(&self, id: u64) -> anyhow::Result<()> {
+        let catalog = self.catalog.borrow();
+        anyhow::ensure!(
+            catalog
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.id == id),
+            "Workspace {id} does not exist"
+        );
+        Ok(())
+    }
     pub(super) fn handle_request(self: &Rc<Self>, request: PublicRequest) -> anyhow::Result<Value> {
         match request {
             PublicRequest::Detach => {
@@ -490,7 +501,7 @@ impl Ui {
                     self.active_pane()
                 };
                 Ok(json!({
-                    "terminal": pane.as_ref().map(|pane| pane.renderer_name()),
+                    "terminal": pane.as_ref().map(|_| "gsk"),
                     "gtk": self.window.renderer().map(|renderer| renderer.type_().name().to_string()),
                     "display": gtk::prelude::WidgetExt::display(&self.window).type_().name(),
                     "window_active": self.window.is_active(),
@@ -551,14 +562,7 @@ impl Ui {
             }
             PublicRequest::Filter { workspace, value } => {
                 let filter = if let Some(id) = workspace {
-                    anyhow::ensure!(
-                        self.catalog
-                            .borrow()
-                            .workspaces
-                            .iter()
-                            .any(|workspace| workspace.id == id),
-                        "Workspace {id} does not exist"
-                    );
+                    self.ensure_workspace(id)?;
                     TabFilter::Workspace(id)
                 } else {
                     match value.as_deref() {
@@ -593,14 +597,7 @@ impl Ui {
                         self.window.present();
                     }
                     FocusTarget::Workspace(id) => {
-                        anyhow::ensure!(
-                            self.catalog
-                                .borrow()
-                                .workspaces
-                                .iter()
-                                .any(|workspace| workspace.id == id),
-                            "Workspace {id} does not exist"
-                        );
+                        self.ensure_workspace(id)?;
                         self.set_filter(TabFilter::Workspace(id));
                         self.window.present();
                     }
@@ -625,20 +622,13 @@ impl Ui {
                 Ok(json!({"ok":true}))
             }
             PublicRequest::Action { name } => {
+                let action = self
+                    .window
+                    .lookup_action(&name)
+                    .with_context(|| format!("Unknown action: {name}"))?;
+                anyhow::ensure!(action.is_enabled(), "Action unavailable: {name}");
                 anyhow::ensure!(
-                    self.window.lookup_action(&name).is_some(),
-                    "Unknown action: {name}"
-                );
-                anyhow::ensure!(
-                    self.window
-                        .lookup_action(&name)
-                        .is_some_and(|a| a.is_enabled()),
-                    "Action unavailable: {name}"
-                );
-                anyhow::ensure!(
-                    self.window
-                        .lookup_action(&name)
-                        .is_some_and(|a| a.parameter_type().is_none()),
+                    action.parameter_type().is_none(),
                     "Action requires parameters: {name}. Use the corresponding socket method"
                 );
                 self.action(&name);

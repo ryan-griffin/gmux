@@ -9,7 +9,6 @@ import shlex
 import subprocess
 import time
 
-import stream_test_support
 from stream_test_support import Client
 from test_support import AppFixture, wait_for
 
@@ -56,10 +55,9 @@ def run(args):
             for key, value in status['frontend_resources'].items():
                 report['peak_resources'][key] = max(report['peak_resources'].get(key, 0), value)
             resources = status['frontend_resources']
-            if 'search_limit' in resources:
-                assert resources['search_bytes'] <= resources['search_limit']
-                assert resources['view_native_reserved'] <= resources['view_native_limit']
-                assert resources['views'] <= resources['view_limit']
+            assert resources['search_bytes'] <= resources['search_limit']
+            assert resources['view_native_reserved'] <= resources['view_native_limit']
+            assert resources['views'] <= resources['view_limit']
 
         def search(peer, query):
             at = time.monotonic()
@@ -143,9 +141,8 @@ def run(args):
         observer.socket.close()
         wait_for(lambda: fixture.rpc('status')['frontend_resources']['streams'] == 0)
         sample('closed')
-        if 'views' in report['samples']['closed']['resources']:
-            final = report['samples']['closed']['resources']
-            assert final['views'] == final['search_bytes'] == final['view_native_reserved'] == final['view_bytes'] == 0
+        final = report['samples']['closed']['resources']
+        assert final['views'] == final['search_bytes'] == final['view_native_reserved'] == final['view_bytes'] == 0
         if args.assert_complete:
             assert all(s['state']['total'] > 0 and not s['state'].get('resource_limited') for s in report['searches'])
             assert all(s['total'] > 0 and not s.get('resource_limited') for s in report['after_hold'])
@@ -163,11 +160,9 @@ def main():
     parser.add_argument('--rows', type=int, default=12000)
     parser.add_argument('--views', type=int, default=4)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--protocol-version', type=int, default=stream_test_support.PROTOCOL_VERSION)
     args = parser.parse_args()
     if args.rows < 1 or args.views < 1 or args.navigation_rounds < 0:
         parser.error('rows and views must be positive; navigation-rounds must be nonnegative')
-    stream_test_support.PROTOCOL_VERSION = args.protocol_version
     report = run(args)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + '\n')

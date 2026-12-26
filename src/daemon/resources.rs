@@ -1155,19 +1155,7 @@ mod tests {
         let budget = OutputBudget::default();
         let mut output = Output::new(&budget);
         let (mut socket, mut peer) = UnixStream::pair().unwrap();
-        let send_buffer: libc::c_int = 8192;
-        assert_eq!(
-            unsafe {
-                libc::setsockopt(
-                    socket.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_SNDBUF,
-                    (&send_buffer as *const libc::c_int).cast(),
-                    size_of_val(&send_buffer) as libc::socklen_t,
-                )
-            },
-            0
-        );
+        crate::test_support::set_send_buffer(&socket, 8192);
         socket.set_nonblocking(true).unwrap();
         peer.set_nonblocking(true).unwrap();
         output.queue_encoded(&vec![3; IDLE_OUTPUT * 2]).unwrap();

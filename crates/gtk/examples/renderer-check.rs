@@ -23,9 +23,6 @@ mod cursor {
 #[path = "../src/accessible_terminal.rs"]
 mod accessible_terminal;
 #[allow(dead_code)]
-#[path = "../src/bidi.rs"]
-mod bidi;
-#[allow(dead_code)]
 #[path = "../src/render.rs"]
 mod render;
 #[allow(dead_code)]
@@ -354,6 +351,20 @@ fn assert_render_eq(
         gpu.type_().name(),
         output.join(format!("{name}-mismatch.json")).display()
     );
+}
+
+/// Check that a cached node renders exactly like one built without a cache.
+fn assert_matches_fresh(
+    gpu: &gsk::Renderer,
+    cached: &gsk::RenderNode,
+    scene: &Scene<'_>,
+    font: &pango::FontDescription,
+    context: &pango::Context,
+    output: &Path,
+    name: &str,
+) {
+    let fresh = node(&mut Renderer::new(), scene, font, context).0;
+    assert_render_eq(gpu, cached, &fresh, scene, output, name);
 }
 
 fn node(
@@ -1465,8 +1476,15 @@ fn validate_decorations(gpu: &gsk::Renderer, context: &pango::Context, output: &
             let s = configured(&changed, theme, scale);
             let (cached, stats) = node(&mut renderer, &s, &font, context);
             assert_eq!(stats.rebuilt_rows, 1);
-            let fresh = node(&mut Renderer::new(), &s, &font, context).0;
-            assert_render_eq(gpu, &cached, &fresh, &s, output, "decoration-color-update");
+            assert_matches_fresh(
+                gpu,
+                &cached,
+                &s,
+                &font,
+                context,
+                output,
+                "decoration-color-update",
+            );
         }
     }
 }
@@ -1560,12 +1578,12 @@ fn validate_cache(
         }
         let (cached, stats) = node(&mut renderer, &scene, &font, context);
         assert_eq!(stats.rebuilt_rows, rows, "Cache invalidation after {step}");
-        let fresh = node(&mut Renderer::new(), &scene, &font, context).0;
-        assert_render_eq(
+        assert_matches_fresh(
             gpu,
             &cached,
-            &fresh,
             &scene,
+            &font,
+            context,
             output,
             &format!("cache-{step}"),
         );
@@ -1576,8 +1594,7 @@ fn validate_cache(
     scene.cells = &changed;
     let (cached, stats) = node(&mut renderer, &scene, &font, context);
     assert_eq!(stats.rebuilt_rows, 1);
-    let fresh = node(&mut Renderer::new(), &scene, &font, context).0;
-    assert_render_eq(gpu, &cached, &fresh, &scene, output, "cache-output");
+    assert_matches_fresh(gpu, &cached, &scene, &font, context, output, "cache-output");
     assert_eq!(
         node(&mut renderer, &scene, &font, context).1.rebuilt_rows,
         0
@@ -1631,8 +1648,15 @@ fn validate_cache(
     }
     let scene = self::scene(&evicted_cells, theme);
     let cached = node(&mut renderer, &scene, &font, context).0;
-    let fresh = node(&mut Renderer::new(), &scene, &font, context).0;
-    assert_render_eq(gpu, &cached, &fresh, &scene, output, "cache-evicted-runs");
+    assert_matches_fresh(
+        gpu,
+        &cached,
+        &scene,
+        &font,
+        context,
+        output,
+        "cache-evicted-runs",
+    );
 
     // A single run can exceed the entire cache budget. It must still produce
     // every glyph without being retained in the cache.
@@ -1779,19 +1803,26 @@ fn validate_text_blink(
                 scene.hovered_link = None;
                 let (cached, stats) = node(&mut renderer, &scene, font, context);
                 assert_eq!((stats.rebuilt_rows, stats.text_nodes), (0, 0));
-                let fresh = node(&mut Renderer::new(), &scene, font, context).0;
-                assert_render_eq(gpu, &cached, &fresh, &scene, output, "text-blink-hover");
+                assert_matches_fresh(
+                    gpu,
+                    &cached,
+                    &scene,
+                    font,
+                    context,
+                    output,
+                    "text-blink-hover",
+                );
                 for (visible, focused) in [(0, true), (1, true), (1, false)] {
                     scene.frame.cursor_visible = visible;
                     scene.focused = focused;
                     let (cached, stats) = node(&mut renderer, &scene, font, context);
                     assert_eq!(stats.rebuilt_rows, usize::from(cursor_style == 1));
-                    let fresh = node(&mut Renderer::new(), &scene, font, context).0;
-                    assert_render_eq(
+                    assert_matches_fresh(
                         gpu,
                         &cached,
-                        &fresh,
                         &scene,
+                        font,
+                        context,
                         output,
                         "text-blink-cursor-phase",
                     );
@@ -1810,8 +1841,15 @@ fn validate_text_blink(
     assert_eq!(node(&mut renderer, &s, font, context).1.blinking_rows, 1);
     s.text_blink_visible = false;
     let cached = node(&mut renderer, &s, font, context).0;
-    let fresh = node(&mut Renderer::new(), &s, font, context).0;
-    assert_render_eq(gpu, &cached, &fresh, &s, output, "text-blink-blank-hover");
+    assert_matches_fresh(
+        gpu,
+        &cached,
+        &s,
+        font,
+        context,
+        output,
+        "text-blink-blank-hover",
+    );
     s.width = 10;
     assert_eq!(node(&mut renderer, &s, font, context).1.blinking_rows, 0);
     s.width = 400;
@@ -1879,12 +1917,12 @@ fn validate_scroll_cache(
                 if step == 1 && (scale == 1.0 || scale == 2.0) {
                     assert_eq!(stats.rebuilt_rows, 1, "Scrolling should reuse seven rows");
                 }
-                let fresh = node(&mut Renderer::new(), &scene, font, context).0;
-                assert_render_eq(
+                assert_matches_fresh(
                     gpu,
                     &cached,
-                    &fresh,
                     &scene,
+                    font,
+                    context,
                     output,
                     &format!("scroll-{step}-{scale}-{}-{}", origin.0, origin.1),
                 );
@@ -1905,12 +1943,12 @@ fn validate_scroll_cache(
             stats.rebuilt_rows, 1,
             "An edge edit must preserve other cached rows"
         );
-        let fresh = node(&mut Renderer::new(), &scene, font, context).0;
-        assert_render_eq(
+        assert_matches_fresh(
             gpu,
             &cached,
-            &fresh,
             &scene,
+            font,
+            context,
             output,
             &format!("edge-{target}"),
         );
@@ -1931,7 +1969,7 @@ fn validate_rtl(gpu: &gsk::Renderer, font: &pango::FontDescription, context: &pa
     for (i, text) in ["سَ", "ل", "ا", "م"].into_iter().enumerate() {
         cells[i] = cell(text, theme, 0);
     }
-    let bidi = bidi::Grid::update(40, &cells, None).unwrap();
+    let bidi = gmux_protocol::bidi::Grid::update(40, &cells, None).unwrap();
     let mut scene = scene(&cells, theme);
     scene.bidi = Some(&bidi);
     scene.scale = 2.0;
@@ -1985,7 +2023,7 @@ fn validate_rtl(gpu: &gsk::Renderer, font: &pango::FontDescription, context: &pa
             *target = cell("ب", theme, 0);
         }
         letters[3] = cell(" ", theme, 0);
-        let order = bidi::Grid::update(40, &letters, None).unwrap();
+        let order = gmux_protocol::bidi::Grid::update(40, &letters, None).unwrap();
         let scene = Scene {
             cells: &letters,
             bidi: Some(&order),
@@ -2435,7 +2473,7 @@ fn validate_kitty_graphics(
     {
         bidi_cells[x] = cell(text, theme, 0);
     }
-    let bidi = bidi::Grid::update(40, &bidi_cells, None).unwrap();
+    let bidi = gmux_protocol::bidi::Grid::update(40, &bidi_cells, None).unwrap();
     let logical = 4;
     let visual = bidi.visual(logical);
     assert!(visual < logical);

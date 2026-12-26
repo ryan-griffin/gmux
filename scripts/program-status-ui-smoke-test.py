@@ -13,7 +13,7 @@ from gi.repository import Atspi
 from cargo_test_support import cargo_binary
 from progress_test_support import ProgressProbe
 from stream_test_support import Client
-from test_support import AccessibilityFixture, AppFixture, create_tab_when_connected, descendants, scenario, wait_accessible, wait_for
+from test_support import AccessibilityFixture, AppFixture, create_tab_when_connected, scenario, showing_objects, wait_accessible, wait_for
 from wayland_test_support import REMOTE, WaylandInput, ensure_wayland_session
 
 ensure_wayland_session()
@@ -48,8 +48,7 @@ with (artifacts / "program-status-ui.log").open("w") as log, AccessibilityFixtur
         return next(t for t in state(window)["tabs"] if t["id"] == created["tab"])["program_status"]
 
     def showing(text):
-        return [node for node in descendants(Atspi.get_desktop(0)) if node.get_process_id() == app.pid
-            and text in node.get_name() and node.get_state_set().contains(Atspi.StateType.SHOWING)]
+        return [node for node in showing_objects(app.pid) if text in node.get_name()]
 
     with scenario("blocked child wins idle root and working pane with plain attributed accessible text"):
         geometry = [None, time.monotonic()]
@@ -183,9 +182,6 @@ with (artifacts / "program-status-ui.log").open("w") as log, AccessibilityFixtur
     with scenario("text that was blinking stays readable after its program exits"):
         color = (250, 20, 220)
         blinking = fixture.rpc("new", window=first, name="Exited blink", directory=str(fixture.path))["pane"]
-        def side_button(pressed):
-            native.call(REMOTE, native.remote, REMOTE + ".Session",
-                        "NotifyPointerButton", "(ib)", (275, pressed))
         command = "exec python3 -c " + shlex.quote("import os; os.write(1, b'\\x1b[?1000h\\x1b[?1006h\\x1b[?25l\\x1b[2J\\x1b[H"
             "\\x1b[5;4;38;2;%d;%d;%dmBLINKING\\x1b]7501;state=done:msg=RG9uZQ==\\x07'); input()" % color)
         fixture.rpc("send", window=first, pane=blinking, text=command, enter=True)
@@ -196,7 +192,7 @@ with (artifacts / "program-status-ui.log").open("w") as log, AccessibilityFixtur
         wait_for(lambda: blink_visible() is True)
         left, top, right, bottom = wait_for(lambda: native.frame(timeout=.1, fresh=False).color_bounds(color))
         native.move((left + right) / 2, (top + bottom) / 2)
-        side_button(True)
+        native.button(True, 275)
         wait_for(lambda: blink_visible() is False)
         fixture.rpc("send", window=first, pane=blinking, text="", enter=True)
         wait_for(lambda: any(p["id"] == blinking and p["exited"] for t in state(first)["tabs"] for p in t["panes"]))
@@ -204,7 +200,7 @@ with (artifacts / "program-status-ui.log").open("w") as log, AccessibilityFixtur
         wait_for(lambda: native.frame(timeout=.1, fresh=False).color_bounds(color))
         # The program left mouse reporting on, but no longer takes input.
         native.move((left + right) / 2, 1)
-        side_button(False)
+        native.button(False, 275)
         time.sleep(.5)
         assert not showing("Terminal operation failed"), "Leaving an exited pane reported an error"
         # Nor may the wheel send the key presses that dismiss its result.

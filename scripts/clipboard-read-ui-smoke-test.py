@@ -10,8 +10,8 @@ import gi
 gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, GLib
 from cargo_test_support import cargo_binary
-from clipboard_test_support import ReadProbe, kitty_write
-from test_support import AccessibilityFixture, AppFixture, DelayedViewport, create_tab_when_connected, descendants, scenario, wait_accessible, wait_for as shared_wait_for
+from clipboard_test_support import ReadProbe, kitty_write, paste_password
+from test_support import AccessibilityFixture, AppFixture, DelayedViewport, create_tab_when_connected, scenario, showing_objects, wait_accessible, wait_for as shared_wait_for
 from wayland_test_support import REMOTE, WaylandInput, ensure_wayland_session
 
 ensure_wayland_session()
@@ -39,8 +39,7 @@ with (artifacts / "clipboard-read-ui-smoke.log").open("w") as log, Accessibility
     wait_for(lambda: desktop.rpc("renderer-info")["gtk"])
 
     def objects():
-        return [obj for obj in descendants(Atspi.get_desktop(0)) if obj.get_process_id() == app.pid
-                and obj.get_state_set().contains(Atspi.StateType.SHOWING)]
+        return showing_objects(app.pid)
     def find(name):
         return next((obj for obj in objects() if obj.get_name() == name and obj.get_role_name() == "button"), None)
     def click(name):
@@ -85,8 +84,8 @@ with (artifacts / "clipboard-read-ui-smoke.log").open("w") as log, Accessibility
                 native.set_clipboard_text("PASTEGRANT")
                 desktop.rpc("action", name="paste")
                 event = wait_for(lambda: probe.bytes() if b":pw=" in probe.bytes() else None)
-                password = event.split(b":pw=", 1)[1].split(b"\x1b", 1)[0].decode()
-                probe.write("\x1b]5522;type=read:name=UGFzdGUgZXZlbnQ=:pw=" + password + ";dGV4dC9wbGFpbg==\x1b\\")
+                auth = paste_password(event)
+                probe.write("\x1b]5522;type=read" + auth + ";dGV4dC9wbGFpbg==\x1b\\")
                 wait_for(lambda: base64.b64encode(b"PASTEGRANT") in probe.bytes())
                 wait_accessible(lambda: not find("Allow Once"))
 
@@ -176,9 +175,9 @@ with (artifacts / "clipboard-read-ui-smoke.log").open("w") as log, Accessibility
                     if rich:
                         event = wait_for(lambda: b.bytes()[before_b:] if b"status=DONE" in b.bytes()[before_b:] else None)
                         assert not transfers
-                        password = event.split(b":pw=", 1)[1].split(b"\x1b", 1)[0].decode()
+                        auth = paste_password(event)
                         before_b = len(b.bytes())
-                        b.write("\x1b]5522;type=read:name=UGFzdGUgZXZlbnQ=:pw=" + password + ";dGV4dC9wbGFpbg==\x1b\\\x1b[5n")
+                        b.write("\x1b]5522;type=read" + auth + ";dGV4dC9wbGFpbg==\x1b\\\x1b[5n")
                         wait_for(lambda: b.bytes()[before_b:].endswith(b"\x1b[0n"))
                         data = b"".join(base64.b64decode(packet.split(b";", 2)[2])
                                         for packet in b.bytes()[before_b:].split(b"\x1b\\") if b"status=DATA" in packet)
@@ -217,9 +216,9 @@ with (artifacts / "clipboard-read-ui-smoke.log").open("w") as log, Accessibility
                         expected = text.encode()
                     if operation == "kitty":
                         event = wait_for(lambda: probe.bytes()[before:] if b":pw=" in probe.bytes()[before:] else None)
-                        password = event.split(b":pw=", 1)[1].split(b"\x1b", 1)[0].decode()
+                        auth = paste_password(event)
                         before = len(probe.bytes())
-                        probe.write("\x1b]5522;type=read:name=UGFzdGUgZXZlbnQ=:pw=" + password + ";dGV4dC9wbGFpbg==\x1b\\")
+                        probe.write("\x1b]5522;type=read" + auth + ";dGV4dC9wbGFpbg==\x1b\\")
                         expected = base64.b64encode(text.encode())
                     time.sleep(16 if operation == "read" else 6)
                     assert expected not in probe.bytes()[before:]

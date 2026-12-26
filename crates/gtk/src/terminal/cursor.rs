@@ -102,8 +102,7 @@ impl Cursor {
     ) -> Rc<Self> {
         let widget = widget.as_ref();
         let settings = widget.settings();
-        let default_blink =
-            settings.is_gtk_cursor_blink() && settings.gtk_cursor_blink_timeout() > 0;
+        let default_enabled = Cell::new(default_blink(&settings));
         let cursor = Rc::new(Self {
             widget: widget.downgrade(),
             settings,
@@ -112,7 +111,7 @@ impl Cursor {
             caret: Phase::new(),
             text: Phase::new(),
             blinking_text: Cell::new(false),
-            default_enabled: Cell::new(default_blink),
+            default_enabled,
             state: Cell::new(CursorState::default()),
             pointer: Cell::new(None),
             requested_pointer: Cell::new(mouse_shape::TEXT),
@@ -206,7 +205,7 @@ impl Cursor {
     }
 
     pub(super) fn default_blink(&self) -> bool {
-        self.settings.is_gtk_cursor_blink() && self.settings.gtk_cursor_blink_timeout() > 0
+        default_blink(&self.settings)
     }
 
     pub(super) fn update(self: &Rc<Self>, frame: Frame, exited: bool) {
@@ -358,6 +357,10 @@ impl Drop for Cursor {
             window.disconnect(handler);
         }
     }
+}
+
+fn default_blink(settings: &gtk::Settings) -> bool {
+    settings.is_gtk_cursor_blink() && settings.gtk_cursor_blink_timeout() > 0
 }
 
 fn notify_default(current: &Cell<bool>, enabled: bool, timeout: i32, notify: impl FnOnce(bool)) {

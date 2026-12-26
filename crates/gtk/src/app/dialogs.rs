@@ -1,6 +1,16 @@
 //! Commands and dialogs for tab and application lifecycle.
 use super::*;
 
+/// Build a dialog whose "confirm" response is destructive and whose default is to cancel.
+pub(super) fn destructive_dialog(heading: &str, body: &str, action: &str) -> adw::AlertDialog {
+    let dialog = adw::AlertDialog::new(Some(heading), Some(body));
+    dialog.add_responses(&[("cancel", "Cancel"), ("confirm", action)]);
+    dialog.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    dialog
+}
+
 impl Ui {
     pub(super) fn request_close(self: &Rc<Self>, id: PaneRef) {
         self.confirm_if_busy(
@@ -29,13 +39,7 @@ impl Ui {
         );
     }
     pub(super) fn request_quit(self: &Rc<Self>) {
-        let local_connected = {
-            let sessions = self.sessions.borrow();
-            sessions
-                .local_daemon()
-                .is_some_and(|id| sessions.connected(id))
-        };
-        if !local_connected {
+        if !self.sessions.borrow().local_connected() {
             self.save_session();
             self.app.quit();
             return;
@@ -71,15 +75,7 @@ impl Ui {
                 Ok(false) => return proceed(ui),
                 Ok(true) => {}
             }
-            let dialog = adw::AlertDialog::builder()
-                .heading(format!("{label}?"))
-                .body(body)
-                .build();
-            dialog.add_response("cancel", "Cancel");
-            dialog.add_response("confirm", label);
-            dialog.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
-            dialog.set_default_response(Some("cancel"));
-            dialog.set_close_response("cancel");
+            let dialog = destructive_dialog(&format!("{label}?"), body, label);
             let weak = Rc::downgrade(ui);
             dialog.connect_response(Some("confirm"), move |_, _| {
                 if let Some(ui) = weak.upgrade() {

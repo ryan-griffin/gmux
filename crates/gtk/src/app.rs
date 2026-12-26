@@ -229,7 +229,7 @@ impl Windows {
         preferred: Option<String>,
     ) -> anyhow::Result<Rc<Ui>> {
         if self.organization.borrow().is_none() {
-            *self.organization.borrow_mut() = Some(crate::client::Store::open("gtk")?);
+            *self.organization.borrow_mut() = Some(crate::client::Store::open()?);
         }
         if self.preferences.borrow().is_none() {
             let preferences = AppPreferences::new(self)?;
@@ -521,7 +521,7 @@ pub fn run(
             if let Some(ui) = open_owner.active() {
                 let destination = ui.sessions.borrow().default_daemon();
                 if let Some(destination) = destination {
-                    ui.create_tab_on(destination, Some(directory), None, ui.selected_workspace());
+                    ui.create_tab_on(destination, Some(directory), ui.selected_workspace());
                 } else {
                     ui.manage_connections();
                 }

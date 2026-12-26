@@ -1,6 +1,5 @@
 """A terminal writer controlled without typing further commands into its PTY."""
 import json
-from pathlib import Path
 import shlex
 import sys
 from test_support import wait_for

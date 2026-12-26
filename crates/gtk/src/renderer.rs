@@ -3,12 +3,9 @@ mod glyphs;
 #[path = "renderer/graphics.rs"]
 mod graphics;
 
-use crate::{
-    bidi,
-    render::{self, Rect},
-};
+use crate::render::{self, Rect};
 use gmux_protocol::{
-    Cell, Frame,
+    Cell, Frame, bidi,
     cells::{decoration, flags, underline},
     glyphs::{Glyphs, Vertical, cell_codepoint},
     graphics::{Graphics, Layer},

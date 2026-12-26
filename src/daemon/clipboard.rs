@@ -148,24 +148,25 @@ impl Daemon {
             );
         }
     }
+    /// Collect panes first so the caller can change the broker while acting on them.
+    fn pending_reads(&self, matches: impl Fn(u64, &Pending) -> bool) -> Vec<u64> {
+        let pending = self.clipboard.pending.iter();
+        pending
+            .filter_map(|(&pane, read)| matches(pane, read).then_some(pane))
+            .collect()
+    }
+    fn paste_leases(&self, matches: impl Fn(u64, &PasteLease) -> bool) -> Vec<u64> {
+        let leases = self.clipboard.leases.iter();
+        leases
+            .filter_map(|(&pane, lease)| matches(pane, lease).then_some(pane))
+            .collect()
+    }
     pub(super) fn cancel_frontend_reads(&mut self, frontend: u64) {
-        let panes: Vec<_> = self
-            .clipboard
-            .pending
-            .iter()
-            .filter(|(_, p)| p.frontend == frontend)
-            .map(|(&id, _)| id)
-            .collect();
+        let panes = self.pending_reads(|_, p| p.frontend == frontend);
         for pane in panes {
             self.cancel_read(pane, ReadStatus::Denied);
         }
-        let panes: Vec<_> = self
-            .clipboard
-            .leases
-            .iter()
-            .filter(|(_, p)| p.frontend == frontend)
-            .map(|(&id, _)| id)
-            .collect();
+        let panes = self.paste_leases(|_, p| p.frontend == frontend);
         for pane in panes {
             self.revoke_paste(pane);
         }
@@ -177,25 +178,14 @@ impl Daemon {
         }
     }
     pub(super) fn clipboard_changed(&mut self, frontend: u64, destination: Destination) {
-        let panes: Vec<_> = self
-            .clipboard
-            .leases
-            .iter()
-            .filter(|(_, p)| p.frontend == frontend && p.destination == destination)
-            .map(|(&id, _)| id)
-            .collect();
+        let panes =
+            self.paste_leases(|_, p| p.frontend == frontend && p.destination == destination);
         for pane in panes {
             self.revoke_paste(pane);
         }
-        let panes: Vec<_> = self
-            .clipboard
-            .pending
-            .iter()
-            .filter(|(_, p)| {
-                p.frontend == frontend && p.request.granted && p.request.destination == destination
-            })
-            .map(|(&id, _)| id)
-            .collect();
+        let panes = self.pending_reads(|_, p| {
+            p.frontend == frontend && p.request.granted && p.request.destination == destination
+        });
         for pane in panes {
             self.cancel_read(pane, ReadStatus::Denied);
         }
@@ -602,13 +592,7 @@ impl Daemon {
             .map(|(&id, _)| id)
             .collect();
         for &id in &stalled {
-            let panes: Vec<_> = self
-                .clipboard
-                .pending
-                .iter()
-                .filter(|(_, p)| p.frontend == id)
-                .map(|(&pane, _)| pane)
-                .collect();
+            let panes = self.pending_reads(|_, p| p.frontend == id);
             for pane in panes {
                 self.cancel_read(pane, ReadStatus::Busy);
             }
@@ -622,39 +606,27 @@ impl Daemon {
         self.clipboard
             .rates
             .retain(|id, _| self.frontends.contains_key(id));
-        let revoked: Vec<_> = self
-            .clipboard
-            .leases
-            .iter()
-            .filter(|(pane, p)| {
-                p.state.deadline().is_some_and(|end| end <= now)
-                    || self.sessions.get(pane).is_none_or(TerminalSession::exited)
-                    || self
-                        .frontends
-                        .get(&p.frontend)
-                        .is_none_or(|f| !f.clipboard_reads || !f.is_visible(**pane))
-                    || self.read_recipient(**pane) != Some(p.frontend)
-            })
-            .map(|(&id, _)| id)
-            .collect();
+        let revoked = self.paste_leases(|pane, p| {
+            p.state.deadline().is_some_and(|end| end <= now)
+                || self.sessions.get(&pane).is_none_or(TerminalSession::exited)
+                || self
+                    .frontends
+                    .get(&p.frontend)
+                    .is_none_or(|f| !f.clipboard_reads || !f.is_visible(pane))
+                || self.read_recipient(pane) != Some(p.frontend)
+        });
         for pane in revoked {
             self.revoke_paste(pane);
         }
-        let invalid: Vec<_> = self
-            .clipboard
-            .pending
-            .iter()
-            .filter(|(pane, p)| {
-                !p.responding
-                    && (p.deadline <= now
-                        || self.sessions.get(pane).is_none_or(TerminalSession::exited)
-                        || self
-                            .frontends
-                            .get(&p.frontend)
-                            .is_none_or(|f| !f.clipboard_reads || !f.is_visible(**pane)))
-            })
-            .map(|(&id, _)| id)
-            .collect();
+        let invalid = self.pending_reads(|pane, p| {
+            !p.responding
+                && (p.deadline <= now
+                    || self.sessions.get(&pane).is_none_or(TerminalSession::exited)
+                    || self
+                        .frontends
+                        .get(&p.frontend)
+                        .is_none_or(|f| !f.clipboard_reads || !f.is_visible(pane)))
+        });
         for pane in invalid {
             self.cancel_read(pane, ReadStatus::Busy);
         }

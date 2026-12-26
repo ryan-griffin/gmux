@@ -171,25 +171,21 @@ if not args.skip_build:
     cargo_options = ["-p", "gmux-protocol", "-p", "gmux-platform", "-p", "gmux-daemon", "-p", "gmux-client", "-p", "gmux"] if args.headless else ["--workspace"]
     run(["cargo", "fmt", "--all", "--check"], args.build_timeout)
 
-    def check_dependencies(package, forbidden):
+    def check_dependencies(packages, forbidden):
         dependencies = subprocess.check_output(
-            ["cargo", "tree", "--locked", "-p", package, "--edges", "normal,build", "--prefix", "none"],
+            ["cargo", "tree", "--locked", *packages, "--edges", "normal,build", "--prefix", "none"],
             cwd=root, text=True, timeout=args.build_timeout)
         included = {line.split()[0] for line in dependencies.splitlines() if line.strip()}
-        assert not included & forbidden, f"{package} includes forbidden dependencies: " + str(included & forbidden)
+        assert not included & forbidden, f"{packages} includes forbidden dependencies: " + str(included & forbidden)
 
     execution_and_gui = {"gmux-daemon", "gtk4", "libadwaita", "portable-pty", "bindgen", "cc", "glib"}
-    check_dependencies("gmux-client", execution_and_gui)
-    check_dependencies("gmux-platform", execution_and_gui | {"gmux-client"})
-    check_dependencies("gmux-protocol", execution_and_gui | {"gmux-client", "gmux-platform", "libc", "directories"})
-    check_dependencies("gmux-daemon", {"gmux-client", "tokio", "tokio-util", "gtk4", "libadwaita", "glib"})
+    check_dependencies(["-p", "gmux-client"], execution_and_gui)
+    check_dependencies(["-p", "gmux-platform"], execution_and_gui | {"gmux-client"})
+    check_dependencies(["-p", "gmux-protocol"], execution_and_gui | {"gmux-client", "gmux-platform", "libc", "directories"})
+    check_dependencies(["-p", "gmux-daemon"], {"gmux-client", "tokio", "tokio-util", "gtk4", "libadwaita", "glib"})
     if args.headless:
-        dependencies = subprocess.check_output(
-            ["cargo", "tree", "--locked", *cargo_options, "--edges", "normal,build", "--prefix", "none"],
-            cwd=root, text=True, timeout=args.build_timeout)
-        forbidden = {"gtk4", "gtk4-sys", "libadwaita", "libadwaita-sys", "glib", "glib-sys", "gobject-sys", "gio-sys"}
-        included = {line.split()[0] for line in dependencies.splitlines() if line.strip()}
-        assert not included & forbidden, "Headless build includes frontend dependencies: " + str(included & forbidden)
+        check_dependencies(cargo_options, {"gtk4", "gtk4-sys", "libadwaita", "libadwaita-sys", "glib", "glib-sys",
+                                           "gobject-sys", "gio-sys"})
     run(["cargo", "test", "--locked", *cargo_options], args.build_timeout)
     run(["cargo", "clippy", "--locked", "--all-targets", *cargo_options], args.build_timeout)
     artifacts = build_artifacts(examples=True, headless=args.headless, timeout=args.build_timeout,

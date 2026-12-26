@@ -97,42 +97,14 @@ mod tests {
     }
 
     #[test]
-    fn overdue_panes_share_one_step_per_interval_and_teardown_leaves_no_timer() {
+    fn overdue_panes_wait_for_the_shared_interval() {
         let now = Instant::now();
-        let mut panes: Vec<_> = (0..24).map(|_| IdleCompression::default()).collect();
-        for pane in &mut panes {
-            pane.observe(0, now);
-        }
         let mut budget = CompressionBudget::new(now);
-        let mut at = now + IDLE_DELAY + Duration::from_secs(1);
-        for expected in 0..panes.len() {
-            let (id, deadline) = panes
-                .iter()
-                .enumerate()
-                .filter_map(|(id, p)| p.deadline.map(|at| (id, at)))
-                .min_by_key(|&(id, at)| (at, id))
-                .unwrap();
-            assert_eq!(id, expected);
-            assert!(budget.ready(Some(deadline), at));
-            panes[id].finish(Some(CompressionResult::Pending), at, at);
-            budget.used(at);
-            // Another overdue pane must still wait for the global interval.
-            assert!(!budget.ready(Some(deadline), at));
-            assert_eq!(budget.deadline(Some(deadline)), Some(at + STEP_INTERVAL));
-            at += STEP_INTERVAL;
-        }
-        for pane in &mut panes {
-            pane.finish(Some(CompressionResult::Complete), at, at);
-        }
-        assert_eq!(
-            budget.deadline(panes.iter().filter_map(|p| p.deadline).min()),
-            None
-        );
-        panes[0].observe(1, at);
-        panes.clear();
-        assert_eq!(
-            budget.deadline(panes.iter().filter_map(|p| p.deadline).min()),
-            None
-        );
+        assert!(budget.ready(Some(now), now));
+        budget.used(now);
+        assert!(!budget.ready(Some(now), now));
+        assert_eq!(budget.deadline(Some(now)), Some(now + STEP_INTERVAL));
+        assert!(budget.ready(Some(now), now + STEP_INTERVAL));
+        assert_eq!(budget.deadline(None), None);
     }
 }

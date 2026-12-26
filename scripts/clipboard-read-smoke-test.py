@@ -8,7 +8,7 @@ from cargo_test_support import cargo_binary
 from stream_test_support import Client
 from test_support import AppFixture, native_check, scenario, wait_for
 
-from clipboard_test_support import ReadProbe as Probe
+from clipboard_test_support import ReadProbe as Probe, paste_password
 
 
 def request(peer):
@@ -118,8 +118,8 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
                                and h.get("event") == dict(kind="cancel", id=old["id"]))
                     if rich:
                         event = wait_for(lambda: b.bytes() if b"status=DONE" in b.bytes() else None)
-                        password = event.split(b":pw=", 1)[1].split(b"\x1b", 1)[0].decode()
-                        b.write(kitty(extra=":name=UGFzdGUgZXZlbnQ=:pw=" + password))
+                        auth = paste_password(event)
+                        b.write(kitty(extra=auth))
                         granted = request(peer); assert granted["granted"] and granted["paste_serial"] == serial
                         reply(peer, granted, [("text/plain", b"RICH_SPLIT_PASTE")])
                         wait_for(lambda: base64.b64encode(b"RICH_SPLIT_PASTE") in b.bytes())
@@ -182,8 +182,8 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
                     peer.send("user-paste", serial=1, destination="clipboard", epoch=1, mimes=["text/plain"])
                     event = wait_for(lambda: p.bytes() if b"status=DONE" in p.bytes() else None)
                     assert event.startswith(b"\x1b]52;c;\x07")
-                    password = event.split(b":pw=", 1)[1].split(b"\x1b", 1)[0].decode()
-                    p.write(kitty(extra=":name=UGFzdGUgZXZlbnQ=:pw=" + password))
+                    auth = paste_password(event)
+                    p.write(kitty(extra=auth))
                     req = request(peer); assert req["granted"]
                     reply(peer, req, [("text/plain", b"new paste")])
                     wait_for(lambda: base64.b64encode(b"new paste") in p.bytes())
@@ -194,8 +194,7 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
                 wait_for(lambda: fixture.rpc("_metadata", pane=p.pane)["meta"]["title"] == "PASTE_MODE")
                 peer.send("user-paste", serial=1, destination="clipboard", epoch=1, mimes=["text/plain"])
                 event = wait_for(lambda: p.bytes() if b"status=DONE" in p.bytes() else None)
-                password = event.split(b":pw=", 1)[1].split(b"\x1b", 1)[0].decode()
-                auth = ":name=UGFzdGUgZXZlbnQ=:pw=" + password
+                auth = paste_password(event)
                 p.write(kitty(".", extra=auth))
                 listing = request(peer); assert listing["list"] and not listing["mimes"] and not listing["granted"]
                 reply(peer, listing, available=["text/plain"])
@@ -214,8 +213,8 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
                     before = len(p.bytes())
                     peer.send("user-paste", serial=serial, destination="clipboard", epoch=1, mimes=["text/plain"])
                     event = wait_for(lambda: p.bytes()[before:] if b"status=DONE" in p.bytes()[before:] else None)
-                    password = event.split(b":pw=", 1)[1].split(b"\x1b", 1)[0].decode()
-                    p.write(kitty(extra=":name=UGFzdGUgZXZlbnQ=:pw=" + password))
+                    auth = paste_password(event)
+                    p.write(kitty(extra=auth))
                     req = request(peer); assert req["granted"]
                     if serial == 2:
                         reply(peer, req, status="io_error", epoch=0)
@@ -230,16 +229,16 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
                 wait_for(lambda: fixture.rpc("_metadata", pane=p.pane)["meta"]["title"] == "PASTE_MODE")
                 peer.send("user-paste", serial=1, destination="clipboard", epoch=1, mimes=["text/plain"])
                 event = wait_for(lambda: p.bytes() if b"status=DONE" in p.bytes() else None)
-                password = event.split(b":pw=", 1)[1].split(b"\x1b", 1)[0].decode()
-                p.write(kitty(extra=":loc=primary:name=UGFzdGUgZXZlbnQ=:pw=" + password))
+                auth = paste_password(event)
+                p.write(kitty(extra=":loc=primary" + auth))
                 wait_for(lambda: b"status=EPERM" in p.bytes())
                 # A new deliberate paste creates a fresh grant, then a clipboard change revokes it.
                 before = len(p.bytes())
                 peer.send("user-paste", serial=2, destination="clipboard", epoch=1, mimes=["text/plain"])
                 event = wait_for(lambda: p.bytes()[before:] if b"status=DONE" in p.bytes()[before:] else None)
-                password = event.split(b":pw=", 1)[1].split(b"\x1b", 1)[0].decode()
+                auth = paste_password(event)
                 peer.send("clipboard-changed", destination="clipboard", epoch=2); peer.barrier(1)
-                p.write(kitty(extra=":name=UGFzdGUgZXZlbnQ=:pw=" + password))
+                p.write(kitty(extra=auth))
                 req = request(peer); assert not req["granted"]
                 peer.close(); peers.remove(peer)
                 wait_for(lambda: b"status=EBUSY" in p.bytes() or b"status=EPERM" in p.bytes())

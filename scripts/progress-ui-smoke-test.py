@@ -10,7 +10,7 @@ from gi.repository import Atspi
 
 from cargo_test_support import cargo_binary
 from progress_test_support import ProgressProbe
-from test_support import AccessibilityFixture, AppFixture, descendants, scenario, wait_accessible, wait_for
+from test_support import AccessibilityFixture, AppFixture, descendants, scenario, showing_objects, wait_accessible, wait_for
 from wayland_test_support import ensure_wayland_session
 
 ensure_wayland_session()
@@ -36,9 +36,8 @@ with (artifacts / "progress-ui-smoke.log").open("w") as log, AccessibilityFixtur
     probe = ProgressProbe(fixture, pane)
 
     def indicators(value_text=None):
-        return [obj for obj in descendants(Atspi.get_desktop(0)) if obj.get_process_id() == app.pid
-            and obj.get_role_name() == "progress bar" and obj.get_name() == "Progress"
-            and obj.get_state_set().contains(Atspi.StateType.SHOWING)
+        return [obj for obj in showing_objects(app.pid)
+            if obj.get_role_name() == "progress bar" and obj.get_name() == "Progress"
             and (value_text is None or Atspi.Value.get_text(obj.get_value_iface()) == value_text)]
 
     def check_value(state, percentage):

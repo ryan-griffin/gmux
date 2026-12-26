@@ -130,6 +130,9 @@ impl Connections {
     pub fn local_daemon(&self) -> Option<DaemonId> {
         self.local
     }
+    pub fn local_connected(&self) -> bool {
+        self.local.is_some_and(|id| self.connected(id))
+    }
     pub fn enable_local(&mut self, machine: Machine) {
         let daemon = machine.daemon;
         if self.local.is_some_and(|id| id != daemon) {

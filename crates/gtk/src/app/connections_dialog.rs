@@ -501,25 +501,27 @@ impl Ui {
             let daemon = remote.daemon;
             remove.connect_activated(move |_| {
                 let Some(ui) = weak.upgrade() else { return };
-                let confirmation = adw::AlertDialog::builder()
-                    .heading(format!("Remove {name}?"))
-                    .body("Its tabs will disappear from the sidebar. Remote terminals will keep running")
-                    .build();
-                confirmation.add_response("cancel", "Cancel");
-                confirmation.add_response("remove", "Remove Connection");
-                confirmation.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
-                confirmation.set_default_response(Some("cancel"));
-                confirmation.set_close_response("cancel");
+                let confirmation = dialogs::destructive_dialog(
+                    &format!("Remove {name}?"),
+                    "Its tabs will disappear from the sidebar. Remote terminals will keep running",
+                    "Remove Connection",
+                );
                 let weak = weak.clone();
                 let editor = editor.clone();
                 let name = name.clone();
-                confirmation.connect_response(Some("remove"), move |_, _| {
+                confirmation.connect_response(Some("confirm"), move |_, _| {
                     let Some(ui) = weak.upgrade() else { return };
                     editor.begin(None);
                     let editor = editor.clone();
-                    ui.request_configuration(ConfigurationRequest::ConnectionRemove { connection: name.clone(), daemon: Some(daemon) }, move |_, result| {
-                        editor.finish(result.map(|_| ()));
-                    });
+                    ui.request_configuration(
+                        ConfigurationRequest::ConnectionRemove {
+                            connection: name.clone(),
+                            daemon: Some(daemon),
+                        },
+                        move |_, result| {
+                            editor.finish(result.map(|_| ()));
+                        },
+                    );
                 });
                 confirmation.present(Some(&ui.window));
             });
@@ -615,13 +617,7 @@ impl Ui {
                 }));
             });
         });
-        dialog.present(Some(&self.window));
-        if let Some(button) = default_button.upgrade() {
-            dialog.set_default_widget(Some(&button));
-        }
-        if let Some(name) = initial_focus.upgrade() {
-            dialog.set_focus(Some(&name));
-        }
+        management::present_editor(&dialog, &self.window, &default_button, &initial_focus);
     }
 
     fn local_connection_editor(
@@ -813,19 +809,15 @@ impl Ui {
                 );
             };
             if confirm_stop {
-                let confirm = adw::AlertDialog::builder()
-                    .heading("Stop Local Daemon?")
-                    .body("All terminals managed by this daemon will stop, including those used by other clients. Remote terminals will keep running")
-                    .build();
-                confirm.add_response("cancel", "Cancel");
-                confirm.add_response("stop", "Stop Daemon");
-                confirm.set_response_appearance("stop", adw::ResponseAppearance::Destructive);
-                confirm.set_default_response(Some("cancel"));
-                confirm.set_close_response("cancel");
+                let confirm = dialogs::destructive_dialog(
+                    "Stop Local Daemon?",
+                    "All terminals managed by this daemon will stop, including those used by other clients. Remote terminals will keep running",
+                    "Stop Daemon",
+                );
                 let weak = Rc::downgrade(&ui);
                 let apply = RefCell::new(Some(apply));
                 confirm.connect_response(None, move |_, response| {
-                    if response == "stop" {
+                    if response == "confirm" {
                         if let (Some(ui), Some(apply)) = (weak.upgrade(), apply.borrow_mut().take()) {
                             apply(&ui);
                         }
@@ -838,13 +830,7 @@ impl Ui {
                 apply(&ui);
             }
         });
-        dialog.present(Some(&self.window));
-        if let Some(button) = default_button.upgrade() {
-            dialog.set_default_widget(Some(&button));
-        }
-        if let Some(name) = initial_focus.upgrade() {
-            dialog.set_focus(Some(&name));
-        }
+        management::present_editor(&dialog, &self.window, &default_button, &initial_focus);
     }
 }
 

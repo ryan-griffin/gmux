@@ -44,39 +44,30 @@ impl Ui {
         ))
     }
     pub(super) fn new_tab(self: &Rc<Self>) {
-        self.create_tab(None, None, self.selected_workspace())
+        let destination = self.sessions.borrow().default_daemon();
+        if let Some(destination) = destination {
+            self.create_tab_on(destination, None, self.selected_workspace());
+        } else {
+            self.manage_connections();
+        }
     }
     pub(super) fn new_tab_on_machine(self: &Rc<Self>, daemon: model::DaemonId) {
         if !self.sessions.borrow().connected(daemon) {
             return;
         }
-        self.create_tab_on(daemon, None, None, self.selected_workspace());
-    }
-    pub(super) fn create_tab(
-        self: &Rc<Self>,
-        directory: Option<PathBuf>,
-        name: Option<String>,
-        workspace: Option<u64>,
-    ) {
-        let destination = self.sessions.borrow().default_daemon();
-        if let Some(destination) = destination {
-            self.create_tab_on(destination, directory, name, workspace);
-        } else {
-            self.manage_connections();
-        }
+        self.create_tab_on(daemon, None, self.selected_workspace());
     }
     pub(super) fn create_tab_on(
         self: &Rc<Self>,
         daemon: model::DaemonId,
         directory: Option<PathBuf>,
-        name: Option<String>,
         workspace: Option<u64>,
     ) {
         self.command_on(
             Command::New {
                 directory_base: None,
                 directory,
-                name,
+                name: None,
                 workspace: Some(workspace),
             },
             Some(daemon),
@@ -88,11 +79,7 @@ impl Ui {
             },
         );
     }
-    pub(super) fn restore_tab(
-        self: &Rc<Self>,
-        saved: TabState,
-        prepend: bool,
-    ) -> anyhow::Result<()> {
+    pub(super) fn restore_tab(self: &Rc<Self>, saved: TabState) -> anyhow::Result<()> {
         saved.validate()?;
         let ids = saved.layout.ids();
         anyhow::ensure!(
@@ -254,51 +241,43 @@ impl Ui {
         row.add_controller(keys);
         self.changing.set(true);
         self.stack.add_named(&content, Some(&saved.id.to_string()));
-        if prepend {
-            self.sidebar.prepend(&row);
-        } else {
-            self.sidebar.append(&row);
-        }
-        let position = if prepend { 0 } else { self.tabs.borrow().len() };
+        self.sidebar.append(&row);
         let unread: HashSet<_> = panes
             .iter()
             .filter_map(|(&id, pane)| pane.unread().then_some(id))
             .collect();
-        self.tabs.borrow_mut().insert(
-            position,
-            Tab {
-                id: saved.id,
-                created_at: saved.created_at,
-                name: saved.name,
-                custom_name: saved.custom_name,
-                workspace: saved.workspace.filter(|id| {
-                    self.catalog
-                        .borrow()
-                        .workspaces
-                        .iter()
-                        .any(|workspace| workspace.id == *id)
-                }),
-                layout: Rc::new(RefCell::new(saved.layout)),
-                panes,
-                active,
-                content,
-                row,
-                name_label,
-                machine_icon,
-                machine_icon_kind: Some(kind),
-                machine_label,
-                machine_box,
-                workspace_label,
-                path_label,
-                branch_box,
-                branch_label,
-                unread,
-                activity,
-                menu,
-                menu_state: None,
-            },
-        );
-        self.refresh_tab_activity(&self.tabs.borrow()[position]);
+        self.tabs.borrow_mut().push(Tab {
+            id: saved.id,
+            created_at: saved.created_at,
+            name: saved.name,
+            custom_name: saved.custom_name,
+            workspace: saved.workspace.filter(|id| {
+                self.catalog
+                    .borrow()
+                    .workspaces
+                    .iter()
+                    .any(|workspace| workspace.id == *id)
+            }),
+            layout: Rc::new(RefCell::new(saved.layout)),
+            panes,
+            active,
+            content,
+            row,
+            name_label,
+            machine_icon,
+            machine_icon_kind: Some(kind),
+            machine_label,
+            machine_box,
+            workspace_label,
+            path_label,
+            branch_box,
+            branch_label,
+            unread,
+            activity,
+            menu,
+            menu_state: None,
+        });
+        self.refresh_tab_activity(self.tabs.borrow().last().unwrap());
         self.changing.set(false);
         self.rebuild(saved.id);
         self.refresh_client_ui();

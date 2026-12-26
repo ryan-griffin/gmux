@@ -155,7 +155,8 @@ def directory_path(value):
 
 
 class Client:
-    def __init__(self, fixture, pane, *, connection=None, address=None, token=None, graphics=True):
+    def __init__(self, fixture, pane, *, connection=None, address=None, token=None, graphics=True,
+                 subscribe=True):
         if connection:
             catalog = json.loads((fixture.config / "connections.json").read_text())
             remote = next(remote for remote in catalog["remotes"] if remote["name"] == connection)
@@ -163,6 +164,7 @@ class Client:
             if remote["authentication"]["mode"] == "token":
                 token = Path(directory_path(remote["authentication"]["file"])).read_text().rstrip("\r\n")
         self.pane = pane
+        self.received_bytes = 0
         if address:
             if address.startswith("["):
                 host, _, suffix = address[1:].partition("]")
@@ -202,10 +204,11 @@ class Client:
         self.send("attach", version=PROTOCOL_VERSION, daemon=hello["daemon"], graphics=graphics)
         if address:
             self.socket = CompressedSocket(self.socket)
-        self.send("subscribe", panes=[pane])
+        if subscribe:
+            self.send("subscribe", panes=[pane])
 
     def send(self, method, **params):
-        self.socket.sendall((json.dumps(dict(method=method, pane=self.pane, **params)) + "\n").encode())
+        self.socket.sendall((json.dumps(dict(dict(method=method, pane=self.pane), **params)) + "\n").encode())
 
     def exact(self, size):
         data = bytearray()
@@ -213,6 +216,7 @@ class Client:
             part = self.socket.recv(size - len(data))
             assert part, "Client disconnected"
             data.extend(part)
+        self.received_bytes += size
         return data
 
     def read_record(self):

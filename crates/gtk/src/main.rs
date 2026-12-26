@@ -3,7 +3,6 @@ mod client;
 mod accessible_terminal;
 mod activity;
 mod app;
-mod bidi;
 mod clipboard;
 mod commands;
 mod find_field;
@@ -177,9 +176,7 @@ fn workspace_directories(
         directories.insert(
             serde_json::from_value(connection["daemon"].clone())?,
             if connection["local"] == true {
-                std::path::absolute(gmux_platform::unix::paths::expand_home(
-                    std::path::Path::new(path),
-                ))?
+                gmux_platform::unix::paths::absolute(std::path::Path::new(path))?
             } else {
                 PathBuf::from(path)
             },
@@ -264,9 +261,7 @@ fn main() -> anyhow::Result<()> {
                 } => serde_json::to_value(LayoutCommand::WorkspaceAdd {
                     name,
                     directory: directory
-                        .map(|path| {
-                            std::path::absolute(gmux_platform::unix::paths::expand_home(&path))
-                        })
+                        .map(|path| gmux_platform::unix::paths::absolute(&path))
                         .transpose()?,
                     directories: workspace_directories(&connection_directory)?,
                     tab: None,
@@ -280,9 +275,7 @@ fn main() -> anyhow::Result<()> {
                     workspace: id,
                     name,
                     directory: directory
-                        .map(|path| {
-                            std::path::absolute(gmux_platform::unix::paths::expand_home(&path))
-                        })
+                        .map(|path| gmux_platform::unix::paths::absolute(&path))
                         .transpose()?,
                     directories: None,
                     directory_updates: workspace_directories(&connection_directory)?,

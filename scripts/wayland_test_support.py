@@ -234,9 +234,13 @@ class WaylandInput:
         self.call(REMOTE, self.remote, REMOTE + ".Session", "NotifyKeyboardKeycode", "(ub)",
                   (code, pressed))
 
-    def button(self, pressed):
+    def tap(self, keysym):
+        self.key(keysym, True)
+        self.key(keysym, False)
+
+    def button(self, pressed, code=272):
         self.call(REMOTE, self.remote, REMOTE + ".Session", "NotifyPointerButton", "(ib)",
-                  (272, pressed))
+                  (code, pressed))
 
     def move(self, x, y):
         self.call(REMOTE, self.remote, REMOTE + ".Session", "NotifyPointerMotionAbsolute",

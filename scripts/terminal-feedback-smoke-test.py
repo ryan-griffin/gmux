@@ -11,7 +11,7 @@ from gi.repository import Atspi, Gdk
 
 from cargo_test_support import cargo_binary
 from test_support import (AccessibilityFixture, AppFixture, assert_stays,
-                          create_tab_when_connected, descendants, scenario,
+                          create_tab_when_connected, scenario, showing_objects,
                           wait_accessible, wait_for)
 from wayland_test_support import ensure_wayland_session, WaylandInput
 
@@ -39,9 +39,7 @@ with (artifacts / "terminal-feedback.log").open("w") as log, AccessibilityFixtur
     wait_for(lambda: desktop.rpc("renderer-info")["viewport"]["width"] > 0)
 
     def showing(text, role=None):
-        return [node for node in descendants(Atspi.get_desktop(0))
-                if node.get_process_id() == app.pid and text in node.get_name()
-                and node.get_state_set().contains(Atspi.StateType.SHOWING)
+        return [node for node in showing_objects(app.pid) if text in node.get_name()
                 and (role is None or node.get_role_name() == role)]
 
     def click(text):

@@ -583,7 +583,7 @@ impl Ui {
             glib::Propagation::Stop
         });
         for saved in session.tabs {
-            if let Err(error) = ui.restore_tab(saved, false) {
+            if let Err(error) = ui.restore_tab(saved) {
                 ui.message(&format!("Could not restore a tab: {error}"));
             }
         }
@@ -961,13 +961,7 @@ impl Ui {
             result.unwrap_or_else(|error| gmux_platform::unix::ipc::error_response(&error))
         };
         if matches!(request, Request::Public(PublicRequest::Quit)) {
-            let local_connected = {
-                let sessions = ui.sessions.borrow();
-                sessions
-                    .local_daemon()
-                    .is_some_and(|id| sessions.connected(id))
-            };
-            if local_connected {
+            if ui.sessions.borrow().local_connected() {
                 ui.save_session();
                 ui.request_stop(Some(state), move |ui, result| {
                     let result = result.and_then(|value| Ok(serde_json::to_value(value)?));

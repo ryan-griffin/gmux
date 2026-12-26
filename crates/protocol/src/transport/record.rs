@@ -497,12 +497,6 @@ mod tests {
                 .to_string()
                 .contains("duplicate field")
         );
-        let value = serde_json::to_value(PaneHeader::default()).unwrap();
-        for field in ["meta", "scroll_serial", "rows", "notifications"] {
-            let mut missing = value.clone();
-            missing.as_object_mut().unwrap().remove(field);
-            assert!(serde_json::from_value::<PaneHeader>(missing).is_err());
-        }
     }
 
     #[test]

@@ -7,9 +7,6 @@
 #include <string.h>
 #include <time.h>
 
-// Build against either revision; older bridges retain every visited view.
-void gmux_engine_view_set_active(GmuxView *, bool) __attribute__((weak));
-
 static size_t allocations, allocated_bytes, live_bytes;
 static bool count_allocations;
 static void *allocate(void *ctx, size_t len, uint8_t alignment, uintptr_t ra) {
@@ -88,7 +85,7 @@ int main(int argc, char **argv) {
     GmuxViewBudget *view_budget=gmux_engine_view_budget_new(128 * 1024 * 1024, 10000);
     GmuxEngine *engine = gmux_engine_new(NULL, event);
     assert(engine);
-    assert(!gmux_engine_resize(engine, 160, 48, 8, 16));
+    assert(!gmux_engine_resize(engine, 160, 48, 8, 16, 0, 0));
     SavedCell *cells = calloc(160 * 48, sizeof(*cells));
     SavedCell *held_cells = calloc(160 * 48, sizeof(*held_cells));
     GmuxView **views = calloc(count, sizeof(*views));
@@ -111,7 +108,7 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < count; i++) snapshot(engine, views[i], held_cells, 'A');
     write_text(engine, "\x1b[?2026l");
     for (size_t i = visible; i < count; i++) {
-        if (gmux_engine_view_set_active) gmux_engine_view_set_active(views[i], false);
+        gmux_engine_view_set_active(views[i], false);
     }
     for (size_t i = 0; i < 30; i++) {
         write_text(engine, "\x1b[?2026h\x1b[HAX\x1b[?2026l");

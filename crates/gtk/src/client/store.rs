@@ -77,21 +77,8 @@ pub struct Store {
     editing: Mutex<()>,
 }
 impl Store {
-    /// Different clients can choose independent profiles without changing the daemon.
-    pub fn open(profile: &str) -> anyhow::Result<Arc<Self>> {
-        anyhow::ensure!(
-            !profile.is_empty()
-                && profile
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
-            "Invalid client profile"
-        );
-        Self::at(
-            storage::config_dir()
-                .join("clients")
-                .join(profile)
-                .join("state.json"),
-        )
+    pub fn open() -> anyhow::Result<Arc<Self>> {
+        Self::at(storage::config_dir().join("clients/gtk/state.json"))
     }
     pub(super) fn at(path: PathBuf) -> anyhow::Result<Arc<Self>> {
         let mut state: Snapshot = storage::load_at(&path)?;
@@ -450,7 +437,7 @@ fn validate_directories(
 ) -> anyhow::Result<()> {
     for (&machine, directory) in directories.iter_mut() {
         if Some(machine) == local {
-            *directory = std::path::absolute(expand_home(directory))?;
+            *directory = gmux_platform::unix::paths::absolute(directory)?;
             anyhow::ensure!(directory.is_dir(), "Choose an existing directory");
         } else {
             anyhow::ensure!(

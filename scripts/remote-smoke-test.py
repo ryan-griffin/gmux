@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Check direct remote clients, authentication, saved destinations, and daemon isolation."""
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 import json
 import os
@@ -9,7 +8,6 @@ import secrets
 import shlex
 import socket
 import subprocess
-import time
 
 from cargo_test_support import cargo_binary
 from stream_test_support import clipboard_value, Client, PROTOCOL_VERSION
@@ -41,7 +39,6 @@ def handshake(address, **params):
 
 def no_local_daemon(fixture):
     assert not Path(fixture.env["GMUX_SOCKET"]).exists()
-    assert not Path(fixture.env["GMUX_SOCKET"] + ".remote-stream").exists()
     for name in ("daemon-id.json", "execution.json", "remote-access.json", "daemon.log"):
         assert not (fixture.config / name).exists(), name
 
@@ -145,12 +142,10 @@ with (artifacts / "remote-smoke.log").open("w") as log, \
         connection.sendall(b'{"method":"state"}\n')
         state = json.loads(reader.readline())
         assert state["daemon"] == identity
-        assert "remotes" not in state and "catalog" not in state
         reader.close()
         connection.close()
         for method in ("connection-list", "connection-add", "_connection-call", "workspace-add"):
             assert "error" in rpc(server.env["GMUX_SOCKET"], method, client=False, check=False)
-        assert not Path(server.env["GMUX_SOCKET"] + ".remote-stream").exists()
 
     with scenario("saved connections run CLI commands without a local daemon"):
         command(client, "connection", "add", address, "--name", "server", "--auth", "token", "--token-file", token_file)
@@ -357,7 +352,6 @@ Path(output).write_bytes(data)
         assert command(other, "status", "--connection", "local")["pid"] == other_process.pid
         assert command(other, "rpc", json.dumps({"method":"remote-access-get"}))["running"] is True
         assert (other.config / "connections.json").read_text() == "broken client settings"
-        assert not Path(other.env["GMUX_SOCKET"] + ".remote-stream").exists()
 
     with scenario("local remote access persists separately and shuts down existing remote streams"):
         command(client, "connection", "add", address, "--name", "server", "--auth", "token", "--token-file", token_file)
