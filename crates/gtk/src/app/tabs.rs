@@ -429,6 +429,11 @@ impl Ui {
         self.restore_focus(focused);
     }
     pub(super) fn restore_focus(self: &Rc<Self>, focused: Option<gtk::Widget>) {
+        // Focus is cleared while the window crosses the sidebar breakpoint, and
+        // `restore_crossing_focus` restores it in the next frame.
+        if self.crossing_focus.borrow().is_some() {
+            return;
+        }
         if let Some(widget) = focused.as_ref().filter(|widget| widget.is_mapped()) {
             // Keep the query and cursor in an entry instead of selecting all its text.
             if let Some(text) = widget.downcast_ref::<gtk::Text>() {
