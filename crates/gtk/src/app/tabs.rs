@@ -430,8 +430,10 @@ impl Ui {
     }
     pub(super) fn restore_focus(self: &Rc<Self>, focused: Option<gtk::Widget>) {
         if let Some(widget) = focused.as_ref().filter(|widget| widget.is_mapped()) {
-            // Grabbing focus again would select all the text in an entry.
-            if self.focus_widget().as_ref() != Some(widget) {
+            // Keep the query and cursor in an entry instead of selecting all its text.
+            if let Some(text) = widget.downcast_ref::<gtk::Text>() {
+                text.grab_focus_without_selecting();
+            } else {
                 widget.grab_focus();
             }
         } else if let Some(dialog) = self.window.visible_dialog() {

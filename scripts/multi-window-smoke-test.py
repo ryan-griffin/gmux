@@ -10,8 +10,9 @@ import sys
 from unittest.mock import patch
 
 import gi
+gi.require_version("Gdk", "4.0")
 gi.require_version("GioUnix", "2.0")
-from gi.repository import Gio, GioUnix
+from gi.repository import Gdk, Gio, GioUnix
 
 from clipboard_test_support import check_html
 from progress_test_support import ProgressProbe
@@ -254,6 +255,58 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
         fixture.rpc("rename", window=first, tab=other["tab"], name="Project")
         fixture.rpc("resize", window=first, width=1120, height=740)
         wait_for(lambda: not state(first)["sidebar_collapsed"])
+        fixture.rpc("focus", window=first, pane=pane)
+
+    with scenario("using the sidebar in a narrow window keeps its wide visibility and the saved default"), WaylandInput() as native:
+        def saved():
+            return json.loads(fixture.settings_path.read_text())["show_sidebar"]
+        def resize(width, collapsed, visible):
+            fixture.rpc("resize", window=first, width=width, height=740)
+            wait_for(lambda: (state(first)["sidebar_collapsed"], state(first)["sidebar_visible"]) == (collapsed, visible),
+                     message=f"Resizing to {width} did not leave the sidebar {'open' if visible else 'closed'}")
+            time.sleep(.3)  # Crossing the breakpoint hides the content for a frame
+        def search_tabs():
+            fixture.rpc("action", window=first, name="search-tabs")
+            wait_for(lambda: state(first)["sidebar_visible"]
+                     and fixture.rpc("renderer-info", window=first)["window_active"])
+            time.sleep(.3)
+        def terminal_focused():
+            wait_for(lambda: fixture.rpc("renderer-info", window=first, pane=pane)["viewport"]["focused"],
+                     message="Resizing did not leave the terminal focused")
+        # The other window hid its sidebar last, so the saved default differs from this window.
+        assert state(first)["sidebar_visible"] and not saved()
+        resize(500, True, False)
+        search_tabs()
+        type_text("o")
+        wait_for(lambda: state(first)["tab_search"] == "o")
+        resize(1120, False, True)
+        type_text("r")
+        wait_for(lambda: state(first)["tab_search"] == "or", message="Widening moved focus or selected the query")
+        fixture.rpc("search-tabs", window=first, query="")
+        for visible in (True, False):
+            if not visible:
+                fixture.rpc("action", window=first, name="sidebar")
+                fixture.rpc("action", window=second, name="sidebar")
+                wait_for(saved, message="Showing the sidebar in a wide window was not saved")
+            default = saved()
+            if visible:
+                search_tabs()
+            resize(500, True, False)
+            terminal_focused()
+            search_tabs()
+            assert saved() == default, "Opening the overlay changed the saved default"
+            native.key(Gdk.KEY_Return, True)
+            native.key(Gdk.KEY_Return, False)
+            wait_for(lambda: not state(first)["sidebar_visible"], message="Picking a tab left the overlay open")
+            resize(1120, False, visible)
+            terminal_focused()
+            assert saved() == default, "Using the overlay changed the saved default"
+        resize(500, True, False)
+        search_tabs()
+        resize(1120, False, False)
+        terminal_focused()
+        fixture.rpc("action", window=first, name="sidebar")
+        fixture.rpc("action", window=second, name="sidebar")
         fixture.rpc("focus", window=first, pane=pane)
 
     with scenario("a terminal keeps receiving input when its tab's other panes change"), WaylandInput() as native:
