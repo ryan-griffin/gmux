@@ -91,6 +91,8 @@ pub struct Ui {
     app: adw::Application,
     window: adw::ApplicationWindow,
     split: adw::OverlaySplitView,
+    /// Whether the sidebar shows beside the terminal when the window is wide enough.
+    wide_sidebar: Cell<bool>,
     stack: gtk::Stack,
     sidebar: gtk::ListBox,
     sidebar_search: gtk::SearchEntry,

@@ -216,6 +216,10 @@ Find combines a text field, match count, and clear button. Preferences apply
 font, cursor, color scheme, and pane-title changes to existing panes. Each window keeps
 its own sidebar visibility and zoom.
 
+In a narrow window the sidebar is an overlay that starts closed and closes again
+when a tab is picked. Opening or closing it there is temporary: widening the window
+restores its earlier sidebar visibility, and the default for new windows is unchanged.
+
 The terminal exposes read-only viewport text, caret, selection, and cell
 geometry through `GtkAccessibleText`. See [terminal rendering](renderer.md).
 

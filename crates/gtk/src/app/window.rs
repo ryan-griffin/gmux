@@ -262,6 +262,7 @@ impl Ui {
             clipboard,
             app: app.clone(),
             window,
+            wide_sidebar: Cell::new(split.shows_sidebar()),
             split,
             stack,
             sidebar,
@@ -395,12 +396,42 @@ impl Ui {
         ui.split.connect_show_sidebar_notify(move |split| {
             if let Some(ui) = weak.upgrade() {
                 let visible = split.shows_sidebar();
+                // A collapsed sidebar is a temporary overlay, not a layout choice.
+                if split.is_collapsed() || ui.wide_sidebar.replace(visible) == visible {
+                    return;
+                }
                 // Existing windows keep their own visibility. Save only the
                 // default for future windows in the shared preferences.
                 if ui.settings.borrow().show_sidebar != visible {
                     ui.settings.borrow_mut().show_sidebar = visible;
                     ui.persist_settings();
                 }
+            }
+        });
+        let weak = Rc::downgrade(&ui);
+        ui.split.connect_collapsed_notify(move |split| {
+            if let Some(ui) = weak.upgrade() {
+                let visible = !split.is_collapsed() && ui.wide_sidebar.get();
+                let focused = ui.focus_widget().filter(|widget| {
+                    visible
+                        || split
+                            .sidebar()
+                            .is_none_or(|sidebar| !widget.is_ancestor(&sidebar))
+                });
+                split.set_show_sidebar(visible);
+                // Crossing the breakpoint unmaps the content for a frame, which can lose
+                // its focus. Restore it afterwards, or leave a hidden sidebar.
+                let weak = Rc::downgrade(&ui);
+                ui.window.add_tick_callback(move |_, _| {
+                    let Some(ui) = weak.upgrade() else {
+                        return glib::ControlFlow::Break;
+                    };
+                    if !ui.split.is_mapped() {
+                        return glib::ControlFlow::Continue;
+                    }
+                    ui.restore_focus(focused.clone());
+                    glib::ControlFlow::Break
+                });
             }
         });
         let weak = Rc::downgrade(&ui);
@@ -769,7 +800,7 @@ impl Ui {
     }
 
     fn width_with_sidebar(&self, content_width: i32) -> i32 {
-        if !self.split.shows_sidebar() {
+        if !self.wide_sidebar.get() {
             return content_width;
         }
         let settings = self.split.settings();
