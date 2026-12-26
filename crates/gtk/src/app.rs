@@ -93,6 +93,9 @@ pub struct Ui {
     split: adw::OverlaySplitView,
     /// Whether the sidebar shows beside the terminal when the window is wide enough.
     wide_sidebar: Cell<bool>,
+    /// The focus to restore once the window has crossed the sidebar breakpoint. The
+    /// inner value is `None` when nothing had focus.
+    crossing_focus: RefCell<Option<Option<gtk::Widget>>>,
     stack: gtk::Stack,
     sidebar: gtk::ListBox,
     sidebar_search: gtk::SearchEntry,

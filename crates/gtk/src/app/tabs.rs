@@ -452,6 +452,22 @@ impl Ui {
             self.show_tab(id, true);
         }
     }
+    /// Restore focus after crossing the sidebar breakpoint, leaving a hidden sidebar.
+    pub(super) fn restore_crossing_focus(self: &Rc<Self>) {
+        // The window has crossed again. Its next frame restores focus.
+        if !self.split.is_mapped() {
+            return;
+        }
+        let Some(focused) = self.crossing_focus.take() else {
+            return;
+        };
+        let hidden = self.split.sidebar().filter(|_| !self.split.shows_sidebar());
+        self.restore_focus(focused.filter(|widget| {
+            hidden
+                .as_ref()
+                .is_none_or(|sidebar| !widget.is_ancestor(sidebar))
+        }));
+    }
     pub(super) fn focus_widget(&self) -> Option<gtk::Widget> {
         gtk::prelude::GtkWindowExt::focus(&self.window)
     }
