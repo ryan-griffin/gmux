@@ -419,17 +419,26 @@ impl Ui {
                             .is_none_or(|sidebar| !widget.is_ancestor(&sidebar))
                 });
                 split.set_show_sidebar(visible);
+                let unchanged = ui.focus_widget();
                 // Crossing the breakpoint unmaps the content for a frame, which can lose
-                // its focus. Restore it afterwards, or leave a hidden sidebar.
+                // its focus. Libadwaita maps it again in this next frame. Restore focus
+                // before handling more input, unless something else took it meanwhile.
                 let weak = Rc::downgrade(&ui);
                 ui.window.add_tick_callback(move |_, _| {
                     let Some(ui) = weak.upgrade() else {
                         return glib::ControlFlow::Break;
                     };
-                    if !ui.split.is_mapped() {
-                        return glib::ControlFlow::Continue;
-                    }
-                    ui.restore_focus(focused.clone());
+                    let focused = ui
+                        .focus_widget()
+                        .filter(|widget| Some(widget) != unchanged.as_ref())
+                        .or_else(|| focused.clone());
+                    let weak = Rc::downgrade(&ui);
+                    glib::idle_add_local_full(glib::Priority::HIGH, move || {
+                        if let Some(ui) = weak.upgrade() {
+                            ui.restore_focus(focused.clone());
+                        }
+                        glib::ControlFlow::Break
+                    });
                     glib::ControlFlow::Break
                 });
             }
