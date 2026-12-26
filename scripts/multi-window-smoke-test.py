@@ -309,32 +309,33 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
         fixture.rpc("action", window=second, name="sidebar")
         fixture.rpc("focus", window=first, pane=pane)
 
-    with scenario("focus requested while a window crosses the breakpoint is kept"), WaylandInput() as native:
+    with scenario("crossing the breakpoint keeps newly requested focus, also when crossing repeatedly"), WaylandInput() as native:
+        def cross(width):
+            fixture.rpc("resize", window=first, width=width, height=740)
+            # Poll without sleeping to act within the frame that crosses the breakpoint.
+            deadline = time.monotonic() + 5
+            while state(first)["sidebar_collapsed"] != (width == 500):
+                assert time.monotonic() < deadline, f"Resizing to {width} did not cross the breakpoint"
+        def check_search(message):
+            time.sleep(.3)
+            type_text("o")
+            wait_for(lambda: state(first)["tab_search"] == "o", message=message)
+            fixture.rpc("search-tabs", window=first, query="")
         other_pane = fixture.rpc("split", window=first, pane=pane)["pane"]
-        for request in ("pane", "search"):
-            for width, collapsed in ((500, True), (1120, False)):
-                fixture.rpc("focus", window=first, pane=pane)
-                wait_for(lambda: fixture.rpc("renderer-info", window=first, pane=pane)["viewport"]["focused"])
-                fixture.rpc("resize", window=first, width=width, height=740)
-                # Poll without sleeping to act within the frame that crosses the breakpoint.
-                deadline = time.monotonic() + 5
-                while state(first)["sidebar_collapsed"] != collapsed:
-                    assert time.monotonic() < deadline, f"Resizing to {width} did not cross the breakpoint"
-                if request == "pane":
-                    fixture.rpc("focus", window=first, pane=other_pane)
-                else:
-                    fixture.rpc("action", window=first, name="search-tabs")
-                time.sleep(.3)
-                if request == "pane":
-                    assert fixture.rpc("renderer-info", window=first, pane=other_pane)["viewport"]["focused"], (
-                        f"Resizing to {width} overrode a newly focused pane")
-                else:
-                    type_text("o")
-                    wait_for(lambda: state(first)["tab_search"] == "o",
-                             message=f"Resizing to {width} took focus from the tab search")
-                    fixture.rpc("search-tabs", window=first, query="")
-                    if collapsed:
-                        fixture.rpc("action", window=first, name="sidebar")
+        for width in (500, 1120):
+            fixture.rpc("focus", window=first, pane=pane)
+            wait_for(lambda: fixture.rpc("renderer-info", window=first, pane=pane)["viewport"]["focused"])
+            cross(width)
+            fixture.rpc("focus", window=first, pane=other_pane)
+            time.sleep(.3)
+            assert fixture.rpc("renderer-info", window=first, pane=other_pane)["viewport"]["focused"], (
+                f"Resizing to {width} overrode a newly focused pane")
+        cross(500)
+        fixture.rpc("action", window=first, name="search-tabs")
+        check_search("Narrowing took focus from the tab search")
+        for width in (1120, 500, 1120):
+            cross(width)
+        check_search("Crossing repeatedly moved focus from the tab search")
         fixture.rpc("close", window=first, pane=other_pane)
         fixture.rpc("focus", window=first, pane=pane)
 

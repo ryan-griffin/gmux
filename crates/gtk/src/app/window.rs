@@ -263,6 +263,7 @@ impl Ui {
             app: app.clone(),
             window,
             wide_sidebar: Cell::new(split.shows_sidebar()),
+            crossing_focus: RefCell::new(None),
             split,
             stack,
             sidebar,
@@ -411,34 +412,36 @@ impl Ui {
         let weak = Rc::downgrade(&ui);
         ui.split.connect_collapsed_notify(move |split| {
             if let Some(ui) = weak.upgrade() {
-                let visible = !split.is_collapsed() && ui.wide_sidebar.get();
-                let focused = ui.focus_widget().filter(|widget| {
-                    visible
-                        || split
-                            .sidebar()
-                            .is_none_or(|sidebar| !widget.is_ancestor(&sidebar))
-                });
-                split.set_show_sidebar(visible);
-                let unchanged = ui.focus_widget();
-                // Crossing the breakpoint unmaps the content for a frame, which can lose
-                // its focus. Libadwaita maps it again in this next frame. Restore focus
-                // before handling more input, unless something else took it meanwhile.
+                // Crossing the breakpoint unmaps the content until the next frame, which
+                // can lose its focus. If the window crosses again before focus is
+                // restored, keep the focus saved first.
+                ui.crossing_focus
+                    .borrow_mut()
+                    .get_or_insert_with(|| ui.focus_widget());
+                split.set_show_sidebar(!split.is_collapsed() && ui.wide_sidebar.get());
+                // Any focus found in the next frame was then requested meanwhile.
+                if ui
+                    .focus_widget()
+                    .is_some_and(|widget| widget.is_ancestor(split))
+                {
+                    gtk::prelude::GtkWindowExt::set_focus(&ui.window, gtk::Widget::NONE);
+                }
                 let weak = Rc::downgrade(&ui);
                 ui.window.add_tick_callback(move |_, _| {
-                    let Some(ui) = weak.upgrade() else {
-                        return glib::ControlFlow::Break;
-                    };
-                    let focused = ui
-                        .focus_widget()
-                        .filter(|widget| Some(widget) != unchanged.as_ref())
-                        .or_else(|| focused.clone());
-                    let weak = Rc::downgrade(&ui);
-                    glib::idle_add_local_full(glib::Priority::HIGH, move || {
-                        if let Some(ui) = weak.upgrade() {
-                            ui.restore_focus(focused.clone());
+                    if let Some(ui) = weak.upgrade() {
+                        if let Some(requested) = ui.focus_widget() {
+                            ui.crossing_focus.replace(Some(Some(requested)));
                         }
-                        glib::ControlFlow::Break
-                    });
+                        // Libadwaita maps the content later in this frame. Restore focus
+                        // after that, but before handling more input.
+                        let weak = weak.clone();
+                        glib::idle_add_local_full(glib::Priority::HIGH, move || {
+                            if let Some(ui) = weak.upgrade() {
+                                ui.restore_crossing_focus();
+                            }
+                            glib::ControlFlow::Break
+                        });
+                    }
                     glib::ControlFlow::Break
                 });
             }
