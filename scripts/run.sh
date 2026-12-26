@@ -30,6 +30,14 @@ fi
 export GMUX_APP_ID="dev.gmux.Gmux.dev$gmux_id"
 export GMUX_SOCKET="$gmux_runtime/gmux.sock"
 export XDG_CONFIG_HOME="$PWD/artifacts/isolated"
+# Help and version output need neither a daemon nor the lock below.
+if [[ ${1:-} == help ]]; then exec "${gmux_binaries[0]}" "$@"; fi
+for gmux_argument; do
+    case $gmux_argument in
+        --) break ;;
+        -h | --help | -V | --version) exec "${gmux_binaries[0]}" "$@" ;;
+    esac
+done
 gmux_settings="$XDG_CONFIG_HOME/gmux/clients/gtk/settings.json"
 if [[ ! -e $gmux_settings ]]; then
     mkdir -p "${gmux_settings%/*}"
@@ -44,7 +52,6 @@ printf '  %q --help\n' "${gmux_binaries[@]}"
 # Runs of the same build share one instance, and each holds a shared lock. The
 # last to exit stops the daemon so the next run never connects to an older build.
 exec 9> "$gmux_runtime/run.lock"
-gmux_build=$(stat -Lc '%i %Y %s' "${gmux_binaries[@]}")
 gmux_waiting=false
 gmux_app=
 gmux_stopping=false
@@ -67,6 +74,8 @@ finish() {
 trap finish EXIT
 trap 'gmux_stopping=true; [[ -z $gmux_app ]] || kill "$gmux_app" 2>/dev/null || true' INT TERM HUP
 while ! "$gmux_stopping"; do
+    # Another run may rebuild the binaries while this one waits.
+    gmux_build=$(stat -Lc '%i %Y %s' "${gmux_binaries[@]}")
     if try_lock -x; then
         # Clear out a daemon left by a killed run, then start this build's own.
         # Starting it here, in its own session, means an interrupted launch
