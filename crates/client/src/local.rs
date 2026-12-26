@@ -58,11 +58,13 @@ impl Launcher {
                     return Err(std::io::Error::last_os_error());
                 }
                 // The daemon outlives its launcher, so it must not keep files such
-                // as locks that the launcher inherited. Older kernels lack this call.
-                libc::close_range(
-                    3,
+                // as locks that the launcher inherited. Older kernels lack this call,
+                // and the libc crate only wraps it for glibc.
+                libc::syscall(
+                    libc::SYS_close_range,
+                    3 as libc::c_uint,
                     libc::c_uint::MAX,
-                    libc::CLOSE_RANGE_CLOEXEC as libc::c_int,
+                    libc::CLOSE_RANGE_CLOEXEC,
                 );
                 Ok(())
             });
