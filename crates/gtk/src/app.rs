@@ -396,8 +396,16 @@ pub fn run(
     connection: Option<String>,
 ) -> anyhow::Result<()> {
     gio::resources_register_include!("gmux.gresource")?;
+    // Development instances need their own D-Bus name, or they would open their
+    // windows in the running app.
+    let id = std::env::var("GMUX_APP_ID").unwrap_or_else(|_| APP_ID.into());
+    anyhow::ensure!(
+        gio::Application::id_is_valid(&id),
+        "GMUX_APP_ID is not a valid application ID: {id}"
+    );
     let application = adw::Application::builder()
-        .application_id(APP_ID)
+        .application_id(id)
+        .resource_base_path("/dev/gmux/Gmux")
         .flags(gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
     application.add_main_option(

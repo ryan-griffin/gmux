@@ -60,7 +60,7 @@ Kitty encoding entries. Bootstrap applies the checked-in
 [media-key patch](../scripts/patches/ghostty-media-keys.patch) to add the seven
 standard [functional-key codes](https://sw.kovidgoyal.net/kitty/keyboard-protocol/#functional-key-definitions).
 It changes no public headers or C/Rust ABI. The source archive revision and
-checksum remain pinned; patched source caches include the patch digest.
+checksum remain pinned; cached builds are keyed by patch contents.
 
 Run `./scripts/bootstrap-ghostty.sh` after changing the patch. The run and install
 scripts also refresh the default library when the bootstrap or patch changes.

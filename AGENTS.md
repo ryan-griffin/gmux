@@ -1,5 +1,7 @@
 # Working on Gmux
 
+## Principles
+
 - Performance, memory usage, and rendering quality are top priorities. Strive for the optimal implementation. Measure changes that affect performance or memory usage.
 - Consider all affected parts when making a change: UI, CLI and socket API, daemon, terminal engine,
   rendering, saved state, etc.
@@ -9,3 +11,8 @@
 - Gmux is pre-alpha. Do not maintain backwards compatibility unless explicitly requested.
 - Keep docs focused on current behavior and usage, and the README useful to
   users. Leave out progress journals and debugging transcripts.
+
+## Testing
+
+- Check with `python3 scripts/check.py`. Use `--only <suites>` while iterating, and add `--native` for UI changes.
+- Run the app with `./scripts/run.sh --isolated`. Plain `run.sh`, and `gmux` inside a Gmux pane, act on the user's live session.
