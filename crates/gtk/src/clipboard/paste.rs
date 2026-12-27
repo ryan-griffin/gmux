@@ -77,16 +77,8 @@ impl Preview {
         let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
         content.append(&destination);
         content.append(&scroll);
-        let dialog = adw::AlertDialog::builder()
-            .heading(heading)
-            .body(warning)
-            .extra_child(&content)
-            .build();
-        dialog.add_response("cancel", "Cancel");
-        dialog.add_response("paste", "Paste Anyway");
-        dialog.set_response_appearance("paste", adw::ResponseAppearance::Destructive);
-        dialog.set_default_response(Some("cancel"));
-        dialog.set_close_response("cancel");
+        let dialog = crate::app::destructive_dialog(heading, &warning, "Paste Anyway");
+        dialog.set_extra_child(Some(&content));
         dialog
     }
 }
