@@ -410,6 +410,22 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
         fixture.rpc("close-tab", window=first, tab=kept["tab"])
         fixture.rpc("focus", window=first, pane=pane)
 
+    with scenario("keys pressed while the command palette opens reach it"), WaylandInput() as native:
+        def focused(pane):
+            return fixture.rpc("renderer-info", window=first, pane=pane)["viewport"]["focused"]
+        def panes():
+            return next(t for t in state(first)["tabs"] if t["id"] == tab)["panes"]
+        wait_for(lambda: focused(pane) and fixture.rpc("renderer-info", window=first)["window_active"])
+        # Libadwaita maps the palette's content two frames after it opens.
+        fixture.rpc("action", window=first, name="palette")
+        native.tap(0xff1b)  # Escape
+        wait_for(lambda: focused(pane), message="Escape did not close the opening palette")
+        fixture.rpc("action", window=first, name="palette")
+        type_text("split down")
+        native.tap(0xff0d)  # Return
+        wait_for(lambda: len(panes()) == 2, message="The opening palette lost its first keys")
+        fixture.rpc("close", window=first, pane=next(p["id"] for p in panes() if p["id"] != pane))
+
     with scenario("split topology syncs while the selected pane and zoom stay local"):
         split = fixture.rpc("split", window=first, pane=pane)
         wait_for(lambda: len(next(t for t in state(second)["tabs"] if t["id"] == tab)["panes"]) == 2)
