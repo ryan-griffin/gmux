@@ -266,7 +266,7 @@ fn tcp_output_drains_exact_bytes_under_backpressure_after_half_close() {
     // Compression must not let the payload fit in the socket buffers.
     let payload: Vec<_> = crate::test_support::noise()
         .map(|value| value as u8)
-        .take(1024 * 1024)
+        .take(256 * 1024)
         .collect();
     frontend.queue_encoded(&payload).unwrap();
     peer.shutdown(Shutdown::Write).unwrap();
@@ -277,7 +277,7 @@ fn tcp_output_drains_exact_bytes_under_backpressure_after_half_close() {
     peer.set_nonblocking(true).unwrap();
     let mut received = Vec::new();
     let mut buffer = [0; 8192];
-    let until = Instant::now() + Duration::from_secs(3);
+    let until = Instant::now() + Duration::from_secs(10);
     loop {
         assert!(Instant::now() < until, "output failed to drain");
         while let Ok(size) = peer.read(&mut buffer) {

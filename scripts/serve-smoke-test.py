@@ -367,10 +367,11 @@ with AppFixture(env={"DISPLAY": "", "WAYLAND_DISPLAY": ""}) as fixture, AppFixtu
             status_and_settings_ms=latencies, viewport_input_ms=viewport_ms), indent=2) + "\n")
 
     with scenario("live listener edits switch between loopback and wildcard addresses on the same port"):
-        incoming(fixture, "--remote-access", "true", "--listen-address", "127.0.0.1:0", "--auth", "none")
-        address = fixture.rpc("status")["bound_address"]
-        port = address.rsplit(":", 1)[1]
-        for destination in (f"0.0.0.0:{port}", address):
+        # A port chosen for loopback alone may be in use on another local address.
+        incoming(fixture, "--remote-access", "true", "--listen-address", "0.0.0.0:0", "--auth", "none")
+        port = fixture.rpc("status")["bound_address"].rsplit(":", 1)[1]
+        address = f"127.0.0.1:{port}"
+        for destination in (address, f"0.0.0.0:{port}"):
             incoming(fixture, "--listen-address", destination)
             assert fixture.rpc("status")["bound_address"] == destination
             assert fixture.rpc("remote-access-get")["remote_access"]["listen_address"] == destination
