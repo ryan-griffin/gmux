@@ -5,12 +5,13 @@
 #   ci/check.sh headless [1/2]     Headless smoke suites, or one shard of them
 #   ci/check.sh native [1/3]       Desktop smoke suites, or one shard of them;
 #                                  needs ci/install-deps.sh --native
+#   ci/check.sh repeat 1/10        One job's share of the runs that ci/repeat.py describes
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mode="${1:-all}" shard="${2:-1/1}"
 case "$mode" in
-    all | rust | headless | native) ;;
-    *) echo "Unknown check: $mode. Use rust, headless, or native." >&2; exit 2 ;;
+    all | rust | headless | native | repeat) ;;
+    *) echo "Unknown check: $mode. Use rust, headless, native, or repeat." >&2; exit 2 ;;
 esac
 mkdir -p artifacts
 exec > >(tee artifacts/ci.log) 2>&1
@@ -38,6 +39,7 @@ PY
 ./scripts/bootstrap-ghostty.sh --no-cache
 
 check_rust() {
+    python3 ci/repeat_test.py
     python3 scripts/check.py --headless --skip-smoke
     python3 - <<'PY'
 import hashlib
@@ -88,11 +90,22 @@ check_headless() {
     python3 scripts/check.py --headless --skip-build --only $(python3 ci/suites.py headless "$shard")
 }
 
-check_native() {
+build_native() {
     python3 scripts/cargo_build.py --examples --log artifacts/cargo-build.jsonl
-    # Software rendering makes the longest suites slower than the default deadline allows.
+}
+
+# Software rendering makes the longest suites slower than the default deadline allows.
+native_suites=(python3 scripts/check.py --native --skip-build --smoke-timeout 900 --only)
+
+check_native() {
+    build_native
     # shellcheck disable=SC2046
-    python3 scripts/check.py --native --skip-build --smoke-timeout 900 --only $(python3 ci/suites.py native "$shard")
+    "${native_suites[@]}" $(python3 ci/suites.py native "$shard")
+}
+
+check_repeat() {
+    build_native
+    python3 ci/repeat.py run "$shard" "${native_suites[@]}"
 }
 
 case "$mode" in

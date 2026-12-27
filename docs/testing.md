@@ -240,6 +240,30 @@ directory. The default deadlines are 1200 seconds per Cargo step and 300 seconds
 per smoke suite; change them with `--build-timeout` and `--smoke-timeout`.
 Ctrl+C, SIGTERM, and SIGHUP stop running suites and their daemons.
 
+### Measure how often desktop suites fail
+
+The **Repeat native suites** workflow repeats desktop suites in the environment of
+the native jobs. Start it from the Actions page, or with:
+
+```sh
+gh workflow run repeat-native.yml --ref my-branch                    # Every suite, 100 times
+gh workflow run repeat-native.yml -f suites="multi-window smoke" -f runs=50
+```
+
+It accepts 1 to 200 runs, spread over at most ten jobs. Each job builds once, then
+runs one suite at a time. A hundred runs of every suite take about two
+hours. A second request for the same branch waits for the first, and a third replaces
+the waiting one.
+
+The run's summary lists each suite's failures, failure rate, and distinct messages,
+and names the artifact and directory with the logs of each failure. Messages that
+differ only in numbers or temporary paths are counted together. If no run fails out
+of 100, the failure rate is probably below 3%.
+
+The workflow is a measurement, not a check, so suite failures leave it green. It turns
+red when the request is invalid or when runs are missing because a job failed or ran
+out of time. Missing runs never count as passes. Do not make it a required check.
+
 ## Synchronized-output cache benchmark
 
 The native benchmark replays a 160 × 48 colored Unicode terminal with visible
