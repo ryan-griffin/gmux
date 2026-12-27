@@ -18,7 +18,7 @@ from clipboard_test_support import check_html
 from progress_test_support import ProgressProbe
 from cargo_test_support import cargo_binary
 from test_support import AppFixture, assert_stays, create_tab_when_connected, directory_value, scenario, stop_process, wait_for
-from wayland_test_support import ensure_wayland_session, WaylandInput
+from wayland_test_support import compositor_paused, ensure_wayland_session, WaylandInput
 
 ensure_wayland_session()
 root = Path(__file__).resolve().parent.parent
@@ -309,7 +309,7 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
         fixture.rpc("action", window=second, name="sidebar")
         fixture.rpc("focus", window=first, pane=pane)
 
-    with scenario("crossing the breakpoint keeps newly requested focus, also when crossing repeatedly"), WaylandInput() as native:
+    with scenario("crossing the breakpoint keeps newly requested focus"), WaylandInput() as native:
         def cross(width):
             fixture.rpc("resize", window=first, width=width, height=740)
             # Poll without sleeping to act within the frame that crosses the breakpoint.
@@ -333,9 +333,8 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
         cross(500)
         fixture.rpc("action", window=first, name="search-tabs")
         check_search("Narrowing took focus from the tab search")
-        for width in (1120, 500, 1120):
-            cross(width)
-        check_search("Crossing repeatedly moved focus from the tab search")
+        cross(1120)
+        check_search("Widening moved focus from the tab search")
         # Shared updates also restore focus, so they must not end the crossing early.
         resizing = True
         def rename():
@@ -356,6 +355,38 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
             renames.result()
         fixture.rpc("close", window=first, pane=other_pane)
         fixture.rpc("focus", window=first, pane=pane)
+
+    # `compositor_paused` needs a window that is idle, so without a blinking cursor, and
+    # drawn by Cairo, since GPU drivers wait for the compositor while drawing.
+    with (scenario("crossing the breakpoint back within a frame keeps focus in the tab search"), WaylandInput() as native,
+          AppFixture(dict(desktop_notifications=False), prefix="gmux-crossing-", env={
+              "GTK_A11Y": "none", "GMUX_APP_ID": "dev.gmux.Gmux.Crossing", "GSK_RENDERER": "cairo"}) as crossing):
+        settings = crossing.path / "config/gtk-4.0/settings.ini"
+        settings.parent.mkdir(parents=True)
+        settings.write_text("[Settings]\ngtk-cursor-blink=false\n")
+        crossing.start_app(cargo_binary("gmux-gtk"), stdout=log, stderr=log)
+        create_tab_when_connected(crossing.env["GMUX_SOCKET"], directory=str(root))
+        def idle():
+            frame = crossing.rpc("renderer-info")["frame_counter"]
+            time.sleep(.2)
+            return crossing.rpc("renderer-info")["frame_counter"] == frame
+        def crossed(narrow):
+            return crossing.rpc("list")["sidebar_collapsed"] == narrow
+        crossing.rpc("resize", width=1120, height=740)
+        wait_for(lambda: crossing.rpc("renderer-info")["window_size"] == [1120, 740])
+        crossing.rpc("action", name="search-tabs")
+        wait_for(lambda: crossing.rpc("renderer-info")["window_active"])
+        wait_for(idle, message="The window kept drawing")
+        # A whole frame at the narrow width would rightly move focus out of the hidden sidebar.
+        with compositor_paused():
+            crossing.rpc("resize", width=500, height=740)
+            wait_for(lambda: crossed(True), message="The paused window did not cross the breakpoint")
+            crossing.rpc("resize", width=1120, height=740)
+        wait_for(lambda: crossed(False))
+        time.sleep(.3)
+        type_text("o")
+        wait_for(lambda: crossing.rpc("list")["tab_search"] == "o",
+                 message="Crossing back moved focus from the tab search")
 
     with scenario("a terminal keeps receiving input when its tab's other panes change"), WaylandInput() as native:
         typed = fixture.rpc("new", window=first, name="Typing")
@@ -593,9 +624,13 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
 
     with scenario("closing one window leaves the other window and all shells alive"):
         daemon_pid = fixture.rpc("status")["pid"]
-        fixture.rpc("focus", window=second, pane=pane)
-        fixture.rpc("focus", window=first, pane=pane)
-        wait_for(lambda: fixture.rpc("renderer-info", window=first, pane=pane)["window_active"])
+        for window in (second, first):
+            fixture.rpc("focus", window=window, pane=pane)
+            # Poll without sleeping to resize within the frame that changes focus. The
+            # compositor's focus event carries the old size, which must not win.
+            deadline = time.monotonic() + 5
+            while not fixture.rpc("renderer-info", window=window, pane=pane)["window_active"]:
+                assert time.monotonic() < deadline, "Focusing a pane did not activate its window"
         for window, dimensions in ((first, [1000, 740]), (second, [760, 540])):
             fixture.rpc("resize", window=window, width=dimensions[0], height=dimensions[1])
             wait_for(lambda: fixture.rpc("renderer-info", window=window, pane=pane)["window_size"] == dimensions)
