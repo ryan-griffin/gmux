@@ -16,8 +16,21 @@ python3 scripts/check.py
 The runner checks formatting, Rust tests, Clippy, builds, linkage, and headless
 smoke suites. Add `--headless` to build and test the protocol, platform support,
 daemon, client library, and CLI packages, without GTK, libadwaita, GLib, or `glib-compile-resources`.
-Add `--native` to include desktop suites in a private Wayland session.
+Add `--native` to include desktop suites, each in its own private Wayland session.
 `--headless` and `--native` cannot be combined.
+
+Each step prints one line with its result, elapsed time, and log in
+`artifacts/check/`. A failed step also prints its full output and the command to
+rerun it. A failed Rust step ends the run. Smoke suites all run even when some
+fail, and the summary repeats the failures. Add `--verbose` to show all output as
+it is written. Steps that stay quiet for 30 seconds are listed as still running.
+
+After making changes, check only what they affect:
+
+```sh
+python3 scripts/check.py --changed
+python3 scripts/check.py --changed --native
+```
 
 Check execution and the client library without a toolkit:
 
@@ -71,10 +84,21 @@ python3 scripts/check.py --only daemon scrollback
 python3 scripts/check.py --headless --only progress
 python3 scripts/check.py --native --only progress-ui
 python3 scripts/check.py --native --skip-build --only renderer multi-window
+python3 scripts/check.py --changed --list
+python3 scripts/check.py --changed HEAD~2
 ```
 
 `--only` selects suites by filename without `-smoke-test.py`; use `smoke` for
 `smoke-test.py`. Desktop suites require `--native`.
+
+`--changed` compares committed, staged, unstaged, and untracked files with the
+merge base of `origin/main`, or of the base you name. It prints which suites it
+chose and why. The rules are in `scripts/check_suites.py`: a changed suite selects
+itself, a support script selects the suites that use it, and a path without a rule
+selects every suite. Documentation selects none. Rust checks still run. Without
+`--native`, the summary names the affected desktop checks and the command to run
+them. Add `--list` to see the selection without running it. `--changed` works with
+`--native`, `--headless`, and `--skip-build`, but not with `--only` or `--skip-smoke`.
 
 `--skip-build` skips Rust checks and reuses executable paths recorded by the
 previous runner build in `artifacts/cargo-build.jsonl`, or
@@ -83,10 +107,9 @@ setting as that build. Rebuild after source or build-configuration changes.
 Running a smoke script directly builds its executables through Cargo unless
 given explicit binary paths.
 
-Headless suites run in parallel, up to four at once depending on the CPU count.
-Set `--jobs` to change that, or `--jobs 1` to run them in order with live output.
-Suites with tight memory, CPU, or latency limits run alone afterward, as do desktop
-suites, which share one compositor. Other suites may record timings while sharing
+Suites run in parallel, up to four at once depending on the CPU count and
+available memory. Set `--jobs` to change that. Suites with tight memory, CPU, or
+latency limits run alone afterward. Other suites may record timings while sharing
 the machine; use `--jobs 1` to compare those.
 
 `--skip-smoke` runs Rust, build, and linkage checks without smoke suites.
@@ -125,8 +148,10 @@ The native suites need PyGObject and these installed components:
 
 The fixture starts a 1280 × 960 headless Mutter monitor with XWayland disabled.
 D-Bus, settings, sockets, shells, and capture services are private. Input stays
-inside this session. It uses Mutter's private RemoteDesktop and ScreenCast
-interfaces, so a Mutter update may require fixture changes.
+inside this session. The fixture uses Mutter's private RemoteDesktop and ScreenCast
+interfaces, so a Mutter update may require fixture changes. Compositor and D-Bus
+logs are in `artifacts/`, named after the suite's script with `-wayland.log` and
+`-session.log` endings.
 
 Use `GSK_RENDERER=vulkan`, `gl`, or `cairo` to select a rendering backend.
 Set `GMUX_TEST_REFRESH_RATE=144` to exercise the native suites on a 144 Hz
@@ -141,9 +166,9 @@ daemon artifact matches the headless build. It does not run native desktop suite
 `ci/install-deps.sh` and `ci/check.sh` provide the same steps for a container run.
 
 Logs, screenshots, and renderer reports go under the Git-ignored `artifacts/`
-directory. The runner stops at the first failure. Its default deadlines are
-1200 seconds per Cargo command and 300 seconds per smoke suite; change them with
-`--build-timeout` and `--smoke-timeout`.
+directory. The default deadlines are 1200 seconds per Cargo step and 300 seconds
+per smoke suite; change them with `--build-timeout` and `--smoke-timeout`.
+Ctrl+C, SIGTERM, and SIGHUP stop running suites and their daemons.
 
 ## Synchronized-output cache benchmark
 
