@@ -19,3 +19,4 @@
 - It prints one line per passing step, and full output and a rerun command for each failure. Logs are in
   `artifacts/check/`. After fixing Rust code, rerun without `--skip-build`.
 - Run the app with `./scripts/run.sh --isolated`. Plain `run.sh`, and `gmux` inside a Gmux pane, act on the user's live session.
+- See and drive the UI with `scripts/desktop.py`: `start`, `inspect`, `click`, `type`, `key`, `screenshot`, `exec gmux …`, `stop`. It runs this checkout on a private, invisible desktop; see [Testing](docs/testing.md#drive-gmux-on-a-private-desktop).

@@ -76,6 +76,45 @@ the private `XDG_CONFIG_HOME`, so they do not read settings from `~/.config`.
 
 `GMUX_APP_ID` overrides the application ID that keeps the two apps separate.
 
+## Drive Gmux on a private desktop
+
+`scripts/desktop.py` runs this checkout's Gmux in an invisible Wayland session and
+controls it from separate shell commands. It needs the [native prerequisites](#native-prerequisites).
+
+```sh
+scripts/desktop.py start --size 900x700 --appearance dark
+scripts/desktop.py inspect
+scripts/desktop.py click --name "Main Menu"
+scripts/desktop.py click --name Preferences
+scripts/desktop.py screenshot artifacts/desktop/preferences.png
+scripts/desktop.py key escape
+scripts/desktop.py click 600 400
+scripts/desktop.py type "echo hello"
+scripts/desktop.py key enter
+scripts/desktop.py exec gmux read
+scripts/desktop.py stop
+```
+
+There are also `move`, `drag`, `scroll`, and `status`; add `--help` for options.
+`start` builds first and opens one tab. Running it again keeps a desktop of the same
+build, options, and graphics settings, and otherwise replaces it with a fresh one.
+`exec` runs any command in the desktop's environment, where `gmux` and `gmux-gtk`
+are this checkout's.
+
+`inspect` lists the active window's accessible elements as role, name, `@x,y`, size,
+and state. An element is `covered` when a click at its center would not reach it, and
+clicking it by name is refused. The window fills the desktop, so these are also screenshot coordinates.
+After it is resized or restored, positions are relative to the window and clicking by
+name is refused until `super+up` maximizes it again. GTK's own accessible positions
+omit padding, so the script preloads `scripts/desktop-bounds.c` into Gmux to correct them.
+
+Each checkout has its own desktop, with a private compositor, D-Bus, clipboard,
+settings, and home under `/tmp`. The caller's environment does not reach it, apart
+from `PATH` and build and graphics-driver settings. Programs can still open files by
+absolute path. The desktop ends with `stop`, when Gmux exits, or after an hour unused
+(`--idle-minutes`), and removes its processes and files. The log is
+`artifacts/desktop/desktop.log`.
+
 ## Select checks
 
 ```sh
@@ -156,6 +195,9 @@ logs are in `artifacts/`, named after the suite's script with `-wayland.log` and
 Use `GSK_RENDERER=vulkan`, `gl`, or `cairo` to select a rendering backend.
 Set `GMUX_TEST_REFRESH_RATE=144` to exercise the native suites on a 144 Hz
 virtual monitor; the default is 60 Hz.
+
+The `desktop` suite covers `scripts/desktop.py` and replaces this checkout's running
+private desktop.
 
 ## CI and failures
 

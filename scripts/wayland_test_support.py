@@ -32,6 +32,21 @@ def wait_for(predicate, timeout=12):
     raise AssertionError("Native Wayland test did not reach the expected state")
 
 
+# Like D-Bus's own session configuration, which would put the socket in /tmp and
+# leave it there when the bus is killed.
+BUS_CONFIG = """<busconfig>
+  <type>session</type>
+  <listen>unix:path={}</listen>
+  <standard_session_servicedirs/>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"""
+
+
 def session_environment(directory):
     """Private desktop state, retaining deliberate renderer and appearance options."""
     env = dict(os.environ, XDG_RUNTIME_DIR=directory, GDK_BACKEND="wayland", DISPLAY="",
@@ -86,7 +101,9 @@ def run_in_session(script, arguments):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     with tempfile.TemporaryDirectory(prefix="gmux-wayland-") as directory:
         env = session_environment(directory)
-        command = ["dbus-run-session", "--", sys.executable, __file__, "--inside", script, *arguments]
+        bus_config = Path(directory, "bus.conf")
+        bus_config.write_text(BUS_CONFIG.format(Gio.dbus_address_escape_value(f"{directory}/bus")))
+        command = ["dbus-run-session", f"--config-file={bus_config}", "--", sys.executable, __file__, "--inside", script, *arguments]
         artifacts = Path(__file__).resolve().parent.parent / "artifacts"
         artifacts.mkdir(exist_ok=True)
         logfile = artifacts / f"{Path(script).stem}-session.log"
@@ -95,6 +112,27 @@ def run_in_session(script, arguments):
         if status:
             print(logfile.read_text()[-6000:], file=sys.stderr)
         return status
+
+
+def wait_with_services(process, services):
+    """Wait for the script, interrupting it if a service ends: capture would just stop without an error."""
+    # An interrupt also ends the services, but reaches the script by itself.
+    interrupted = threading.Event()
+    signal.signal(signal.SIGINT, lambda *_: interrupted.set())
+    while True:
+        try:
+            status = process.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            status = None
+        # Also look once the script exits, since losing a service can make it fail at once.
+        ended = [service.args[0] for service in services if service.poll() is not None]
+        if ended and not interrupted.is_set():
+            print(f"The session's {ended[0]} process ended.", file=sys.stderr, flush=True)
+            if status is None:
+                process.send_signal(signal.SIGINT)
+            return process.wait() or 1
+        if status is not None:
+            return status
 
 
 def _run(script, arguments):
@@ -110,7 +148,8 @@ def _run(script, arguments):
             processes.append(subprocess.Popen(["wireplumber", "--profile=video-only"], stdout=log, stderr=log))
             processes.append(subprocess.Popen([
                 "mutter", "--headless", "--wayland", "--no-x11",
-                "--virtual-monitor=1280x960@" + os.environ.get("GMUX_TEST_REFRESH_RATE", "60"),
+                "--virtual-monitor=" + os.environ.get("GMUX_TEST_MONITOR_SIZE", "1280x960")
+                + "@" + os.environ.get("GMUX_TEST_REFRESH_RATE", "60"),
                 "--wayland-display=gmux-test",
             ], stdout=log, stderr=log))
             bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -136,8 +175,7 @@ def _run(script, arguments):
             # Keep the script's traceback with its output rather than in the session log.
             process = subprocess.Popen([sys.executable, script, *arguments], env=env, stderr=subprocess.STDOUT)
             processes.append(process)
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
-            return process.wait()
+            return wait_with_services(process, processes[:-1])
         finally:
             for process in reversed(processes):
                 if process.poll() is None:
