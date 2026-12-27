@@ -315,16 +315,24 @@ class WaylandInput:
         return data.decode() if data is not None else None
 
     def clipboard_bytes(self, mime):
-        try:
-            result, descriptors = self.bus.call_with_unix_fd_list_sync(REMOTE, self.remote,
-                REMOTE + ".Session", "SelectionRead", GLib.Variant("(s)", (mime,)),
-                GLib.VariantType.new("(h)"), Gio.DBusCallFlags.NONE, 5000, None, None)
-        except GLib.Error as error:
-            # A fresh session has no owner until GTK publishes its first offer.
-            # Let callers wait for that offer while preserving other failures.
-            if "No selection owner available" in error.message:
-                return None
-            raise
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                result, descriptors = self.bus.call_with_unix_fd_list_sync(REMOTE, self.remote,
+                    REMOTE + ".Session", "SelectionRead", GLib.Variant("(s)", (mime,)),
+                    GLib.VariantType.new("(h)"), Gio.DBusCallFlags.NONE, 5000, None, None)
+                break
+            except GLib.Error as error:
+                # A fresh session has no owner until GTK publishes its first offer.
+                # Let callers wait for that offer while preserving other failures.
+                if "No selection owner available" in error.message:
+                    return None
+                # Mutter closes a read's pipe before it records that the read is over, and
+                # refuses another until then. Only asking again shows when that happened.
+                # Gmux has no part in this, so waiting here hides none of its failures.
+                if "Tried to read in parallel" not in error.message or time.monotonic() >= deadline:
+                    raise
+            time.sleep(0.001)
         fd = descriptors.get(result.unpack()[0])
         try:
             deadline = time.monotonic() + 5
@@ -338,10 +346,6 @@ class WaylandInput:
                 chunks.append(chunk)
         finally:
             os.close(fd)
-            # Mutter closes the pipe before it records that the read is over, and refuses
-            # another read until then. Disabling the clipboard discards the read at once.
-            self.call(REMOTE, self.remote, REMOTE + ".Session", "DisableClipboard")
-            self.call(REMOTE, self.remote, REMOTE + ".Session", "EnableClipboard", "(a{sv})", ({},))
 
     def set_clipboard_text(self, text, *, leading_formats=()):
         """Offer text after any formats that the test never reads."""
