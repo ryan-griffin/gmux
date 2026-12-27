@@ -264,6 +264,7 @@ impl Ui {
             window,
             wide_sidebar: Cell::new(split.shows_sidebar()),
             crossing_focus: RefCell::new(None),
+            requested_size: Cell::new(None),
             split,
             stack,
             sidebar,
@@ -779,7 +780,7 @@ impl Ui {
         ui.schedule_deadlines(wake);
     }
 
-    fn resize_terminal_window(&self, pane: &Terminal, cols: u16, rows: u16) {
+    fn resize_terminal_window(self: &Rc<Self>, pane: &Terminal, cols: u16, rows: u16) {
         let Some(toplevel) = self.window.surface().and_downcast::<gdk::Toplevel>() else {
             return;
         };
@@ -807,8 +808,31 @@ impl Ui {
             (height + dy).clamp(*WINDOW_HEIGHT.start(), *WINDOW_HEIGHT.end())
         };
         if (new_width, new_height) != (width, height) {
-            self.window.set_default_size(new_width, new_height);
+            self.resize_window(new_width, new_height);
         }
+    }
+
+    /// Resize the window, also when the compositor has just sent it another state.
+    pub(super) fn resize_window(self: &Rc<Self>, width: i32, height: i32) {
+        self.window.set_default_size(width, height);
+        self.requested_size.set(Some((width, height)));
+        let weak = Rc::downgrade(self);
+        self.window.add_tick_callback(move |_, _| {
+            // A configure event received before the request, such as for a focus change,
+            // carries the old size. GTK uses that size in this frame's layout and does
+            // not return to the request, so make the request again after that layout.
+            let weak = weak.clone();
+            glib::idle_add_local_full(glib::Priority::HIGH, move || {
+                if let Some(ui) = weak.upgrade()
+                    && let Some((width, height)) = ui.requested_size.take()
+                    && (ui.window.width(), ui.window.height()) != (width, height)
+                {
+                    ui.window.set_default_size(width, height);
+                }
+                glib::ControlFlow::Break
+            });
+            glib::ControlFlow::Break
+        });
     }
 
     fn width_with_sidebar(&self, content_width: i32) -> i32 {

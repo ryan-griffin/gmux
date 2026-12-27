@@ -618,7 +618,7 @@ impl Ui {
                 if self.window.is_maximized() {
                     self.window.unmaximize();
                 }
-                self.window.set_default_size(width, height);
+                self.resize_window(width, height);
                 Ok(json!({"ok":true}))
             }
             PublicRequest::Action { name } => {

@@ -1,4 +1,5 @@
 """Native input and composited frames in an isolated Mutter Wayland session."""
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import select
@@ -171,7 +172,7 @@ def _run(script, arguments):
                 bus.call_sync(REMOTE, seat, REMOTE + ".Session", "NotifyKeyboardKeysym",
                     GLib.Variant("(ub)", (65505, pressed)), None,
                     Gio.DBusCallFlags.NONE, 5000, None)
-            env = dict(os.environ, GMUX_WAYLAND_TEST="1")
+            env = dict(os.environ, GMUX_WAYLAND_TEST="1", GMUX_TEST_COMPOSITOR_PID=str(processes[-1].pid))
             # Keep the script's traceback with its output rather than in the session log.
             process = subprocess.Popen([sys.executable, script, *arguments], env=env, stderr=subprocess.STDOUT)
             processes.append(process)
@@ -185,6 +186,22 @@ def _run(script, arguments):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=5)
+
+
+@contextmanager
+def compositor_paused():
+    """Let each idle window draw one more frame, then hold its next until this ends.
+
+    GTK waits for the compositor to show a frame before starting another. A window that
+    is already waiting, such as for an animation, draws nothing. Input is unavailable.
+    Windows must use Cairo, since GPU drivers wait for the compositor while drawing.
+    """
+    pid = int(os.environ["GMUX_TEST_COMPOSITOR_PID"])
+    os.kill(pid, signal.SIGSTOP)
+    try:
+        yield
+    finally:
+        os.kill(pid, signal.SIGCONT)
 
 
 class Frame:
