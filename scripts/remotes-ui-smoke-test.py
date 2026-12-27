@@ -920,17 +920,26 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         local.rpc("action", name="manage-workspaces")
         widget("Workspaces", "dialog")
         before_workspace_editors = idle_resources()
-        for _ in range(12):
-            click("Work", "list item")
-            widget("Edit Workspace", "dialog")
-            widget("Directory on secured", "text")
-            click("Cancel", "button")
-            widget("Workspaces", "dialog")
+        # A software renderer fills its caches during the first rounds, while
+        # leaked rows add memory in every round.
+        workspace_editor_rounds = [before_workspace_editors]
+        for _ in range(4):
+            for _ in range(12):
+                click("Work", "list item")
+                widget("Edit Workspace", "dialog")
+                widget("Directory on secured", "text")
+                click("Cancel", "button")
+                widget("Workspaces", "dialog")
+            time.sleep(.5)
+            workspace_editor_rounds.append(idle_resources())
+            if workspace_editor_rounds[-1]["VmRSS"] <= workspace_editor_rounds[-2]["VmRSS"] + 2048:
+                break
+        else:
+            raise AssertionError(f"Workspace editors kept using more memory: {workspace_editor_rounds}")
         close_dialog("Workspaces")
         time.sleep(.5)
         after_workspace_editors = idle_resources()
         assert after_workspace_editors["Threads"] <= before_workspace_editors["Threads"], (before_workspace_editors, after_workspace_editors)
-        assert after_workspace_editors["VmRSS"] <= before_workspace_editors["VmRSS"] + 2048, (before_workspace_editors, after_workspace_editors)
 
     with scenario("New Tab uses the workspace filter and opens locally while a remote tab is selected"):
         local.rpc("filter", workspace=workspace)

@@ -148,6 +148,9 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
             assert receiver.rpc("list", window=another)["daemon"] == original["daemon"]
             created = wait_for(lambda: next((t for t in server.rpc("list")["tabs"] if t["id"] != original["tab"]), None))
             assert created["panes"][0]["directory"] == str(server.home / "project")
+            # The server lists the tab before this client hears about it.
+            wait_for(lambda: any(t["connection"] == "server" and t["id"] == created["id"]
+                                 for t in receiver.rpc("list")["tabs"]))
             command(receiver, "close-tab", "--connection", "server", "--tab", created["id"])
             receiver.rpc("detach", window=another)
             wait_for(lambda: len(receiver.rpc("windows")["windows"]) == 1)
