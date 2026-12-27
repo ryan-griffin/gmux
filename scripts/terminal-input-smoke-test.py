@@ -563,10 +563,15 @@ Path(done).touch()
             with keyboard_capture(27) as read_keys:
                 probe_window = Gtk.Window(title="External Num Lock focus")
                 probe_window.set_default_size(180, 100)
+                released, keys = [], Gtk.EventControllerKey()
+                keys.connect("key-released", lambda _keys, symbol, *_: released.append(symbol))
+                probe_window.add_controller(keys)
                 probe_window.present()
                 wait_for(lambda: not rpc("renderer-info", pane=pane)["window_active"],
                          context=GLib.MainContext.default())
                 tap(Gdk.KEY_Num_Lock)
+                # Closing the window earlier would send the release to Gmux.
+                wait_for(lambda: Gdk.KEY_Num_Lock in released, context=GLib.MainContext.default())
                 probe_window.destroy()
                 wait_for(lambda: rpc("renderer-info", pane=pane)["window_active"],
                          context=GLib.MainContext.default())
