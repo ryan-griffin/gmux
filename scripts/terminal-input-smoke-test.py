@@ -1031,7 +1031,11 @@ finally:
             wait_for(lambda: any(p["id"] == pane and p["title"] == "SELECTION_MOUSE_READY"
                                  for t in rpc("list")["tabs"] for p in t["panes"]))
             repeat_click(1, 0, 3)
-            wait_for(lambda: mouse_result.read_bytes().count(b"\x1b[<0;") == 6)
+            try:
+                wait_for(lambda: mouse_result.read_bytes().count(b"\x1b[<0;") == 6)
+            except AssertionError as error:
+                raise AssertionError(("Expected three reported clicks", mouse_result.read_bytes(),
+                                      rpc("renderer-info", pane=pane)["viewport"]["selection"])) from error
             assert rpc("renderer-info", pane=pane)["viewport"]["selection"] is None
             before = mouse_result.read_bytes()
             native.key(Gdk.KEY_Control_L, True)

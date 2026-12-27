@@ -1981,6 +1981,8 @@ impl Daemon {
                         presentation.graphics.offered = None;
                     }
                     let frame = if screen {
+                        // One reading, so a stall here cannot end the pause it starts.
+                        let now = Instant::now();
                         let frame = active.frame();
                         let old = presentation.screen.get_or_insert_with(Default::default);
                         let (revision, glossary) = active.glyphs();
@@ -2022,7 +2024,7 @@ impl Daemon {
                         if !same_content {
                             old.prefetch_at = (!active.mode(2026)
                                 && !super::prefetch::window(frame).is_empty())
-                            .then(|| Instant::now() + Duration::from_millis(100));
+                            .then(|| now + Duration::from_millis(100));
                         }
                         old.source_revision = Some(active.revision());
                         old.history_generation = active.history().generation;
@@ -2075,7 +2077,7 @@ impl Daemon {
                         // Immutable history remains useful during output. Only
                         // prefetch live screen rows after output has settled.
                         if !active.mode(2026) {
-                            let quiet = old.prefetch_at.is_none_or(|at| at <= Instant::now());
+                            let quiet = old.prefetch_at.is_none_or(|at| at <= now);
                             let history_end =
                                 frame.scrollback.total.saturating_sub(frame.rows as u64);
                             let mut near = super::prefetch::margin(frame, &wanted);
@@ -2127,7 +2129,7 @@ impl Daemon {
                             || refresh_cache;
                         old.frame = frame;
                         old.cache_bytes = old.memory_size();
-                        old.last_used = Some(Instant::now());
+                        old.last_used = Some(now);
                         send.then_some(frame)
                     } else {
                         None
