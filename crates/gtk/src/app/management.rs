@@ -173,7 +173,7 @@ pub(super) fn editor_header(dialog: &adw::Dialog, label: &str) -> (adw::HeaderBa
     (header, submit)
 }
 
-/// Present an editor with the given widgets for Enter and for typing. The weak
+/// Present an editor, then choose the widgets for Enter and for typing. The weak
 /// references let signal handlers own the form without keeping it alive here.
 pub(super) fn present_editor(
     dialog: &adw::Dialog,
@@ -181,13 +181,12 @@ pub(super) fn present_editor(
     submit: &glib::WeakRef<gtk::Button>,
     focus: &glib::WeakRef<adw::EntryRow>,
 ) {
+    if let Some(focus) = focus.upgrade() {
+        dialogs::present(dialog, parent, &focus);
+    }
     if let Some(submit) = submit.upgrade() {
         dialog.set_default_widget(Some(&submit));
     }
-    if let Some(focus) = focus.upgrade() {
-        dialogs::focus_on_open(dialog, &focus);
-    }
-    dialog.present(Some(parent));
 }
 
 pub(super) fn remove_action(page: &adw::PreferencesPage, label: &str) -> adw::ButtonRow {

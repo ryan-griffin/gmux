@@ -429,7 +429,9 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
     with scenario("keys pressed while editors and confirmations open reach them"), WaylandInput() as native:
         wait_for(lambda: focused(pane) and fixture.rpc("renderer-info", window=first)["window_active"])
         received = fixture.path / "early-keys"
-        fixture.rpc("send", window=first, pane=pane, text=f"cat > {received}\r")
+        # Keep drawing frames. When idle, a dialog's first frame comes before the second key.
+        output = "while :; do printf .; sleep .005; done"
+        fixture.rpc("send", window=first, pane=pane, text=f"{output} & cat > {received}; kill $!\r")
         wait_for(received.exists)
 
         def enter_twice():
@@ -438,15 +440,34 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
             time.sleep(.06)
             native.tap(0xff0d)
 
-        actions = Gio.DBusActionGroup.get(Gio.bus_get_sync(Gio.BusType.SESSION), "dev.gmux.Gmux",
-                                          f"/dev/gmux/Gmux/window/{first}")
-        actions.activate_action("rename-tab", GLib.Variant("s", f"{created['daemon']}:{tab}"))
-        wait_for(lambda: not focused(pane))
-        type_text("early")
-        enter_twice()
-        wait_for(lambda: next(t for t in state(first)["tabs"] if t["id"] == tab)["name"] == "early",
-                 message="The opening rename dialog lost its first keys")
-        wait_for(lambda: focused(pane))
+        def rename_tab():
+            # Return once the dialog is presented, so that the next keys arrive while it opens.
+            target = GLib.Variant("s", f"{created['daemon']}:{tab}")
+            Gio.bus_get_sync(Gio.BusType.SESSION).call_sync(
+                "dev.gmux.Gmux", f"/dev/gmux/Gmux/window/{first}", "org.gtk.Actions", "Activate",
+                GLib.Variant("(sava{sv})", ("rename-tab", [target], {})),
+                None, Gio.DBusCallFlags.NONE, 3000)
+
+        def window_size():
+            return fixture.rpc("renderer-info", window=first)["window_size"]
+
+        def resize(size):
+            fixture.rpc("resize", window=first, width=size[0], height=size[1])
+            wait_for(lambda: window_size() == size)
+            time.sleep(.3)
+        original_size = window_size()
+        # In a narrow window, the opening dialog becomes a bottom sheet between keys.
+        for name, size in (("early", original_size), ("narrow", [420, 600]), ("sheet", [420, 600])):
+            resize(size)
+            rename_tab()
+            for char in name:
+                native.tap(ord(char))
+                time.sleep(.012)
+            enter_twice()
+            wait_for(lambda: next(t for t in state(first)["tabs"] if t["id"] == tab)["name"] == name,
+                     message=f"The rename dialog opening at {size} lost its first keys")
+            wait_for(lambda: focused(pane))
+        resize(original_size)
 
         # The first keys belong to the editor, not to the list that opened it.
         fixture.rpc("action", window=first, name="manage-workspaces")
@@ -461,12 +482,20 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
         wait_for(lambda: focused(pane), message="The second Enter opened another workspace editor")
         fixture.rpc("workspace-remove", workspace=early["id"])
 
-        for key in (0xff0d, 0xff1b):
+        def cancel_closing(key, delay=0):
             fixture.rpc("action", window=first, name="close")
             wait_for(lambda: not focused(pane))
+            time.sleep(delay)
             native.tap(key)
-            wait_for(lambda: focused(pane), message="An early key did not cancel the opening confirmation")
-            assert [p["id"] for p in panes()] == [pane]
+            wait_for(lambda: tab not in [t["id"] for t in state(first)["tabs"]] or focused(pane),
+                     message="A key did not cancel the confirmation")
+            assert tab in [t["id"] for t in state(first)["tabs"]], "A key confirmed closing the pane"
+        for key in (0xff0d, 0x20, 0xff1b):
+            cancel_closing(key)
+        # In short windows, Libadwaita focuses the destructive button unless told otherwise.
+        resize([900, 300])
+        cancel_closing(0xff0d, delay=.5)
+        resize(original_size)
         assert received.read_bytes() == b"", "An early key reached the terminal behind a dialog"
         fixture.rpc("send", window=first, pane=pane, text="\x03")
 

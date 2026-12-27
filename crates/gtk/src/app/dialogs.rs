@@ -8,37 +8,42 @@ pub(crate) fn destructive_dialog(heading: &str, body: &str, action: &str) -> adw
     dialog.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
     dialog.set_default_response(Some("cancel"));
     dialog.set_close_response("cancel");
-    focus_on_open(&dialog, &dialog.default_widget().unwrap());
     dialog
 }
 
-/// Focus a widget when its dialog opens, and handle Escape, Enter, and typing from then on.
+/// Present a dialog from [`destructive_dialog`]. Without a chosen focus, Libadwaita
+/// focuses the destructive button in short windows, where the buttons scroll.
+pub(crate) fn present_destructive(dialog: &adw::AlertDialog, parent: &impl IsA<gtk::Widget>) {
+    present(dialog, parent, &dialog.default_widget().unwrap());
+}
+
+/// Keys pressed before a dialog can receive them.
+#[derive(Default)]
+struct EarlyInput {
+    text: String,
+    activate: bool,
+    /// Enter and Tab end the input: later keys would act on the outcome or another widget.
+    ended: bool,
+}
+
+/// Present a dialog, focus a widget in it, and keep the keys pressed meanwhile for it.
 ///
-/// Libadwaita maps the content two frames after the dialog. Until then, a focus set
-/// with `set_focus` has no effect, and GTK sends keys only to capture controllers.
-pub(super) fn focus_on_open(dialog: &impl IsA<adw::Dialog>, focus: &impl IsA<gtk::Widget>) {
+/// Libadwaita maps the content two frames after the dialog, and may move it to a bottom
+/// sheet in between. Changing the content or its focus until then can go wrong, so only
+/// record keys, and enter them once the widget has the focus. Escape closes at once.
+pub(super) fn present(
+    dialog: &impl IsA<adw::Dialog>,
+    parent: &impl IsA<gtk::Widget>,
+    focus: &impl IsA<gtk::Widget>,
+) {
     let dialog = dialog.as_ref();
-    let focus = focus.as_ref().downgrade();
-    dialog.connect_map(move |_| {
-        if let Some(focus) = focus.upgrade() {
-            focus.grab_focus();
-        }
-    });
+    let input = Rc::new(RefCell::new(EarlyInput::default()));
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    // Enter and Tab end the input: later keys would act on the outcome or another widget.
-    let ended = Cell::new(false);
-    keys.connect_key_pressed(move |keys, key, _, modifiers| {
-        let Some(dialog) = keys.widget().and_downcast::<adw::Dialog>() else {
-            return glib::Propagation::Proceed;
-        };
-        let Some(focus) = dialog
-            .root()
-            .and_then(|root| root.focus())
-            .filter(|focus| !focus.is_mapped())
-        else {
-            return glib::Propagation::Proceed;
-        };
+    let is_button = focus.is::<gtk::Button>();
+    let opening = dialog.downgrade();
+    let recorded = input.clone();
+    keys.connect_key_pressed(move |_, key, _, modifiers| {
         if modifiers.intersects(
             gdk::ModifierType::CONTROL_MASK
                 | gdk::ModifierType::ALT_MASK
@@ -47,64 +52,86 @@ pub(super) fn focus_on_open(dialog: &impl IsA<adw::Dialog>, focus: &impl IsA<gtk
             return glib::Propagation::Proceed;
         }
         let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
-        match key {
-            gdk::Key::Escape if !shift => {
+        if key == gdk::Key::Escape && !shift {
+            if let Some(dialog) = opening.upgrade() {
                 dialog.close();
             }
-            _ if ended.get() => {}
-            gdk::Key::Tab | gdk::Key::ISO_Left_Tab => ended.set(true),
+            return glib::Propagation::Stop;
+        }
+        let mut input = recorded.borrow_mut();
+        match key {
+            _ if input.ended => {}
+            gdk::Key::Tab | gdk::Key::ISO_Left_Tab => input.ended = true,
             gdk::Key::Return | gdk::Key::KP_Enter if !shift => {
-                ended.set(true);
-                // Activating the mapped widget lets GTK ignore repeated presses.
-                once_mapped(&focus, |focus| {
-                    if let Some(text) = focus.downcast_ref::<gtk::Text>() {
-                        text.emit_activate();
-                    } else {
-                        focus.activate();
-                    }
-                });
+                input.activate = true;
+                input.ended = true;
             }
-            _ => {
-                let (Some(text), Some(character)) = (
-                    focus.downcast_ref::<gtk::Text>(),
-                    key.to_unicode().filter(|c| !c.is_control()),
-                ) else {
-                    return glib::Propagation::Proceed;
-                };
-                text.delete_selection();
-                let mut position = text.position();
-                text.insert_text(character.encode_utf8(&mut [0; 4]), &mut position);
-                text.set_position(position);
-                // Mapping selects the text, so the next key would replace it.
-                once_mapped(&focus, |focus| {
-                    if let Some(text) = focus.downcast_ref::<gtk::Text>() {
-                        text.set_position(-1);
-                    }
-                });
+            gdk::Key::space | gdk::Key::KP_Space if is_button && !shift => {
+                input.activate = true;
+                input.ended = true;
             }
+            _ => match key.to_unicode().filter(|c| !c.is_control()) {
+                Some(character) => input.text.push(character),
+                None => return glib::Propagation::Proceed,
+            },
         }
         glib::Propagation::Stop
     });
-    dialog.add_controller(keys);
-}
-
-/// Run a function once, after a widget is mapped and libadwaita has focused it again,
-/// but before later keys arrive. Skip it if the focus has moved, as when closing.
-fn once_mapped(widget: &gtk::Widget, run: fn(&gtk::Widget)) {
-    let handler = Rc::new(Cell::new(None));
-    let mapped = handler.clone();
-    handler.set(Some(widget.connect_map(move |widget| {
-        if let Some(handler) = mapped.take() {
-            widget.disconnect(handler);
+    let remove = |keys: &gtk::EventControllerKey| {
+        if let Some(widget) = keys.widget() {
+            widget.remove_controller(keys);
         }
-        let widget = widget.downgrade();
+    };
+    let closing = keys.clone();
+    dialog.connect_closed(move |_| remove(&closing));
+    let recording = keys.clone();
+    focus.as_ref().connect_map(move |widget| {
+        let (widget, keys, input) = (widget.downgrade(), recording.clone(), input.clone());
+        // Libadwaita focuses the widget after mapping it. Run before later keys arrive.
         glib::idle_add_local_full(glib::Priority::HIGH, move || {
-            if let Some(widget) = widget.upgrade().filter(|widget| widget.is_focus()) {
-                run(&widget);
+            remove(&keys);
+            if let Some(widget) = widget.upgrade()
+                && let Some(focus) = widget.root().and_then(|root| root.focus())
+                && (focus == widget || focus.is_ancestor(&widget))
+            {
+                enter_early_input(&focus, &input.take());
             }
             glib::ControlFlow::Break
         });
-    })));
+    });
+    dialog.present(Some(parent));
+    dialog.set_focus(Some(focus));
+    if let Some(window) = dialog.root() {
+        // A dialog behind this one keeps the focus for now, and the window never sees
+        // keys sent to a dialog.
+        window
+            .focus()
+            .and_then(|focus| focus.ancestor(adw::Dialog::static_type()))
+            .unwrap_or_else(|| window.upcast())
+            .add_controller(keys);
+    }
+}
+
+/// Replace the selection and activate the widget as the same keys in an open dialog would.
+fn enter_early_input(focus: &gtk::Widget, input: &EarlyInput) {
+    let text = focus.downcast_ref::<gtk::Text>();
+    if let Some(text) = text
+        && !input.text.is_empty()
+    {
+        text.delete_selection();
+        let mut position = text.position();
+        text.insert_text(&input.text, &mut position);
+        text.set_position(position);
+    }
+    if input.activate {
+        // GTK delays activating a button, and ignores repeated presses meanwhile.
+        match text {
+            Some(text) => text.emit_activate(),
+            None => {
+                focus.activate();
+            }
+        }
+    }
 }
 
 impl Ui {
@@ -178,7 +205,7 @@ impl Ui {
                     proceed(&ui);
                 }
             });
-            dialog.present(Some(&ui.window));
+            present_destructive(&dialog, &ui.window);
         });
     }
     pub(super) fn stop_daemon(self: &Rc<Self>) {
@@ -254,14 +281,14 @@ impl Ui {
         body.append(&group);
         view.set_content(Some(&body));
         dialog.set_child(Some(&view));
-        dialog.set_default_widget(Some(&rename));
         let button = rename.downgrade();
         entry.connect_changed(move |entry| {
             if let Some(button) = button.upgrade() {
                 button.set_sensitive(!entry.text().trim().is_empty());
             }
         });
-        focus_on_open(&dialog, &entry);
+        let initial_focus = entry.downgrade();
+        let default_button = rename.downgrade();
         let weak = Rc::downgrade(self);
         let close = dialog.downgrade();
         rename.connect_clicked(move |_| {
@@ -285,7 +312,7 @@ impl Ui {
                 );
             }
         });
-        dialog.present(Some(&self.window));
+        management::present_editor(&dialog, &self.window, &default_button, &initial_focus);
     }
     pub(super) fn palette(self: &Rc<Self>) {
         let dialog = adw::Dialog::builder()
@@ -502,9 +529,8 @@ impl Ui {
             glib::Propagation::Stop
         });
         search.add_controller(keys);
-        focus_on_open(&dialog, &search);
         list.select_row(list.row_at_index(0).as_ref());
-        dialog.present(Some(&self.window));
+        present(&dialog, &self.window, &search);
         if let Some(row) = list.selected_row() {
             announce_command(&search, &row);
         }

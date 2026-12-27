@@ -48,7 +48,7 @@ mod window;
 mod workspaces;
 
 use actions::{TAB_ACTIONS, ZOOM_IN_SHORTCUTS};
-pub(crate) use dialogs::destructive_dialog;
+pub(crate) use dialogs::{destructive_dialog, present_destructive};
 use preferences::{AppPreferences, PreferenceControls, apply_appearance};
 struct Tab {
     id: TabRef,
