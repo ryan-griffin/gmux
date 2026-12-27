@@ -11,13 +11,13 @@ def result(suite, run, failure=None):
 
 class RepeatTest(unittest.TestCase):
     def test_missing_runs_are_not_passes(self):
-        results = [result("smoke", 1), result("smoke", 2, "Took 5 ms (line 4)"),
-                   result("smoke", 3, "Took 7.5 ms (line 4)"), result("smoke", 4, "Took 5 ms (line 9)")]
+        results = [result("smoke", 1), result("smoke", 2, "Took 5 ms (at smoke-test:4)"),
+                   result("smoke", 3, "Took 7.5 ms (at smoke-test:4)"), result("smoke", 4, "Took 5 ms (at smoke-test:9)")]
         summary, missing = report(["smoke", "desktop"], 5, results)
         self.assertEqual(missing, 6)
         self.assertIn("| smoke | 4 | 3 | 75.0% | 1 |", summary)
         self.assertIn("| desktop | 0 | 0 | unknown | 5 |", summary)
-        self.assertIn("**2×** `Took 5 ms (line 4)`<br>Logs: repeat-1/smoke-2, repeat-1/smoke-3", summary)
+        self.assertIn("**2×** `Took 5 ms (at smoke-test:4)`<br>Logs: repeat-1/smoke-2, repeat-1/smoke-3", summary)
 
     def test_failures_name_the_check_and_error(self):
         failed = '''FAIL smoke 3.0s (exit status 1)  artifacts/check/smoke.log
@@ -32,7 +32,17 @@ AssertionError: Still open
 (gmux:1): Gtk-WARNING: late
 Rerun smoke: python3 scripts/check.py
 '''
-        self.assertEqual(describe_failure("smoke", failed), "closes: AssertionError: Still open (line 40)")
+        self.assertEqual(describe_failure("smoke", failed),
+                         "closes: AssertionError: Still open (at smoke-test:40, test_support:77)")
+        cleanup = failed.replace("AssertionError: Still open\n", '''StopIteration
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/gmux/scripts/smoke-test.py", line 50, in <module>
+AssertionError: Cleanup failed
+''')
+        self.assertEqual(describe_failure("smoke", cleanup), "closes: StopIteration (at smoke-test:40, test_support:77)")
         hung = "FAIL smoke 900.1s (timed out after 900 seconds)  smoke.log\nRunning: opens\nRerun smoke: x\n"
         self.assertEqual(describe_failure("smoke", hung), "timed out after 900 seconds: opens")
         crashed = "FAIL smoke 3.0s (exit status -11)  smoke.log\nRerun smoke: x\nRerun with: python3 y\n"

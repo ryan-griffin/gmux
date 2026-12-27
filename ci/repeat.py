@@ -6,6 +6,7 @@ choose what to measure. Each job repeats its share of the runs and records every
 result as it finishes, so runs that a lost job leaves out count as missing."""
 import argparse
 from collections import defaultdict
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -37,8 +38,13 @@ def read_request():
     return [name for name in ALL if name in (chosen or NATIVE_CHECKS)], int(count)
 
 
+TRACEBACK = re.compile(r"^Traceback \(most recent call last\):\n((?: .*\n)+)(\S.*)", re.MULTILINE)
+CHAINED = ("During handling of the above exception, another exception occurred:",
+           "The above exception was the direct cause of the following exception:")
+
+
 def describe_failure(suite, output):
-    """Return the failed check, its error, and its place in the suite, without the surrounding log."""
+    """Return the failed check, its error, and where it was raised, without the surrounding log."""
     parts = []
     ended = re.search(rf"^FAIL {re.escape(suite)} .*?\((.*?)\)", output, re.MULTILINE)
     if ended and ended[1].startswith("timed out"):
@@ -48,13 +54,18 @@ def describe_failure(suite, output):
     failed = [name for status, name in checks if status == "FAIL"] or [
         name for status, name in checks[-1:] if status == "Running"]
     parts += failed[:1]
-    if errors := re.findall(r"^(?:[\w.]+(?:Error|Exception|Expired|Interrupt|Exit)\b|The session's \S+ process ended).*",
-                            output, re.MULTILINE):
-        parts.append(errors[-1][:400])
-    if not parts:
+    # The last error ended the suite. If it was raised while handling another, that one is the cause.
+    cause = None
+    for traceback in TRACEBACK.finditer(output):
+        if not (cause and output[:traceback.start()].rstrip().endswith(CHAINED)):
+            cause = traceback
+    if cause:
+        frames = re.findall(r'File ".*/scripts/([\w-]+)\.py", line (\d+)', cause[1])
+        parts.append(cause[2][:400] + (f" (at {', '.join(map(':'.join, frames))})" if frames else ""))
+    elif lost := re.search(r"^The session's \S+ process ended.*", output, re.MULTILINE):
+        parts.append(lost[0])
+    elif not (ended and ended[1] in parts):
         parts.append(ended[1] if ended else (output.strip().splitlines() or ["No output"])[-1][:400])
-    if lines := re.findall(rf'{re.escape(suite_file(suite).name)}", line (\d+)', output):
-        parts[-1] += f" (line {lines[-1]})"
     return ": ".join(parts)
 
 
@@ -106,7 +117,7 @@ def report(suites, count, results):
         # Messages that differ only in measured numbers or temporary paths are one failure.
         messages = defaultdict(list)
         for result in failed:
-            messages[re.sub(r"(\(line \d+\)$)|/tmp/[^\s'\"]+|\d+(?:\.\d+)?", lambda match: match[1] or "#",
+            messages[re.sub(r"(exit status -?\d+| \(at [^()]*\)$)|/tmp/[^\s'\"]+|\d+(?:\.\d+)?", lambda match: match[1] or "#",
                             result["failure"])].append(result)
         if failed:
             details.append(f"\n### {suite}\n")
@@ -141,7 +152,12 @@ def main():
     if args.action == "plan":
         print(json.dumps(list(range(1, min(MAX_JOBS, count) + 1))))
         return
-    results = [json.loads(line) for file in args.directory.rglob(RESULTS) for line in file.read_text().splitlines()]
+    results = []
+    for file in args.directory.rglob(RESULTS):
+        for line in file.read_text().splitlines():
+            # A job that was stopped while writing leaves part of a line. That run counts as missing.
+            with contextlib.suppress(json.JSONDecodeError):
+                results.append(json.loads(line))
     summary, missing = report(suites, count, results)
     print(summary)
     if missing:
