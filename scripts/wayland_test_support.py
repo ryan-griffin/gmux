@@ -1,8 +1,10 @@
 """Native input and composited frames in an isolated Mutter Wayland session."""
+import ctypes
 import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -68,36 +70,63 @@ def ensure_wayland_session():
         assert os.environ["GDK_BACKEND"] == "wayland" and not os.environ.get("DISPLAY")
         assert Path(os.environ["XDG_RUNTIME_DIR"], os.environ["WAYLAND_DISPLAY"]).is_socket()
         return
+    raise SystemExit(run_in_session(str(Path(sys.argv[0]).resolve()), sys.argv[1:]))
+
+
+def require_session_commands():
     for command in ("dbus-run-session", "mutter", "pipewire", "wireplumber"):
         if not shutil.which(command):
             raise SystemExit(f"Native Wayland tests require {command}; see docs/testing.md")
+
+
+def run_in_session(script, arguments):
+    """Run a script in its own Wayland session, with logs named after it."""
+    require_session_commands()
+    # Ctrl+C reaches the whole process group. Only the script should act on it, so
+    # that it can stop its daemons before its session goes away.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     with tempfile.TemporaryDirectory(prefix="gmux-wayland-") as directory:
         env = session_environment(directory)
-        command = ["dbus-run-session", "--", sys.executable, __file__, str(Path(sys.argv[0]).resolve()), *sys.argv[1:]]
+        command = ["dbus-run-session", "--", sys.executable, __file__, "--inside", script, *arguments]
         artifacts = Path(__file__).resolve().parent.parent / "artifacts"
         artifacts.mkdir(exist_ok=True)
-        logfile = artifacts / f"{Path(sys.argv[0]).stem}-session.log"
+        logfile = artifacts / f"{Path(script).stem}-session.log"
         with logfile.open("w") as log:
             status = subprocess.call(command, env=env, stderr=log)
         if status:
             print(logfile.read_text()[-6000:], file=sys.stderr)
-        raise SystemExit(status)
+        return status
+
+
+def start_service(command, log):
+    """Start a session service that ends with this process, but not when the suite is interrupted."""
+    parent = os.getpid()
+    prctl = ctypes.CDLL(None).prctl
+
+    def follow_parent():
+        prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+        if os.getppid() != parent:
+            os._exit(1)
+
+    return subprocess.Popen(command, stdout=log, stderr=log, process_group=0, preexec_fn=follow_parent)
 
 
 def _run(script, arguments):
+    # Stop at once if interrupted while the session starts.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     artifacts = Path(__file__).resolve().parent.parent / "artifacts"
     artifacts.mkdir(exist_ok=True)
     processes = []
     with (artifacts / f"{Path(script).stem}-wayland.log").open("w") as log:
         try:
-            processes.append(subprocess.Popen(["pipewire"], stdout=log, stderr=log))
+            processes.append(start_service(["pipewire"], log))
             wait_for(lambda: Path(os.environ["XDG_RUNTIME_DIR"], "pipewire-0").exists())
-            processes.append(subprocess.Popen(["wireplumber", "--profile=video-only"], stdout=log, stderr=log))
-            processes.append(subprocess.Popen([
+            processes.append(start_service(["wireplumber", "--profile=video-only"], log))
+            processes.append(start_service([
                 "mutter", "--headless", "--wayland", "--no-x11",
                 "--virtual-monitor=1280x960@" + os.environ.get("GMUX_TEST_REFRESH_RATE", "60"),
                 "--wayland-display=gmux-test",
-            ], stdout=log, stderr=log))
+            ], log))
             bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
             def ready():
                 if any(process.poll() is not None for process in processes):
@@ -118,8 +147,10 @@ def _run(script, arguments):
                     GLib.Variant("(ub)", (65505, pressed)), None,
                     Gio.DBusCallFlags.NONE, 5000, None)
             env = dict(os.environ, GMUX_WAYLAND_TEST="1")
-            process = subprocess.Popen([sys.executable, script, *arguments], env=env)
+            # Keep the script's traceback with its output rather than in the session log.
+            process = subprocess.Popen([sys.executable, script, *arguments], env=env, stderr=subprocess.STDOUT)
             processes.append(process)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
             return process.wait()
         finally:
             for process in reversed(processes):
@@ -333,4 +364,6 @@ class WaylandInput:
 
 
 if __name__ == "__main__":
-    raise SystemExit(_run(sys.argv[1], sys.argv[2:]))
+    if sys.argv[1] == "--inside":
+        raise SystemExit(_run(sys.argv[2], sys.argv[3:]))
+    raise SystemExit(run_in_session(sys.argv[1], sys.argv[2:]))
