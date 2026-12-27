@@ -1,0 +1,66 @@
+name: Set up the Fedora build environment
+description: Installs dependencies and restores the Rust and Ghostty caches. One job saves them.
+inputs:
+  native:
+    description: Also install the packages for the desktop suites
+    default: "false"
+outputs:
+  rust-version:
+    value: ${{ steps.keys.outputs.version }}
+  rust-key:
+    value: ${{ steps.keys.outputs.rust }}
+  rust-hit:
+    value: ${{ steps.rust.outputs.cache-hit }}
+  ghostty-key:
+    value: ${{ steps.keys.outputs.ghostty }}
+  ghostty-hit:
+    value: ${{ steps.ghostty.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: Install and verify Fedora dependencies
+      shell: bash
+      run: bash ci/install-deps.sh
+
+    # Rust outputs depend on the shared packages; take their list before adding
+    # the desktop packages. Ghostty's pinned Zig brings its own compiler and libraries.
+    - name: Choose cache keys
+      id: keys
+      shell: bash
+      env:
+        GHOSTTY: ${{ hashFiles('scripts/bootstrap-ghostty.py', 'scripts/patches/**') }}
+        LOCK: ${{ hashFiles('Cargo.lock') }}
+        ARCH: ${{ runner.arch }}
+      run: |
+        packages=$(sha256sum artifacts/packages.txt | cut -d' ' -f1)
+        version=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+        {
+          echo "version=$version"
+          echo "rust-prefix=rust-fedora44-$ARCH-$packages-$version-$GHOSTTY-"
+          echo "rust=rust-fedora44-$ARCH-$packages-$version-$GHOSTTY-$LOCK"
+          echo "ghostty=ghostty-fedora44-$ARCH-$GHOSTTY"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Install desktop suite dependencies
+      if: inputs.native == 'true'
+      shell: bash
+      run: bash ci/install-deps.sh --native
+
+    - name: Restore Rust dependencies and build outputs
+      id: rust
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          .ci-cache/cargo/registry
+          .ci-cache/cargo/git
+          .ci-cache/rustup
+          .ci-cache/target
+        key: ${{ steps.keys.outputs.rust }}
+        restore-keys: ${{ steps.keys.outputs.rust-prefix }}
+
+    - name: Restore Ghostty and Zig dependencies
+      id: ghostty
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .deps
+        key: ${{ steps.keys.outputs.ghostty }}

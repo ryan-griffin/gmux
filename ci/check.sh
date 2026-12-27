@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
+# Run CI checks in the Fedora container prepared by ci/install-deps.sh.
+#   ci/check.sh                    Rust checks, then every headless smoke suite
+#   ci/check.sh rust               Runner, Rust, dependency, linkage, and daemon artifact checks
+#   ci/check.sh headless [1/2]     Headless smoke suites, or one shard of them
+#   ci/check.sh native [1/3]       Desktop smoke suites, or one shard of them;
+#                                  needs ci/install-deps.sh --native
 set -euo pipefail
 cd "$(dirname "$0")/.."
+mode="${1:-all}" shard="${2:-1/1}"
+case "$mode" in
+    all | rust | headless | native) ;;
+    *) echo "Unknown check: $mode. Use rust, headless, or native." >&2; exit 2 ;;
+esac
 mkdir -p artifacts
 exec > >(tee artifacts/ci.log) 2>&1
 export CARGO_HOME="${CARGO_HOME:-$PWD/.ci-cache/cargo}"
@@ -25,8 +36,10 @@ pins = runpy.run_path("scripts/bootstrap-ghostty.py")
 print(f"libghostty-vt {pins['VERSION']} ({pins['REVISION']}); Zig {pins['ZIG_VERSION']}")
 PY
 ./scripts/bootstrap-ghostty.sh --no-cache
-python3 scripts/check.py --headless
-python3 - <<'PY'
+
+check_rust() {
+    python3 scripts/check.py --headless --skip-smoke
+    python3 - <<'PY'
 import hashlib
 from pathlib import Path
 import sys
@@ -36,10 +49,10 @@ artifacts = compiler_artifacts(Path("artifacts/cargo-build-headless.jsonl").read
 daemon = Path(artifacts["debug/bin/gmux"])
 Path("artifacts/daemon-headless.sha256").write_text(hashlib.sha256(daemon.read_bytes()).hexdigest())
 PY
-# The headless pass already exercised this same daemon. Check the full workspace
-# and its GTK linkage without repeating those smoke suites.
-python3 scripts/check.py --skip-smoke
-python3 - <<'PY'
+    # The smoke suites run the headless daemon. Check that the full workspace, with
+    # its GTK linkage, builds the same one.
+    python3 scripts/check.py --skip-smoke
+    python3 - <<'PY'
 from pathlib import Path
 import hashlib
 import json
@@ -66,3 +79,23 @@ for name in ("gmux-gtk", "gmux"):
     for library in ghostty:
         assert str(Path(".deps/ghostty/lib").resolve()) + "/" in library, library
 PY
+}
+
+# Run a share of the suites after building what they use, without the Rust checks.
+check_headless() {
+    python3 scripts/cargo_build.py --headless --examples --log artifacts/cargo-build-headless.jsonl
+    # shellcheck disable=SC2046 # Suite names are separate arguments.
+    python3 scripts/check.py --headless --skip-build --only $(python3 ci/suites.py headless "$shard")
+}
+
+check_native() {
+    python3 scripts/cargo_build.py --examples --log artifacts/cargo-build.jsonl
+    # Software rendering makes the longest suites slower than the default deadline allows.
+    # shellcheck disable=SC2046
+    python3 scripts/check.py --native --skip-build --smoke-timeout 900 --only $(python3 ci/suites.py native "$shard")
+}
+
+case "$mode" in
+    all) check_rust; check_headless ;;
+    *) "check_$mode" ;;
+esac
