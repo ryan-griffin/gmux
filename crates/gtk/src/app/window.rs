@@ -815,19 +815,23 @@ impl Ui {
     /// Resize the window, also when the compositor has just sent it another state.
     pub(super) fn resize_window(self: &Rc<Self>, width: i32, height: i32) {
         self.window.set_default_size(width, height);
-        self.requested_size.set(Some((width, height)));
+        let previous = (self.window.width(), self.window.height());
+        self.requested_size.set(Some([previous, (width, height)]));
         let weak = Rc::downgrade(self);
         self.window.add_tick_callback(move |_, _| {
-            // A configure event received before the request, such as for a focus change,
-            // carries the old size. GTK uses that size in this frame's layout and does
-            // not return to the request, so make the request again after that layout.
+            // A configure event for another change, such as focus, repeats the size that
+            // the compositor knows. GTK prefers it to the request in this frame's layout,
+            // and applies the request only if something causes another layout. Request
+            // the size again if the window kept its previous size. Any other size is
+            // newer, such as the one restored by untiling.
             let weak = weak.clone();
             glib::idle_add_local_full(glib::Priority::HIGH, move || {
                 if let Some(ui) = weak.upgrade()
-                    && let Some((width, height)) = ui.requested_size.take()
-                    && (ui.window.width(), ui.window.height()) != (width, height)
+                    && let Some([previous, requested]) = ui.requested_size.take()
+                    && previous != requested
+                    && previous == (ui.window.width(), ui.window.height())
                 {
-                    ui.window.set_default_size(width, height);
+                    ui.window.set_default_size(requested.0, requested.1);
                 }
                 glib::ControlFlow::Break
             });

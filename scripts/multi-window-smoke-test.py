@@ -228,6 +228,20 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
             native.key(ord(char), True)
             native.key(ord(char), False)
 
+    def start_focus_taker():
+        """Take focus with a small window, since covered windows may not draw."""
+        return fixture.start(sys.executable, "-c", """
+import gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gtk
+app = Gtk.Application()
+def activate(app):
+    window = Gtk.ApplicationWindow(application=app, default_width=200, default_height=200)
+    window.present()
+app.connect("activate", activate)
+app.run()
+""", stdout=log, stderr=log)
+
     with scenario("shared changes keep typing in the tab search and leave its narrow sidebar open"), WaylandInput() as native:
         split = fixture.rpc("split", window=first, pane=pane)
         fixture.rpc("resize", window=first, width=500, height=600)
@@ -358,35 +372,63 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
 
     # `compositor_paused` needs a window that is idle, so without a blinking cursor, and
     # drawn by Cairo, since GPU drivers wait for the compositor while drawing.
-    with (scenario("crossing the breakpoint back within a frame keeps focus in the tab search"), WaylandInput() as native,
-          AppFixture(dict(desktop_notifications=False), prefix="gmux-crossing-", env={
-              "GTK_A11Y": "none", "GMUX_APP_ID": "dev.gmux.Gmux.Crossing", "GSK_RENDERER": "cairo"}) as crossing):
-        settings = crossing.path / "config/gtk-4.0/settings.ini"
+    with AppFixture(dict(desktop_notifications=False), prefix="gmux-paused-", env={
+            "GTK_A11Y": "none", "GMUX_APP_ID": "dev.gmux.Gmux.Paused", "GSK_RENDERER": "cairo"}) as paused:
+        settings = paused.path / "config/gtk-4.0/settings.ini"
         settings.parent.mkdir(parents=True)
         settings.write_text("[Settings]\ngtk-cursor-blink=false\n")
-        crossing.start_app(cargo_binary("gmux-gtk"), stdout=log, stderr=log)
-        create_tab_when_connected(crossing.env["GMUX_SOCKET"], directory=str(root))
-        def idle():
-            frame = crossing.rpc("renderer-info")["frame_counter"]
-            time.sleep(.2)
-            return crossing.rpc("renderer-info")["frame_counter"] == frame
+        paused.start_app(cargo_binary("gmux-gtk"), stdout=log, stderr=log)
+        paused_pane = create_tab_when_connected(paused.env["GMUX_SOCKET"], directory=str(root))["pane"]
+
+        def info():
+            return paused.rpc("renderer-info")
+        def wait_idle():
+            def idle():
+                frame = info()["frame_counter"]
+                time.sleep(.2)
+                return info()["frame_counter"] == frame
+            wait_for(idle, message="The window kept drawing")
         def crossed(narrow):
-            return crossing.rpc("list")["sidebar_collapsed"] == narrow
-        crossing.rpc("resize", width=1120, height=740)
-        wait_for(lambda: crossing.rpc("renderer-info")["window_size"] == [1120, 740])
-        crossing.rpc("action", name="search-tabs")
-        wait_for(lambda: crossing.rpc("renderer-info")["window_active"])
-        wait_for(idle, message="The window kept drawing")
-        # A whole frame at the narrow width would rightly move focus out of the hidden sidebar.
-        with compositor_paused():
-            crossing.rpc("resize", width=500, height=740)
-            wait_for(lambda: crossed(True), message="The paused window did not cross the breakpoint")
-            crossing.rpc("resize", width=1120, height=740)
-        wait_for(lambda: crossed(False))
-        time.sleep(.3)
-        type_text("o")
-        wait_for(lambda: crossing.rpc("list")["tab_search"] == "o",
-                 message="Crossing back moved focus from the tab search")
+            return paused.rpc("list")["sidebar_collapsed"] == narrow
+
+        with scenario("crossing the breakpoint back within a frame keeps focus in the tab search"), WaylandInput() as native:
+            paused.rpc("resize", width=1120, height=740)
+            wait_for(lambda: info()["window_size"] == [1120, 740])
+            paused.rpc("action", name="search-tabs")
+            wait_for(lambda: info()["window_active"])
+            wait_idle()
+            # A whole frame at the narrow width would rightly move focus out of the hidden sidebar.
+            with compositor_paused():
+                paused.rpc("resize", width=500, height=740)
+                wait_for(lambda: crossed(True), message="The paused window did not cross the breakpoint")
+                paused.rpc("resize", width=1120, height=740)
+            wait_for(lambda: crossed(False))
+            time.sleep(.3)
+            type_text("o")
+            wait_for(lambda: paused.rpc("list")["tab_search"] == "o",
+                     message="Crossing back moved focus from the tab search")
+
+        with scenario("a resize requested in the frame of a focus change is applied"):
+            paused.rpc("search-tabs", query="")
+            paused.rpc("focus", pane=paused_pane)
+            wait_for(lambda: info()["viewport"]["focused"])
+            focus_taker = start_focus_taker()
+            try:
+                wait_for(lambda: not info()["window_active"])
+                wait_idle()
+                # Closing the other window activates the window with an event that repeats its old
+                # size. Hold the window's next frame until it has the event and the request.
+                with compositor_paused():
+                    frame = info()["frame_counter"]
+                    paused.rpc("search-tabs", query="o")
+                    wait_for(lambda: info()["frame_counter"] > frame)
+                    paused.rpc("resize", width=1000, height=700)
+                    stop_process(focus_taker)
+            finally:
+                stop_process(focus_taker)
+            wait_for(lambda: info()["window_active"])
+            wait_idle()
+            assert info()["window_size"] == [1000, 700], "The focus change discarded the requested size"
 
     with scenario("a terminal keeps receiving input when its tab's other panes change"), WaylandInput() as native:
         typed = fixture.rpc("new", window=first, name="Typing")
@@ -624,13 +666,9 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
 
     with scenario("closing one window leaves the other window and all shells alive"):
         daemon_pid = fixture.rpc("status")["pid"]
-        for window in (second, first):
-            fixture.rpc("focus", window=window, pane=pane)
-            # Poll without sleeping to resize within the frame that changes focus. The
-            # compositor's focus event carries the old size, which must not win.
-            deadline = time.monotonic() + 5
-            while not fixture.rpc("renderer-info", window=window, pane=pane)["window_active"]:
-                assert time.monotonic() < deadline, "Focusing a pane did not activate its window"
+        fixture.rpc("focus", window=second, pane=pane)
+        fixture.rpc("focus", window=first, pane=pane)
+        wait_for(lambda: fixture.rpc("renderer-info", window=first, pane=pane)["window_active"])
         for window, dimensions in ((first, [1000, 740]), (second, [760, 540])):
             fixture.rpc("resize", window=window, width=dimensions[0], height=dimensions[1])
             wait_for(lambda: fixture.rpc("renderer-info", window=window, pane=pane)["window_size"] == dimensions)
@@ -642,29 +680,18 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
         owner_grid, survivor_grid = requested_grid(first), requested_grid(second)
         assert owner_grid != survivor_grid, "Window fixtures must request different grids"
         wait_for(lambda: fixture.rpc("_metadata", pane=pane)["meta"]["size"] == owner_grid)
-        # Cover the app before closing the owner so the survivor cannot repair
+        # Take focus from the app before closing the owner so the survivor cannot repair
         # its size through a new focus event or a resize request.
-        cover = fixture.start(sys.executable, "-c", """
-import gi
-gi.require_version("Gtk", "4.0")
-from gi.repository import Gtk
-app = Gtk.Application()
-def activate(app):
-    window = Gtk.ApplicationWindow(application=app)
-    window.fullscreen()
-    window.present()
-app.connect("activate", activate)
-app.run()
-""", stdout=log, stderr=log)
+        focus_taker = start_focus_taker()
         try:
             wait_for(lambda: not any(w["active"] for w in fixture.rpc("windows")["windows"]))
-            assert cover.poll() is None, "The focus cover exited"
+            assert focus_taker.poll() is None, "The window with focus exited"
             fixture.rpc("detach", window=first)
             wait_for(lambda: fixture.rpc("status")["local_clients"] == 1)
             wait_for(lambda: fixture.rpc("_metadata", pane=pane)["meta"]["size"] == survivor_grid,
                      message="Closing the size owner did not apply the unfocused survivor's cached grid")
         finally:
-            stop_process(cover)
+            stop_process(focus_taker)
         wait_for(lambda: len(fixture.rpc("windows")["windows"]) == 1)
         wait_for(lambda: fixture.rpc("status")["local_clients"] == 1)
         assert app.poll() is None and fixture.rpc("status")["pid"] == daemon_pid
