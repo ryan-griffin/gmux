@@ -7,6 +7,7 @@ from pathlib import Path
 import shlex
 import signal
 import socket
+import subprocess
 import tempfile
 import time
 
@@ -49,7 +50,14 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
     hostname = local.rpc("connection-list")["hostname"]
     local_id = local.rpc("_hello")["daemon"]
     pane = server.rpc("new", name="Remote job")["pane"]
-    app = local.start_app(cli, cwd=artifacts.parent, stdout=log, stderr=log)
+    # Count the app's widgets, to notice any that outlive a closed dialog.
+    counter, live_widgets_path = local.path / "live-widgets.so", local.path / "live-widgets"
+    flags = subprocess.run(["pkg-config", "--cflags", "--libs", "gtk4"], check=True,
+                           stdout=subprocess.PIPE, text=True).stdout.split()
+    subprocess.run(["cc", "-shared", "-fPIC", "-O1", "-Wall", "-Werror", artifacts.parent / "scripts/live-widgets.c",
+                    "-o", counter, *flags], check=True)
+    app = local.start_app("/usr/bin/env", f"LD_PRELOAD={counter}", f"GMUX_TEST_LIVE_WIDGETS={live_widgets_path}",
+                          cli, cwd=artifacts.parent, stdout=log, stderr=log)
 
     def objects():
         return showing_objects(app.pid)
@@ -969,22 +977,20 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         local.rpc("action", name="manage-workspaces")
         widget("Workspaces", "dialog")
         before_workspace_editors = idle_resources()
-        # A software renderer fills its caches during the first rounds, while
-        # leaked rows add memory in every round.
-        workspace_editor_rounds = [before_workspace_editors]
-        for _ in range(4):
-            for _ in range(12):
-                click("Work", "list item")
-                widget("Edit Workspace", "dialog")
-                widget("Directory on secured", "text")
-                click("Cancel", "button")
-                widget("Workspaces", "dialog")
-            time.sleep(.5)
-            workspace_editor_rounds.append(idle_resources())
-            if workspace_editor_rounds[-1]["VmRSS"] <= workspace_editor_rounds[-2]["VmRSS"] + 2048:
-                break
-        else:
-            raise AssertionError(f"Workspace editors kept using more memory: {workspace_editor_rounds}")
+        live_widgets = lambda: int(live_widgets_path.read_text())
+        before_live_widgets = live_widgets()
+        for _ in range(12):
+            click("Work", "list item")
+            widget("Edit Workspace", "dialog")
+            widget("Directory on secured", "text")
+            assert live_widgets() > before_live_widgets, "The open editor's widgets were not counted"
+            click("Cancel", "button")
+            widget("Workspaces", "dialog")
+        # An editor's widgets are freed once its closing animation ends.
+        try:
+            wait_for(lambda: live_widgets() <= before_live_widgets)
+        except AssertionError:
+            raise AssertionError(f"Closed workspace editors kept {live_widgets() - before_live_widgets} widgets") from None
         close_dialog("Workspaces")
         time.sleep(.5)
         after_workspace_editors = idle_resources()
