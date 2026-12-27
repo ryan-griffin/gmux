@@ -360,6 +360,10 @@ class WaylandInput:
                 chunks.append(chunk)
         finally:
             os.close(fd)
+            # Mutter closes the pipe before it records that the read is over, and refuses
+            # another read until then. Disabling the clipboard discards the read at once.
+            self.call(REMOTE, self.remote, REMOTE + ".Session", "DisableClipboard")
+            self.call(REMOTE, self.remote, REMOTE + ".Session", "EnableClipboard", "(a{sv})", ({},))
 
     def set_clipboard_text(self, text, *, leading_formats=()):
         """Offer text after any formats that the test never reads."""
