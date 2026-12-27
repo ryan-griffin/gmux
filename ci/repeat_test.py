@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Check that repeated runs are counted honestly."""
+import unittest
+
+from repeat import describe_failure, report
+
+
+def result(suite, run, failure=None):
+    return dict(suite=suite, run=run, job=1, seconds=1, failure=failure)
+
+
+class RepeatTest(unittest.TestCase):
+    def test_missing_runs_are_not_passes(self):
+        results = [result("smoke", 1), result("smoke", 2, "Took 5 ms"), result("smoke", 3, "Took 7.5 ms")]
+        summary, missing = report(["smoke", "desktop"], 4, results)
+        self.assertEqual(missing, 5)
+        self.assertIn("| smoke | 3 | 2 | 66.7% | 1 |", summary)
+        self.assertIn("| desktop | 0 | 0 | unknown | 4 |", summary)
+        self.assertIn("**2×** `Took 5 ms`<br>Logs: repeat-1/smoke-2, repeat-1/smoke-3", summary)
+
+    def test_failures_name_the_check_and_error(self):
+        failed = '''FAIL smoke 3.0s (exit status 1)  artifacts/check/smoke.log
+Running: opens
+PASS: opens
+Running: closes
+FAIL: closes
+Traceback (most recent call last):
+  File "/gmux/scripts/smoke-test.py", line 40, in <module>
+  File "/gmux/scripts/test_support.py", line 77, in wait_for
+AssertionError: Still open
+(gmux:1): Gtk-WARNING: late
+Rerun smoke: python3 scripts/check.py
+'''
+        self.assertEqual(describe_failure("smoke", failed), "closes: AssertionError: Still open (line 40)")
+        hung = "FAIL smoke 900.1s (timed out after 900 seconds)  smoke.log\nRunning: opens\nRerun smoke: x\n"
+        self.assertEqual(describe_failure("smoke", hung), "timed out after 900 seconds: opens")
+
+
+if __name__ == "__main__":
+    unittest.main()
