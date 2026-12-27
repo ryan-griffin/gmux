@@ -115,8 +115,11 @@ impl Ui {
     }
     /// Run a tab command that the user chose in this window.
     pub(super) fn run_command(self: &Rc<Self>, command: Command) {
-        self.command(command, |ui, result| match result {
-            Ok(_) => ui.return_to_terminal(),
+        // A sidebar opened while waiting for the reply is for something else.
+        let sidebar_open = self.split.shows_sidebar();
+        self.command(command, move |ui, result| match result {
+            Ok(_) if sidebar_open => ui.return_to_terminal(),
+            Ok(_) => {}
             Err(error) => ui.message(&error.to_string()),
         });
     }

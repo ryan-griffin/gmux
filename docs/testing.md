@@ -178,7 +178,7 @@ Latency excludes serialization, transport I/O, and client reconciliation.
 
 The native suites need PyGObject and these installed components:
 
-- `dbus-run-session`, Mutter with headless Wayland support, PipeWire, and
+- A C compiler, `dbus-run-session`, Mutter with headless Wayland support, PipeWire, and
   WirePlumber 0.5+.
 - GStreamer with `pipewiresrc` and `videoconvert`, and introspection data for
   GStreamer, GstVideo, GDK 4, and AT-SPI 2.
@@ -190,7 +190,9 @@ The native suites need PyGObject and these installed components:
 The fixture starts a 1280 × 960 headless Mutter monitor with XWayland disabled.
 D-Bus, settings, sockets, shells, and capture services are private. Input stays
 inside this session. The fixture uses Mutter's private RemoteDesktop and ScreenCast
-interfaces, so a Mutter update may require fixture changes. Compositor and D-Bus
+interfaces, so a Mutter update may require fixture changes. It also preloads
+`scripts/compositor-modifiers.c` into Mutter, which can otherwise send a click without
+its held modifiers. Compositor and D-Bus
 logs are in `artifacts/`, named after the suite's script with `-wayland.log` and
 `-session.log` endings.
 
