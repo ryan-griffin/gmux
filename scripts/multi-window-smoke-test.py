@@ -468,6 +468,14 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
                      message=f"The rename dialog opening at {size} lost its first keys")
             wait_for(lambda: focused(pane))
         resize(original_size)
+        # An early Tab moves to Cancel, which a later Enter activates.
+        rename_tab()
+        native.tap(ord("q"))
+        native.tap(0xff09)
+        time.sleep(.3)
+        native.tap(0xff0d)
+        wait_for(lambda: focused(pane))
+        assert next(t for t in state(first)["tabs"] if t["id"] == tab)["name"] == name, "An early Tab was lost"
 
         # The first keys belong to the editor, not to the list that opened it.
         fixture.rpc("action", window=first, name="manage-workspaces")

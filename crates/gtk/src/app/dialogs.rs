@@ -22,6 +22,7 @@ pub(crate) fn present_destructive(dialog: &adw::AlertDialog, parent: &impl IsA<g
 struct EarlyInput {
     text: String,
     activate: bool,
+    move_focus: Option<gtk::DirectionType>,
     /// Enter and Tab end the input: later keys would act on the outcome or another widget.
     ended: bool,
 }
@@ -61,7 +62,14 @@ pub(super) fn present(
         let mut input = recorded.borrow_mut();
         match key {
             _ if input.ended => {}
-            gdk::Key::Tab | gdk::Key::ISO_Left_Tab => input.ended = true,
+            gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
+                input.move_focus = Some(if shift {
+                    gtk::DirectionType::TabBackward
+                } else {
+                    gtk::DirectionType::TabForward
+                });
+                input.ended = true;
+            }
             gdk::Key::Return | gdk::Key::KP_Enter if !shift => {
                 input.activate = true;
                 input.ended = true;
@@ -90,11 +98,13 @@ pub(super) fn present(
         // Libadwaita focuses the widget after mapping it. Run before later keys arrive.
         glib::idle_add_local_full(glib::Priority::HIGH, move || {
             remove(&keys);
+            // Resizing can map the widget again. Never enter these keys then.
+            let input = input.take();
             if let Some(widget) = widget.upgrade()
                 && let Some(focus) = widget.root().and_then(|root| root.focus())
                 && (focus == widget || focus.is_ancestor(&widget))
             {
-                enter_early_input(&focus, &input.take());
+                enter_early_input(&focus, &input);
             }
             glib::ControlFlow::Break
         });
@@ -112,7 +122,7 @@ pub(super) fn present(
     }
 }
 
-/// Replace the selection and activate the widget as the same keys in an open dialog would.
+/// Replace the selection, then activate or leave the widget, as in an open dialog.
 fn enter_early_input(focus: &gtk::Widget, input: &EarlyInput) {
     let text = focus.downcast_ref::<gtk::Text>();
     if let Some(text) = text
@@ -122,6 +132,9 @@ fn enter_early_input(focus: &gtk::Widget, input: &EarlyInput) {
         let mut position = text.position();
         text.insert_text(&input.text, &mut position);
         text.set_position(position);
+    }
+    if let Some(direction) = input.move_focus {
+        focus.emit_move_focus(direction);
     }
     if input.activate {
         // GTK delays activating a button, and ignores repeated presses meanwhile.
