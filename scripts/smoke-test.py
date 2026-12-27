@@ -35,16 +35,23 @@ def command(fixture, pane, text):
     fixture.rpc("send", pane=pane, text=text, paste=True, enter=True)
 
 
+def wait_until_connected(fixture):
+    """Wait for client setup without creating a tab: only a connected daemon checks the directory."""
+    missing = str(fixture.path / "missing")
+    wait_for(lambda: "is not a directory" in fixture.rpc("new", directory=missing, check=False)["error"],
+             message="The client did not finish connecting")
+
+
 def empty_startup(fixture, log):
     fixture.start_app(binary, cwd=root, stdout=log, stderr=log)
+    wait_until_connected(fixture)
     assert fixture.rpc("list")["tabs"] == []
     assert fixture.rpc("list")["active_tab"] is None
     assert fixture.rpc("renderer-info")["terminal"] is None
     assert "error" in fixture.rpc("read", check=False)
     for name in ("next-pane", "previous-pane", "rename", "split-right", "find"):
         assert "error" in fixture.rpc("action", name=name, check=False), name
-    for method, params in (("read", {"pane": 999999}), ("unknown", {}),
-                           ("new", {"directory": str(fixture.path / "missing")})):
+    for method, params in (("read", {"pane": 999999}), ("unknown", {})):
         assert "error" in fixture.rpc(method, check=False, **params), method
     fixture.rpc("action", name="new")
     pane = fixture.rpc("list")["tabs"][0]["active_pane"]
@@ -131,6 +138,7 @@ def reconnect_and_empty_restore(fixture, log):
     assert fixture.rpc("list")["tabs"] == []
     fixture.stop()
     app = fixture.start_app(binary, cwd=root, stdout=log, stderr=log)
+    wait_until_connected(fixture)
     assert fixture.rpc("list")["tabs"] == [], "A full restart populated an empty session"
     assert fixture.rpc("list")["active_tab"] is None
     assert app.poll() is None

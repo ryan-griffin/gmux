@@ -17,7 +17,7 @@ from gi.repository import Gdk, Gio, GioUnix
 from clipboard_test_support import check_html
 from progress_test_support import ProgressProbe
 from cargo_test_support import cargo_binary
-from test_support import AppFixture, assert_stays, directory_value, scenario, stop_process, wait_for
+from test_support import AppFixture, assert_stays, create_tab_when_connected, directory_value, scenario, stop_process, wait_for
 from wayland_test_support import ensure_wayland_session, WaylandInput
 
 ensure_wayland_session()
@@ -28,7 +28,7 @@ artifacts.mkdir(exist_ok=True)
 with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", env={"GTK_A11Y": "none"}) as fixture, (artifacts / "multi-window-smoke.log").open("w") as log:
     app = fixture.start_app(cargo_binary("gmux-gtk"), stdout=log, stderr=log)
     first = fixture.rpc("windows")["windows"][0]["id"]
-    created = fixture.rpc("new", window=first, name="Original", directory=str(root))
+    created = create_tab_when_connected(fixture.env["GMUX_SOCKET"], window=first, name="Original", directory=str(root))
     pane, tab = created["pane"], created["tab"]
     pane_reference = dict(daemon=created["daemon"], id=pane)
 
@@ -524,7 +524,7 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
     with scenario("closing a window keeps the workspace of the tab it is creating"):
         workspace = fixture.rpc("workspace-add", name="Closing")["workspace"]
         closing = fixture.rpc("new-window")["window"]
-        wait_for(lambda: fixture.rpc("status")["local_clients"] == 3)
+        wait_for(lambda: fixture.rpc("status")["local_clients"] == 3 and state(closing)["tabs"])
         with (fixture.config / ".execution.json.lock").open("a") as lock, ThreadPoolExecutor(max_workers=1) as pool:
             fcntl.flock(lock, fcntl.LOCK_EX)
             pending = pool.submit(fixture.rpc, "new", window=closing, name="Closing", workspace=workspace, check=False)

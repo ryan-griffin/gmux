@@ -6,7 +6,7 @@ from functools import partial
 from cargo_test_support import cargo_binary
 from clipboard_test_support import PNG, check_html, kitty_write
 from progress_test_support import ProgressProbe
-from test_support import AppFixture, assert_stays, scenario, wait_for as shared_wait_for
+from test_support import AppFixture, assert_stays, create_tab_when_connected, scenario, wait_for as shared_wait_for
 from wayland_test_support import WaylandInput, ensure_wayland_session
 from gi.repository import GLib
 
@@ -27,7 +27,8 @@ with (artifacts / "clipboard-ui-smoke.log").open("w") as log, \
     desktop.start_app(cargo_binary("gmux-gtk"), stdout=log, stderr=log)
 
     for connection, owner in [("local", desktop), ("server", server)]:
-        created = desktop.rpc("new", connection=connection, name="MIME " + connection)
+        created = create_tab_when_connected(desktop.env["GMUX_SOCKET"], connection=connection,
+                                            name="MIME " + connection)
         pane = created["pane"]
         probe = ProgressProbe(owner, pane)
         serial = 0

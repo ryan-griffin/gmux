@@ -786,7 +786,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         wait_for(lambda: "CREDENTIAL_EDIT_INPUT_OK" in secured.rpc("read", pane=secure_pane)["text"].splitlines())
 
     with scenario("remote path labels abbreviate the remote home and preserve raw paths"):
-        reference = selected_remote()["reference"]
+        reference = wait_for(selected_remote)["reference"]
         local.rpc("rename", connection="secured", tab=reference["id"], name="Remote path labels")
 
         def path_label(value):

@@ -143,6 +143,7 @@ with (artifacts / "program-status-ui.log").open("w") as log, AccessibilityFixtur
         other.write(osc("clear") + osc("done", msg="Finished while detached"))
         app = fixture.start_app(cargo_binary("gmux-gtk"), stdout=log, stderr=log)
         assert fixture.rpc("status")["pid"] == daemon_pid
+        wait_for(lambda: state()["tabs"], message="The client did not finish connecting")
         wait_for(lambda: (s := summary()) and s["status"]["record"]["state"] == "done")
         # Select the reporting pane in both windows. Focus must not acknowledge it.
         first = fixture.rpc("windows")["windows"][0]["id"]
