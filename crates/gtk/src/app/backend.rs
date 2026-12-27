@@ -115,13 +115,20 @@ impl Ui {
     }
     /// Run a tab command that the user chose in this window.
     pub(super) fn run_command(self: &Rc<Self>, command: Command) {
-        // A sidebar opened while waiting for the reply is for something else.
-        let sidebar_open = self.split.shows_sidebar();
+        self.run_command_since(self.focus_serial(), command);
+    }
+    /// Run a command that the user chose at `focus_serial`. It returns to the terminal
+    /// unless they moved elsewhere since. Creating a pane counts as moving, since that
+    /// command reveals its pane itself.
+    pub(super) fn run_command_since(self: &Rc<Self>, focus_serial: u64, command: Command) {
         self.command(command, move |ui, result| match result {
-            Ok(_) if sidebar_open => ui.return_to_terminal(),
+            Ok(_) if ui.focus_serial() == focus_serial => ui.return_to_terminal(),
             Ok(_) => {}
             Err(error) => ui.message(&error.to_string()),
         });
+    }
+    pub(super) fn focus_serial(&self) -> u64 {
+        self.controller.borrow().focus_serial()
     }
     /// Leave an open sidebar that covers the terminal once the user's tab command is
     /// done. Changes from elsewhere keep it open, as does a filter hiding the active tab.
@@ -418,6 +425,7 @@ impl Ui {
             && let Ok(terminal) = self.pane(Some(pane))
         {
             self.focus_pane(pane);
+            self.return_to_terminal();
             terminal.area.grab_focus();
         }
     }

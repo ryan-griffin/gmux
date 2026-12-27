@@ -253,6 +253,7 @@ fn cached_selection_restores_after_reconnection_until_the_user_navigates() {
         let current = || selection(&local, Some(tab(1, 1)));
         c.restore_selection(tab(2, 1), Some(tab(1, 1)), TabFilter::All);
         c.shared(done(1, local.clone()), current()).unwrap();
+        c.focus_moved(); // Opening the sidebar does not choose another tab.
         assert!(c.restore.is_some());
         if navigated {
             c.navigated();

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Operate connection management menus, forms, and reconnection in native GTK."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ from gi.repository import Atspi, Gdk, GLib
 
 from cargo_test_support import cargo_binary
 from daemon_test_support import stop_daemon
-from test_support import AppFixture, AccessibilityFixture, assert_stays, descendants, scenario, showing_objects, wait_accessible, wait_for
+from test_support import AppFixture, AccessibilityFixture, descendants, scenario, showing_objects, wait_accessible, wait_for
 from wayland_test_support import ensure_wayland_session, WaylandInput
 
 ensure_wayland_session()
@@ -316,21 +317,56 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         native.key(Gdk.KEY_Control_L, False)
         wait_for(lambda: [tab["name"] for tab in local.rpc("list")["tabs"]] == ["Last"]
                  and not local.rpc("list")["sidebar_visible"])
-        # The sidebar stays open when it was opened before the reply to an earlier command.
-        os.kill(local_daemon.pid, signal.SIGSTOP)
-        try:
+        # A command returns to the terminal, unless the sidebar was opened before its reply.
+        def panes():
+            return [pane["id"] for pane in local.rpc("list")["tabs"][0]["panes"]]
+        def shortcut(symbol):
+            native.key(Gdk.KEY_Control_L, True)
+            chord(Gdk.KEY_Shift_L, symbol)
+            native.key(Gdk.KEY_Control_L, False)
+        def sidebar_after_replies():
+            # The window answers this after it has handled its earlier commands.
+            local.rpc("rename", tab=tabs[0]["tab"], name="Last")
+            return local.rpc("list")["sidebar_visible"]
+        @contextmanager
+        def held_replies():
+            os.kill(local_daemon.pid, signal.SIGSTOP)
+            try:
+                yield
+                wait_for(lambda: local.rpc("list")["sidebar_visible"])
+            finally:
+                os.kill(local_daemon.pid, signal.SIGCONT)
+        with held_replies():
+            shortcut(Gdk.KEY_d)  # Split Right
+            shortcut(Gdk.KEY_b)  # Show or Hide Tabs
+        wait_for(lambda: len(panes()) == 2)
+        assert sidebar_after_replies(), "Splitting closed a sidebar opened before the reply"
+        local.rpc("action", name="sidebar")
+        with held_replies():
+            local.rpc("action", name="close")
+            local.rpc("action", name="sidebar")
+        wait_for(lambda: len(panes()) == 1)
+        assert sidebar_after_replies(), "Closing a pane closed a sidebar opened before the reply"
+        with held_replies():
             local.rpc("action", name="reset-active-tab-name")
-            local.rpc("action", name="search-tabs")
-            wait_for(lambda: local.rpc("list")["sidebar_visible"])
-        finally:
-            os.kill(local_daemon.pid, signal.SIGCONT)
-        wait_for(lambda: local.rpc("list")["tabs"][0]["name"] != "Last")
-        assert_stays(lambda: local.rpc("list")["sidebar_visible"], .3,
-                     message="The reply to an earlier command closed the sidebar")
-        local.rpc("rename", client=False, tab=tabs[0]["tab"], name="Last")
-        wait_for(lambda: local.rpc("list")["tabs"][0]["name"] == "Last")
+            local.rpc("action", name="sidebar")
+            local.rpc("action", name="sidebar")
+        assert sidebar_after_replies(), "Resetting a name closed a sidebar reopened before the reply"
+        local.rpc("action", name="reset-active-tab-name")
+        assert not sidebar_after_replies(), "Resetting a name left the sidebar open"
+        local.rpc("action", name="search-tabs")
+        last = panes()
+        shortcut(Gdk.KEY_d)
+        wait_for(lambda: len(panes()) == 2)
+        assert not sidebar_after_replies(), "Splitting left the sidebar open"
+        split = local.rpc("list")["tabs"][0]["active_pane"]
+        assert split not in last, "Splitting did not reveal the new pane"
+        wait_for(lambda: local.rpc("renderer-info", pane=split)["viewport"]["focused"])
+        local.rpc("close", client=False, pane=split)
+        wait_for(lambda: panes() == last)
+        local.rpc("action", name="search-tabs")
         tab_to_list("Last")
-        local.rpc("close", client=False, pane=tabs[0]["pane"])
+        local.rpc("close", client=False, pane=last[0])
         widget("No Tabs", "label")
         type_text("x")
         wait_for(lambda: local.rpc("list")["tab_search"] == "x", message="Closing the last tab lost keyboard focus")

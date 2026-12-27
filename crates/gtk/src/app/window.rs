@@ -397,6 +397,10 @@ impl Ui {
         ui.split.connect_show_sidebar_notify(move |split| {
             if let Some(ui) = weak.upgrade() {
                 let visible = split.shows_sidebar();
+                if visible && split.is_collapsed() {
+                    // The user opened it over the terminal.
+                    ui.controller.borrow_mut().focus_moved();
+                }
                 // A collapsed sidebar is a temporary overlay, not a layout choice.
                 if split.is_collapsed() || ui.wide_sidebar.replace(visible) == visible {
                     return;

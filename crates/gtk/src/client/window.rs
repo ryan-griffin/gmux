@@ -223,8 +223,16 @@ impl Controller {
     /// Explicit navigation invalidates pending reveals even if the user returns to
     /// their original selection. Adapter-driven focus restoration is not navigation.
     pub fn navigated(&mut self) {
-        self.focus_serial += 1;
+        self.focus_moved();
         self.restore = None;
+    }
+    /// The user moved to another part of the window. Commands they started before no
+    /// longer decide what it shows.
+    pub fn focus_moved(&mut self) {
+        self.focus_serial += 1;
+    }
+    pub fn focus_serial(&self) -> u64 {
+        self.focus_serial
     }
     pub fn restore_selection(
         &mut self,
