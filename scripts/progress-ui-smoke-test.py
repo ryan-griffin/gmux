@@ -10,7 +10,7 @@ from gi.repository import Atspi
 
 from cargo_test_support import cargo_binary
 from progress_test_support import ProgressProbe
-from test_support import AccessibilityFixture, AppFixture, descendants, scenario, showing_objects, wait_accessible, wait_for
+from test_support import AccessibilityFixture, AppFixture, create_tab_when_connected, descendants, scenario, showing_objects, wait_accessible, wait_for
 from wayland_test_support import ensure_wayland_session
 
 ensure_wayland_session()
@@ -31,7 +31,7 @@ with (artifacts / "progress-ui-smoke.log").open("w") as log, AccessibilityFixtur
                    and size["pane_bar"]["style"] == "Adwaita osd" for size in sizes), sizes
 
     app = fixture.start_app(cargo_binary("gmux-gtk"), stdout=log, stderr=log)
-    created = fixture.rpc("new", name="Progress", directory=str(fixture.path))
+    created = create_tab_when_connected(fixture.env["GMUX_SOCKET"], name="Progress", directory=str(fixture.path))
     pane = created["pane"]
     probe = ProgressProbe(fixture, pane)
 
@@ -123,9 +123,9 @@ with (artifacts / "progress-ui-smoke.log").open("w") as log, AccessibilityFixtur
         other.expect("error", 23)
         app = fixture.start_app(cargo_binary("gmux-gtk"), stdout=log, stderr=log)
         assert fixture.rpc("status")["pid"] == pid
-        wait_for(lambda: next(tab for tab in fixture.rpc("list")["tabs"]
-            if tab["id"] == created["tab"])["progress"] ==
-            dict(pane=second, progress=dict(state="error", percentage=23)))
+        wait_for(lambda: any(tab["id"] == created["tab"] and tab["progress"] ==
+            dict(pane=second, progress=dict(state="error", percentage=23))
+            for tab in fixture.rpc("list")["tabs"]))
         wait_accessible(lambda: not indicators())
         fixture.rpc("focus", pane=second)
         check_value("Error, 23%", 23)
