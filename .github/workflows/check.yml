@@ -82,12 +82,13 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # The main branch requires this check by name. It must always run: GitHub
-  # accepts a skipped required check.
+  # The main branch requires this check by name. It must run after a failure,
+  # because GitHub accepts a skipped required check. A cancelled run ends it as
+  # cancelled, which GitHub does not accept.
   headless:
     name: Headless
     needs: checks
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
