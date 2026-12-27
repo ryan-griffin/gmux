@@ -12,7 +12,7 @@ from unittest.mock import patch
 import gi
 gi.require_version("Gdk", "4.0")
 gi.require_version("GioUnix", "2.0")
-from gi.repository import Gdk, Gio, GioUnix
+from gi.repository import Gdk, Gio, GioUnix, GLib
 
 from clipboard_test_support import check_html
 from progress_test_support import ProgressProbe
@@ -105,7 +105,7 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
 
     with scenario("overlapping creations keep the selection in place until the latest tab is ready"):
         execution_lock = fixture.config / ".execution.json.lock"
-        with lock_path.open("w") as desktop, execution_lock.open("w") as execution, ThreadPoolExecutor(max_workers=2) as pool:
+        with lock_path.open("w") as desktop, execution_lock.open("w") as execution, ThreadPoolExecutor(max_workers=1) as pool:
             fcntl.flock(desktop, fcntl.LOCK_EX)
             try:
                 earlier = pool.submit(fixture.rpc, "new", window=first, name="Earlier creation", workspace=workspace)
@@ -113,14 +113,17 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
                 wait_for(lambda: "Earlier creation" in (fixture.config / "execution.json").read_text())
                 fcntl.flock(execution, fcntl.LOCK_EX)
                 try:
-                    latest = pool.submit(fixture.rpc, "new", window=first, name="Latest creation", workspace=workspace)
+                    # Activating the action returns once the window has started the creation. A
+                    # socket request replies only when it ends, so the earlier one could end first.
+                    Gio.bus_get_sync(Gio.BusType.SESSION, None).call_sync(
+                        "dev.gmux.Gmux", f"/dev/gmux/Gmux/window/{first}", "org.gtk.Actions", "Activate",
+                        GLib.Variant("(sava{sv})", ("new", [], {})), None, Gio.DBusCallFlags.NONE, 5000, None)
                     fcntl.flock(desktop, fcntl.LOCK_UN)
                     first_created = earlier.result(timeout=12)
                     # The daemon has accepted the second command, but its reply
                     # cannot complete until this execution save is released.
-                    wait_for(lambda: any(t["name"] == "Latest creation"
-                                         for t in fixture.rpc("list", client=False)["tabs"]))
-                    assert not latest.done(), "The latest creation did not wait for its execution save"
+                    latest = wait_for(lambda: next((t["id"] for t in fixture.rpc("list", client=False)["tabs"]
+                                                    if t["id"] not in (tab, first_created["tab"])), None))
                     assert_stays(lambda: [t["id"] for t in state(first)["tabs"]] == [tab]
                                  and state(first)["active_tab"] == tab, .2,
                                  message="An earlier creation moved the selection while the latest was pending")
@@ -128,12 +131,11 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
                     fcntl.flock(execution, fcntl.LOCK_UN)
             finally:
                 fcntl.flock(desktop, fcntl.LOCK_UN)
-            last_created = latest.result(timeout=12)
+        wait_for(lambda: state(first)["active_tab"] == latest, message="The latest creation was not selected")
         view = state(first)
-        assert [t["id"] for t in view["tabs"]] == [last_created["tab"], first_created["tab"], tab], view
-        assert view["active_tab"] == last_created["tab"], view
-        for created in (last_created, first_created):
-            fixture.rpc("close-tab", window=first, tab=created["tab"])
+        assert [t["id"] for t in view["tabs"]] == [latest, first_created["tab"], tab], view
+        for created in (latest, first_created["tab"]):
+            fixture.rpc("close-tab", window=first, tab=created)
         wait_for(lambda: len(state(second)["tabs"]) == 1)
 
     with scenario("navigation while a creation saves keeps the later window selection"):
