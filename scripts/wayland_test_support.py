@@ -18,6 +18,7 @@ from gi.repository import Gio, GLib, Gst, GstVideo
 
 REMOTE = "org.gnome.Mutter.RemoteDesktop"
 CAST = "org.gnome.Mutter.ScreenCast"
+COMPOSITOR_MODIFIERS = "compositor-modifiers.so"
 
 
 def wait_for(predicate, timeout=12):
@@ -88,7 +89,7 @@ def ensure_wayland_session():
 
 
 def require_session_commands():
-    for command in ("dbus-run-session", "mutter", "pipewire", "wireplumber"):
+    for command in ("cc", "dbus-run-session", "mutter", "pipewire", "wireplumber"):
         if not shutil.which(command):
             raise SystemExit(f"Native Wayland tests require {command}; see docs/testing.md")
 
@@ -103,6 +104,9 @@ def run_in_session(script, arguments):
         env = session_environment(directory)
         bus_config = Path(directory, "bus.conf")
         bus_config.write_text(BUS_CONFIG.format(Gio.dbus_address_escape_value(f"{directory}/bus")))
+        subprocess.run(["cc", "-shared", "-fPIC", "-O1", "-Wall", "-Werror",
+                        Path(__file__).with_name("compositor-modifiers.c"),
+                        "-o", Path(directory, COMPOSITOR_MODIFIERS)], check=True)
         command = ["dbus-run-session", f"--config-file={bus_config}", "--", sys.executable, __file__, "--inside", script, *arguments]
         artifacts = Path(__file__).resolve().parent.parent / "artifacts"
         artifacts.mkdir(exist_ok=True)
@@ -151,7 +155,8 @@ def _run(script, arguments):
                 "--virtual-monitor=" + os.environ.get("GMUX_TEST_MONITOR_SIZE", "1280x960")
                 + "@" + os.environ.get("GMUX_TEST_REFRESH_RATE", "60"),
                 "--wayland-display=gmux-test",
-            ], stdout=log, stderr=log))
+            ], stdout=log, stderr=log, env=dict(os.environ,
+                LD_PRELOAD=str(Path(os.environ["XDG_RUNTIME_DIR"], COMPOSITOR_MODIFIERS)))))
             bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
             def ready():
                 if any(process.poll() is not None for process in processes):

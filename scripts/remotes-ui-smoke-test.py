@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Operate connection management menus, forms, and reconnection in native GTK."""
 import json
+import os
 from pathlib import Path
 import shlex
+import signal
 import socket
 import tempfile
 import time
@@ -14,7 +16,7 @@ from gi.repository import Atspi, Gdk, GLib
 
 from cargo_test_support import cargo_binary
 from daemon_test_support import stop_daemon
-from test_support import AppFixture, AccessibilityFixture, descendants, scenario, showing_objects, wait_accessible, wait_for
+from test_support import AppFixture, AccessibilityFixture, assert_stays, descendants, scenario, showing_objects, wait_accessible, wait_for
 from wayland_test_support import ensure_wayland_session, WaylandInput
 
 ensure_wayland_session()
@@ -33,7 +35,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         enabled=True, listen_address="127.0.0.1:0", authentication=dict(mode="none")))
     secured.rpc("connection-edit", connection="local", remote_access=dict(
         enabled=True, listen_address="127.0.0.1:0", authentication=dict(mode="token", file=str(token))))
-    local.start(daemon, "serve", cwd=local.path, stdout=log, stderr=log)
+    local_daemon = local.start(daemon, "serve", cwd=local.path, stdout=log, stderr=log)
     remote = server.start(daemon, "serve", stdout=log, stderr=log)
     secured.start(daemon, "serve", stdout=log, stderr=log)
     address = wait_for(lambda: server.rpc("status")["bound_address"])
@@ -314,8 +316,19 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         native.key(Gdk.KEY_Control_L, False)
         wait_for(lambda: [tab["name"] for tab in local.rpc("list")["tabs"]] == ["Last"]
                  and not local.rpc("list")["sidebar_visible"])
-        local.rpc("action", name="search-tabs")
-        wait_for(lambda: local.rpc("list")["sidebar_visible"])
+        # The sidebar stays open when it was opened before the reply to an earlier command.
+        os.kill(local_daemon.pid, signal.SIGSTOP)
+        try:
+            local.rpc("action", name="reset-active-tab-name")
+            local.rpc("action", name="search-tabs")
+            wait_for(lambda: local.rpc("list")["sidebar_visible"])
+        finally:
+            os.kill(local_daemon.pid, signal.SIGCONT)
+        wait_for(lambda: local.rpc("list")["tabs"][0]["name"] != "Last")
+        assert_stays(lambda: local.rpc("list")["sidebar_visible"], .3,
+                     message="The reply to an earlier command closed the sidebar")
+        local.rpc("rename", client=False, tab=tabs[0]["tab"], name="Last")
+        wait_for(lambda: local.rpc("list")["tabs"][0]["name"] == "Last")
         tab_to_list("Last")
         local.rpc("close", client=False, pane=tabs[0]["pane"])
         widget("No Tabs", "label")
