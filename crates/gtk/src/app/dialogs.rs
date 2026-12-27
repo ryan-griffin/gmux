@@ -26,7 +26,8 @@ pub(super) fn focus_on_open(dialog: &impl IsA<adw::Dialog>, focus: &impl IsA<gtk
     });
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let typed = Cell::new(false);
+    // Enter and Tab end the input: later keys would act on the outcome or another widget.
+    let ended = Cell::new(false);
     keys.connect_key_pressed(move |keys, key, _, modifiers| {
         let Some(dialog) = keys.widget().and_downcast::<adw::Dialog>() else {
             return glib::Propagation::Proceed;
@@ -46,38 +47,40 @@ pub(super) fn focus_on_open(dialog: &impl IsA<adw::Dialog>, focus: &impl IsA<gtk
             return glib::Propagation::Proceed;
         }
         let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
-        let text = focus.downcast_ref::<gtk::Text>();
         match key {
             gdk::Key::Escape if !shift => {
                 dialog.close();
             }
+            _ if ended.get() => {}
+            gdk::Key::Tab | gdk::Key::ISO_Left_Tab => ended.set(true),
             gdk::Key::Return | gdk::Key::KP_Enter if !shift => {
-                // GTK does not activate a default button until its content is mapped.
-                let button = match text {
-                    Some(_) => dialog.default_widget(),
-                    None => Some(focus.clone()),
-                };
-                if let Some(button) = button.and_downcast::<gtk::Button>() {
-                    if button.is_sensitive() {
-                        button.emit_clicked();
+                ended.set(true);
+                // Activating the mapped widget lets GTK ignore repeated presses.
+                once_mapped(&focus, |focus| {
+                    if let Some(text) = focus.downcast_ref::<gtk::Text>() {
+                        text.emit_activate();
+                    } else {
+                        focus.activate();
                     }
-                } else if let Some(text) = text {
-                    text.emit_activate();
-                }
+                });
             }
             _ => {
-                let (Some(text), Some(character)) =
-                    (text, key.to_unicode().filter(|c| !c.is_control()))
-                else {
+                let (Some(text), Some(character)) = (
+                    focus.downcast_ref::<gtk::Text>(),
+                    key.to_unicode().filter(|c| !c.is_control()),
+                ) else {
                     return glib::Propagation::Proceed;
                 };
-                if !typed.replace(true) {
-                    keep_typed_text(text);
-                }
                 text.delete_selection();
                 let mut position = text.position();
                 text.insert_text(character.encode_utf8(&mut [0; 4]), &mut position);
                 text.set_position(position);
+                // Mapping selects the text, so the next key would replace it.
+                once_mapped(&focus, |focus| {
+                    if let Some(text) = focus.downcast_ref::<gtk::Text>() {
+                        text.set_position(-1);
+                    }
+                });
             }
         }
         glib::Propagation::Stop
@@ -85,19 +88,19 @@ pub(super) fn focus_on_open(dialog: &impl IsA<adw::Dialog>, focus: &impl IsA<gtk
     dialog.add_controller(keys);
 }
 
-/// Libadwaita focuses the widget again once it is mapped, which selects its text.
-/// Clear that selection so the next key does not replace what was typed.
-fn keep_typed_text(text: &gtk::Text) {
+/// Run a function once, after a widget is mapped and libadwaita has focused it again,
+/// but before later keys arrive. Skip it if the focus has moved, as when closing.
+fn once_mapped(widget: &gtk::Widget, run: fn(&gtk::Widget)) {
     let handler = Rc::new(Cell::new(None));
     let mapped = handler.clone();
-    handler.set(Some(text.connect_map(move |text| {
+    handler.set(Some(widget.connect_map(move |widget| {
         if let Some(handler) = mapped.take() {
-            text.disconnect(handler);
+            widget.disconnect(handler);
         }
-        let text = text.downgrade();
+        let widget = widget.downgrade();
         glib::idle_add_local_full(glib::Priority::HIGH, move || {
-            if let Some(text) = text.upgrade() {
-                text.set_position(-1);
+            if let Some(widget) = widget.upgrade().filter(|widget| widget.is_focus()) {
+                run(&widget);
             }
             glib::ControlFlow::Break
         });
