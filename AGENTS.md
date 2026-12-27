@@ -14,5 +14,8 @@
 
 ## Testing
 
-- Check with `python3 scripts/check.py`. Use `--only <suites>` while iterating, and add `--native` for UI changes.
+- Check with `python3 scripts/check.py --changed`, which runs the Rust checks and the smoke suites your changes
+  affect. Add `--native` for UI changes. Use `--only <suites>` while iterating, and no selection for a full run.
+- It prints one line per passing step, and full output and a rerun command for each failure. Logs are in
+  `artifacts/check/`. After fixing Rust code, rerun without `--skip-build`.
 - Run the app with `./scripts/run.sh --isolated`. Plain `run.sh`, and `gmux` inside a Gmux pane, act on the user's live session.

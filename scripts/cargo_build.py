@@ -72,11 +72,14 @@ def main():
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--headless", action="store_true", help="Build the daemon and CLI without GTK")
     parser.add_argument("--target", help="Build for an explicit Cargo target")
-    parser.add_argument("binaries", nargs="+", help="Binary names, in output order")
+    parser.add_argument("--examples", action="store_true", help="Also build examples")
+    parser.add_argument("--log", type=Path, help="Keep Cargo's JSON messages in this file")
+    parser.add_argument("binaries", nargs="*", help="Binaries whose paths to print, in output order")
     args = parser.parse_args()
     profile = "release" if args.release else "debug"
     try:
-        artifacts = build_artifacts(profile, target=args.target, headless=args.headless)
+        artifacts = build_artifacts(profile, target=args.target, headless=args.headless,
+                                    examples=args.examples, log_path=args.log)
     except subprocess.CalledProcessError as error:
         raise SystemExit(error.returncode) from None
     keys = [f"{profile}/bin/{name}" for name in args.binaries]
