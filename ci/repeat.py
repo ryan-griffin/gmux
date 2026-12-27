@@ -40,8 +40,9 @@ def read_request():
 def describe_failure(suite, output):
     """Return the failed check, its error, and its place in the suite, without the surrounding log."""
     parts = []
-    if deadline := re.search(rf"^FAIL {re.escape(suite)} .*\((timed out after .*?)\)", output, re.MULTILINE):
-        parts.append(deadline[1])
+    ended = re.search(rf"^FAIL {re.escape(suite)} .*?\((.*?)\)", output, re.MULTILINE)
+    if ended and ended[1].startswith("timed out"):
+        parts.append(ended[1])
     checks = re.findall(r"^(Running|PASS|FAIL): (.*)", output, re.MULTILINE)
     # Enclosing checks fail after the one inside them. An interrupted check reports no failure.
     failed = [name for status, name in checks if status == "FAIL"] or [
@@ -51,7 +52,7 @@ def describe_failure(suite, output):
                             output, re.MULTILINE):
         parts.append(errors[-1][:400])
     if not parts:
-        parts.append((output.strip().splitlines() or ["No output"])[-1][:400])
+        parts.append(ended[1] if ended else (output.strip().splitlines() or ["No output"])[-1][:400])
     if lines := re.findall(rf'{re.escape(suite_file(suite).name)}", line (\d+)', output):
         parts[-1] += f" (line {lines[-1]})"
     return ": ".join(parts)
@@ -102,10 +103,11 @@ def report(suites, count, results):
         total_missing += missing
         rate = f"{len(failed) / len(finished):.1%}" if finished else "unknown"
         table.append(f"| {suite} | {len(finished)} | {len(failed)} | {rate} | {missing or ''} |")
-        # Messages that differ only in measured numbers or temporary paths have one cause.
+        # Messages that differ only in measured numbers or temporary paths are one failure.
         messages = defaultdict(list)
         for result in failed:
-            messages[re.sub(r"/tmp/[^\s'\"]+|\d+(\.\d+)?", "#", result["failure"])].append(result)
+            messages[re.sub(r"(\(line \d+\)$)|/tmp/[^\s'\"]+|\d+(?:\.\d+)?", lambda match: match[1] or "#",
+                            result["failure"])].append(result)
         if failed:
             details.append(f"\n### {suite}\n")
         for group in sorted(messages.values(), key=len, reverse=True):

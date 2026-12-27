@@ -16,9 +16,9 @@ on:
 permissions:
   contents: read
 
-# A second run for a branch waits. Validation uses other groups, so it is unaffected.
+# One run at a time for all branches, to leave runners for validation.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}
   cancel-in-progress: false
 
 env:
@@ -41,7 +41,7 @@ jobs:
         id: plan
         run: |
           jobs=$(python3 ci/repeat.py plan)
-          image=$(grep -om1 'registry.fedoraproject.org/fedora:.*' .github/workflows/check.yml)
+          image=$(sed -n '/^  native:/,$p' .github/workflows/check.yml | grep -om1 'registry.fedoraproject.org/fedora:.*')
           printf '%s\n' "jobs=$jobs" "image=$image" >> "$GITHUB_OUTPUT"
 
   # Matches the native jobs in check.yml, whose failure rates it measures.
