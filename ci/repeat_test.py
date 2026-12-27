@@ -42,7 +42,11 @@ Traceback (most recent call last):
   File "/gmux/scripts/smoke-test.py", line 50, in <module>
 AssertionError: Cleanup failed
 ''')
-        self.assertEqual(describe_failure("smoke", cleanup), "closes: StopIteration (at smoke-test:40, test_support:77)")
+        self.assertEqual(describe_failure("smoke", cleanup),
+                         "closes: StopIteration (at smoke-test:40, test_support:77), then "
+                         "AssertionError: Cleanup failed (at smoke-test:50)")
+        lost = failed.replace("Traceback", "The session's mutter process ended.\nTraceback")
+        self.assertEqual(describe_failure("smoke", lost), "closes: The session's mutter process ended.")
         hung = "FAIL smoke 900.1s (timed out after 900 seconds)  smoke.log\nRunning: opens\nRerun smoke: x\n"
         self.assertEqual(describe_failure("smoke", hung), "timed out after 900 seconds: opens")
         crashed = "FAIL smoke 3.0s (exit status -11)  smoke.log\nRerun smoke: x\nRerun with: python3 y\n"

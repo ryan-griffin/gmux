@@ -17,7 +17,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-from check_suites import ALL, NATIVE_CHECKS, ROOT, suite_file
+from check_suites import ALL, NATIVE_CHECKS, ROOT
 
 # Leave most of the account's 20 concurrent runners to pull requests.
 MAX_JOBS = 10
@@ -54,16 +54,18 @@ def describe_failure(suite, output):
     failed = [name for status, name in checks if status == "FAIL"] or [
         name for status, name in checks[-1:] if status == "Running"]
     parts += failed[:1]
-    # The last error ended the suite. If it was raised while handling another, that one is the cause.
-    cause = None
+    # A lost service interrupts the suite wherever it happens to be, so the place says nothing.
+    if lost := re.search(r"^The session's \S+ process ended.*", output, re.MULTILINE):
+        return ": ".join([*parts, lost[0]])
+    # The last error ended the suite. Include those it was raised from or while handling.
+    errors = []
     for traceback in TRACEBACK.finditer(output):
-        if not (cause and output[:traceback.start()].rstrip().endswith(CHAINED)):
-            cause = traceback
-    if cause:
-        frames = re.findall(r'File ".*/scripts/([\w-]+)\.py", line (\d+)', cause[1])
-        parts.append(cause[2][:400] + (f" (at {', '.join(map(':'.join, frames))})" if frames else ""))
-    elif lost := re.search(r"^The session's \S+ process ended.*", output, re.MULTILINE):
-        parts.append(lost[0])
+        if not output[:traceback.start()].rstrip().endswith(CHAINED):
+            errors.clear()
+        frames = re.findall(r'File ".*/scripts/([\w-]+)\.py", line (\d+)', traceback[1])
+        errors.append(traceback[2][:400] + (f" (at {', '.join(map(':'.join, frames))})" if frames else ""))
+    if errors:
+        parts.append(", then ".join(errors))
     elif not (ended and ended[1] in parts):
         parts.append(ended[1] if ended else (output.strip().splitlines() or ["No output"])[-1][:400])
     return ": ".join(parts)
@@ -117,7 +119,7 @@ def report(suites, count, results):
         # Messages that differ only in measured numbers or temporary paths are one failure.
         messages = defaultdict(list)
         for result in failed:
-            messages[re.sub(r"(exit status -?\d+| \(at [^()]*\)$)|/tmp/[^\s'\"]+|\d+(?:\.\d+)?", lambda match: match[1] or "#",
+            messages[re.sub(r"(exit status -?\d+| \(at [^()]*\))|/tmp/[^\s'\"]+|\d+(?:\.\d+)?", lambda match: match[1] or "#",
                             result["failure"])].append(result)
         if failed:
             details.append(f"\n### {suite}\n")
