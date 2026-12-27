@@ -406,6 +406,51 @@ impl Ui {
             glib::Propagation::Stop
         });
         search.add_controller(keys);
+        // Libadwaita maps the content two frames after the dialog. Until then, GTK sends
+        // keys only to capture controllers, which would lose the first ones typed.
+        let early_keys = gtk::EventControllerKey::new();
+        early_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak_dialog = dialog.downgrade();
+        let early_search = search.downgrade();
+        early_keys.connect_key_pressed(move |_, key, _, modifiers| {
+            let (Some(dialog), Some(search)) = (weak_dialog.upgrade(), early_search.upgrade())
+            else {
+                return glib::Propagation::Proceed;
+            };
+            if search.is_mapped()
+                || modifiers.intersects(
+                    gdk::ModifierType::CONTROL_MASK
+                        | gdk::ModifierType::ALT_MASK
+                        | gdk::ModifierType::SUPER_MASK,
+                )
+            {
+                return glib::Propagation::Proceed;
+            }
+            match key {
+                gdk::Key::Escape => {
+                    dialog.close();
+                }
+                gdk::Key::Return | gdk::Key::KP_Enter => search.emit_activate(),
+                _ => {
+                    let Some(character) = key.to_unicode().filter(|c| !c.is_control()) else {
+                        return glib::Propagation::Proceed;
+                    };
+                    search.insert_text(character.encode_utf8(&mut [0; 4]), &mut -1);
+                }
+            }
+            glib::Propagation::Stop
+        });
+        dialog.add_controller(early_keys);
+        search.connect_map(|search| {
+            // Libadwaita then focuses the entry again, which selects its text.
+            let search = search.downgrade();
+            glib::idle_add_local_full(glib::Priority::HIGH, move || {
+                if let Some(search) = search.upgrade() {
+                    search.set_position(-1);
+                }
+                glib::ControlFlow::Break
+            });
+        });
         list.select_row(list.row_at_index(0).as_ref());
         dialog.present(Some(&self.window));
         search.grab_focus();
