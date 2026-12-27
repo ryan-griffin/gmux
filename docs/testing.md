@@ -184,6 +184,8 @@ The native suites need PyGObject and these installed components:
   GStreamer, GstVideo, GDK 4, and AT-SPI 2.
 - The AT-SPI accessibility bus and registry service files.
 - `gtk4-rendernode-tool` for rendering checks.
+- A monospace font, and fonts with emoji, CJK, Arabic, and Powerline glyphs.
+  Boxes drawn for missing glyphs fail pixel comparisons.
 
 The fixture starts a 1280 × 960 headless Mutter monitor with XWayland disabled.
 D-Bus, settings, sockets, shells, and capture services are private. Input stays
@@ -202,10 +204,34 @@ private desktop.
 ## CI and failures
 
 GitHub Actions uses the Fedora container pinned in `.github/workflows/check.yml`
-and the development Rust toolchain from `rust-toolchain.toml`. CI runs the
-headless smoke suites once, then checks the full workspace and verifies that its
-daemon artifact matches the headless build. It does not run native desktop suites.
-`ci/install-deps.sh` and `ci/check.sh` provide the same steps for a container run.
+and the development Rust toolchain from `rust-toolchain.toml`. These jobs run in
+parallel:
+
+- **Rust** checks the headless packages, then the full workspace, and verifies
+  that both builds produce the same daemon artifact. It alone saves the caches.
+- **Headless suites** build the headless binaries and run a share of the headless
+  smoke suites each.
+- **Native suites** build the desktop binaries and run a share of the desktop
+  suites each, plus the `daemon` suite's desktop checks. Each suite gets its own
+  compositor, and a failure does not stop the others. These render in software.
+
+The **Headless** check, which `main` requires, passes only when the Rust and
+headless suite jobs all succeed. The native jobs are not part of it.
+
+`ci/suites.py` divides the suites in `scripts/check_suites.py` by their approximate
+CI durations, so new suites are included automatically.
+
+To run the same steps in a local Fedora container:
+
+```sh
+bash ci/install-deps.sh
+bash ci/check.sh                 # Rust checks and every headless suite
+bash ci/install-deps.sh --native
+bash ci/check.sh native          # Every desktop suite
+```
+
+`ci/check.sh rust` and `ci/check.sh headless 1/2` run a single job's part. Each
+job uploads its `artifacts/` directory, including the logs of every step.
 
 Logs, screenshots, and renderer reports go under the Git-ignored `artifacts/`
 directory. The default deadlines are 1200 seconds per Cargo step and 300 seconds

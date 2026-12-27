@@ -1,7 +1,18 @@
 #!/usr/bin/env bash
 # Run inside the official Fedora 44 container, including local validation.
+# With --native, add the packages for the desktop suites to that installation.
 set -euo pipefail
 mkdir -p artifacts
+if [[ "${1:-}" == --native ]]; then
+    exec > >(tee artifacts/native-packages.log) 2>&1
+    dnf --assumeyes --setopt=install_weak_deps=False install \
+        python3-gobject mutter pipewire wireplumber dbus-daemon at-spi2-core \
+        gstreamer1-plugins-base pipewire-gstreamer gtk4-devel-tools mesa-dri-drivers \
+        default-fonts-core-mono default-fonts-core-emoji google-noto-sans-mono-cjk-vf-fonts \
+        google-noto-sans-arabic-vf-fonts adwaita-mono-fonts
+    rpm -qa | sort > artifacts/native-packages.txt
+    exit
+fi
 exec > >(tee artifacts/packages.log) 2>&1
 dnf --assumeyes --setopt=install_weak_deps=False install \
     gcc gcc-c++ clang clang-libs pkgconf-pkg-config gtk4-devel libadwaita-devel \
