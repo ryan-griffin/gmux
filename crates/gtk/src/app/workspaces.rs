@@ -580,7 +580,7 @@ impl Ui {
                         },
                     );
                 });
-                confirmation.present(Some(&ui.window));
+                dialogs::present_destructive(&confirmation, &ui.window);
             });
         }
         view.set_content(Some(&page));

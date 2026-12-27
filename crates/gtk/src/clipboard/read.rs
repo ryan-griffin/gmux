@@ -404,7 +404,7 @@ impl Desktop {
                 }
             }
         });
-        dialog.present(Some(&terminal.root));
+        crate::app::present_destructive(&dialog, &terminal.root);
     }
     fn read(
         self: &Rc<Self>,
