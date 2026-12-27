@@ -475,11 +475,14 @@ done.touch()
             native.key(Gdk.KEY_Shift_L, True)
             wheel(-1)
             native.key(Gdk.KEY_Shift_L, False)
+            # The next mode reports key releases. This step arrives after the one above.
+            wheel(1)
+            wait_for(lambda: appearance_events.read_bytes()[start:] == b'\x1b[A\x1bOB\x1bOB\x1bOB')
             apply_links(b'\x1b[>31u\x1b]22;zoom-in\x07')
             wait_for(lambda: appearance(lambda s: s["mouse_shape"] == 32))
             wheel(-1)
             wheel(1)
-            expected = b'\x1b[A\x1bOB\x1bOB\x1b[1;1:1A\x1b[1;1:3A\x1b[1;1:1B\x1b[1;1:3B'
+            expected = b'\x1b[A\x1bOB\x1bOB\x1bOB\x1b[1;1:1A\x1b[1;1:3A\x1b[1;1:1B\x1b[1;1:3B'
             wait_for(lambda: appearance_events.read_bytes()[start:] == expected)
             apply_links(b'\x1b[<u\x1b[?1000h\x1b[?1006h\x1b]22;crosshair\x07')
             wait_for(lambda: appearance(lambda s: s["mouse_shape"] == 7))

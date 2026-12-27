@@ -17,6 +17,13 @@ fn pump(milliseconds: u64) {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
+/// Run the main loop until an animation reaches its end; slow renderers finish late.
+fn pump_until(finished: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !finished() && std::time::Instant::now() < deadline {
+        pump(5);
+    }
+}
 fn main() {
     gtk::init().unwrap();
     adw::init().unwrap();
@@ -139,16 +146,16 @@ fn main() {
     pump(50);
     let replacement = prompt::Prompt::new("Another clipboard request");
     custom.present(&replacement);
-    pump(300);
     let revealer = custom
         .first_child()
         .unwrap()
         .downcast::<gtk::Revealer>()
         .unwrap();
+    pump_until(|| revealer.is_child_revealed());
     assert_eq!(revealer.child().as_ref(), Some(replacement.upcast_ref()));
     assert!(revealer.is_child_revealed());
     custom.dismiss();
-    pump(300);
+    pump_until(|| revealer.child().is_none());
     assert!(revealer.child().is_none());
     window.close();
     println!(
