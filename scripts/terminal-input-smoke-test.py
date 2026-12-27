@@ -600,7 +600,8 @@ Path(done).touch()
                 native.key(Gdk.KEY_Shift_L, False)
                 native.keycode(86, True)
                 native.keycode(86, False)
-                wait_for(lambda: any(r["physical"] == 86 and r["action"] == "release" for r in observed_layouts))
+                # The probe's output comes last, after the proxy has seen every request.
+                wait_for(lambda: read_keys().endswith(b"\x1b[60;1:3u"))
                 punctuation = [r for r in observed_layouts if r["physical"] == 2]
                 assert [(r["unshifted"], r["mods"], r["text"]) for r in punctuation] == [(49, 1, "!"), (49, 1, "")], punctuation
                 assert punctuation[0]["consumed_mods"] & 1, punctuation
