@@ -394,7 +394,7 @@ impl Desktop {
             }
             desktop.active.borrow_mut().take();
             if let Some(terminal) = pane.upgrade() {
-                let approve = response == "paste" && terminal.root.is_mapped();
+                let approve = response == "confirm" && terminal.root.is_mapped();
                 if let Err(error) = terminal
                     .session
                     .borrow()

@@ -2,13 +2,106 @@
 use super::*;
 
 /// Build a dialog whose "confirm" response is destructive and whose default is to cancel.
-pub(super) fn destructive_dialog(heading: &str, body: &str, action: &str) -> adw::AlertDialog {
+pub(crate) fn destructive_dialog(heading: &str, body: &str, action: &str) -> adw::AlertDialog {
     let dialog = adw::AlertDialog::new(Some(heading), Some(body));
     dialog.add_responses(&[("cancel", "Cancel"), ("confirm", action)]);
     dialog.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
     dialog.set_default_response(Some("cancel"));
     dialog.set_close_response("cancel");
+    focus_on_open(&dialog, &dialog.default_widget().unwrap());
     dialog
+}
+
+/// Focus a widget when its dialog opens, and handle Escape, Enter, and typing from then on.
+///
+/// Libadwaita maps the content two frames after the dialog. Until then, a focus set
+/// with `set_focus` has no effect, and GTK sends keys only to capture controllers.
+pub(super) fn focus_on_open(dialog: &impl IsA<adw::Dialog>, focus: &impl IsA<gtk::Widget>) {
+    let dialog = dialog.as_ref();
+    let focus = focus.as_ref().downgrade();
+    dialog.connect_map(move |_| {
+        if let Some(focus) = focus.upgrade() {
+            focus.grab_focus();
+        }
+    });
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let typed = Cell::new(false);
+    keys.connect_key_pressed(move |keys, key, _, modifiers| {
+        let Some(dialog) = keys.widget().and_downcast::<adw::Dialog>() else {
+            return glib::Propagation::Proceed;
+        };
+        let Some(focus) = dialog
+            .root()
+            .and_then(|root| root.focus())
+            .filter(|focus| !focus.is_mapped())
+        else {
+            return glib::Propagation::Proceed;
+        };
+        if modifiers.intersects(
+            gdk::ModifierType::CONTROL_MASK
+                | gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SUPER_MASK,
+        ) {
+            return glib::Propagation::Proceed;
+        }
+        let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
+        let text = focus.downcast_ref::<gtk::Text>();
+        match key {
+            gdk::Key::Escape if !shift => {
+                dialog.close();
+            }
+            gdk::Key::Return | gdk::Key::KP_Enter if !shift => {
+                // GTK does not activate a default button until its content is mapped.
+                let button = match text {
+                    Some(_) => dialog.default_widget(),
+                    None => Some(focus.clone()),
+                };
+                if let Some(button) = button.and_downcast::<gtk::Button>() {
+                    if button.is_sensitive() {
+                        button.emit_clicked();
+                    }
+                } else if let Some(text) = text {
+                    text.emit_activate();
+                }
+            }
+            _ => {
+                let (Some(text), Some(character)) =
+                    (text, key.to_unicode().filter(|c| !c.is_control()))
+                else {
+                    return glib::Propagation::Proceed;
+                };
+                if !typed.replace(true) {
+                    keep_typed_text(text);
+                }
+                text.delete_selection();
+                let mut position = text.position();
+                text.insert_text(character.encode_utf8(&mut [0; 4]), &mut position);
+                text.set_position(position);
+            }
+        }
+        glib::Propagation::Stop
+    });
+    dialog.add_controller(keys);
+}
+
+/// Libadwaita focuses the widget again once it is mapped, which selects its text.
+/// Clear that selection so the next key does not replace what was typed.
+fn keep_typed_text(text: &gtk::Text) {
+    let handler = Rc::new(Cell::new(None));
+    let mapped = handler.clone();
+    handler.set(Some(text.connect_map(move |text| {
+        if let Some(handler) = mapped.take() {
+            text.disconnect(handler);
+        }
+        let text = text.downgrade();
+        glib::idle_add_local_full(glib::Priority::HIGH, move || {
+            if let Some(text) = text.upgrade() {
+                text.set_position(-1);
+            }
+            glib::ControlFlow::Break
+        });
+    })));
 }
 
 impl Ui {
@@ -159,13 +252,13 @@ impl Ui {
         view.set_content(Some(&body));
         dialog.set_child(Some(&view));
         dialog.set_default_widget(Some(&rename));
-        dialog.set_focus(Some(&entry));
         let button = rename.downgrade();
         entry.connect_changed(move |entry| {
             if let Some(button) = button.upgrade() {
                 button.set_sensitive(!entry.text().trim().is_empty());
             }
         });
+        focus_on_open(&dialog, &entry);
         let weak = Rc::downgrade(self);
         let close = dialog.downgrade();
         rename.connect_clicked(move |_| {
@@ -406,54 +499,9 @@ impl Ui {
             glib::Propagation::Stop
         });
         search.add_controller(keys);
-        // Libadwaita maps the content two frames after the dialog. Until then, GTK sends
-        // keys only to capture controllers, which would lose the first ones typed.
-        let early_keys = gtk::EventControllerKey::new();
-        early_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let weak_dialog = dialog.downgrade();
-        let early_search = search.downgrade();
-        early_keys.connect_key_pressed(move |_, key, _, modifiers| {
-            let (Some(dialog), Some(search)) = (weak_dialog.upgrade(), early_search.upgrade())
-            else {
-                return glib::Propagation::Proceed;
-            };
-            if search.is_mapped()
-                || modifiers.intersects(
-                    gdk::ModifierType::CONTROL_MASK
-                        | gdk::ModifierType::ALT_MASK
-                        | gdk::ModifierType::SUPER_MASK,
-                )
-            {
-                return glib::Propagation::Proceed;
-            }
-            match key {
-                gdk::Key::Escape => {
-                    dialog.close();
-                }
-                gdk::Key::Return | gdk::Key::KP_Enter => search.emit_activate(),
-                _ => {
-                    let Some(character) = key.to_unicode().filter(|c| !c.is_control()) else {
-                        return glib::Propagation::Proceed;
-                    };
-                    search.insert_text(character.encode_utf8(&mut [0; 4]), &mut -1);
-                }
-            }
-            glib::Propagation::Stop
-        });
-        dialog.add_controller(early_keys);
-        search.connect_map(|search| {
-            // Libadwaita then focuses the entry again, which selects its text.
-            let search = search.downgrade();
-            glib::idle_add_local_full(glib::Priority::HIGH, move || {
-                if let Some(search) = search.upgrade() {
-                    search.set_position(-1);
-                }
-                glib::ControlFlow::Break
-            });
-        });
+        focus_on_open(&dialog, &search);
         list.select_row(list.row_at_index(0).as_ref());
         dialog.present(Some(&self.window));
-        search.grab_focus();
         if let Some(row) = list.selected_row() {
             announce_command(&search, &row);
         }
