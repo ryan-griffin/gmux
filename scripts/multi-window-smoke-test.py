@@ -503,12 +503,22 @@ app.run()
 
     with scenario("keys pressed while editors and confirmations open reach them"), WaylandInput() as native:
         wait_for(lambda: focused(pane) and fixture.rpc("renderer-info", window=first)["window_active"])
+        received = fixture.path / "early-keys"
+        fixture.rpc("send", window=first, pane=pane, text=f"cat > {received}\r")
+        wait_for(received.exists)
+
+        def enter_twice():
+            # GTK ignores the second press while the first activates the default button.
+            native.tap(0xff0d)
+            time.sleep(.06)
+            native.tap(0xff0d)
+
         actions = Gio.DBusActionGroup.get(Gio.bus_get_sync(Gio.BusType.SESSION), "dev.gmux.Gmux",
                                           f"/dev/gmux/Gmux/window/{first}")
         actions.activate_action("rename-tab", GLib.Variant("s", f"{created['daemon']}:{tab}"))
         wait_for(lambda: not focused(pane))
         type_text("early")
-        native.tap(0xff0d)
+        enter_twice()
         wait_for(lambda: next(t for t in state(first)["tabs"] if t["id"] == tab)["name"] == "early",
                  message="The opening rename dialog lost its first keys")
         wait_for(lambda: focused(pane))
@@ -518,24 +528,21 @@ app.run()
         time.sleep(.5)
         native.tap(0xff0d)
         type_text("early")
-        native.tap(0xff0d)
+        enter_twice()
         early = wait_for(lambda: next((w for w in state(first)["workspaces"] if w["name"] == "early"), None),
                          message="The opening workspace editor lost its first keys")
         time.sleep(.5)
         native.tap(0xff1b)
-        wait_for(lambda: focused(pane))
+        wait_for(lambda: focused(pane), message="The second Enter opened another workspace editor")
         fixture.rpc("workspace-remove", workspace=early["id"])
 
-        received = fixture.path / "early-keys"
-        fixture.rpc("send", window=first, pane=pane, text=f"cat > {received}\r")
-        wait_for(received.exists)
         for key in (0xff0d, 0xff1b):
             fixture.rpc("action", window=first, name="close")
             wait_for(lambda: not focused(pane))
             native.tap(key)
             wait_for(lambda: focused(pane), message="An early key did not cancel the opening confirmation")
             assert [p["id"] for p in panes()] == [pane]
-        assert received.read_bytes() == b""
+        assert received.read_bytes() == b"", "An early key reached the terminal behind a dialog"
         fixture.rpc("send", window=first, pane=pane, text="\x03")
 
     with scenario("split topology syncs while the selected pane and zoom stay local"):
