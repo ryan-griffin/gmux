@@ -96,8 +96,9 @@ pub struct Ui {
     /// The focus to restore once the window has crossed the sidebar breakpoint. The
     /// inner value is `None` when nothing had focus.
     crossing_focus: RefCell<Option<Option<gtk::Widget>>>,
-    /// A requested window size that has not been laid out yet.
-    requested_size: Cell<Option<(i32, i32)>>,
+    /// The window's size before the latest resize request, and the requested size, until
+    /// the next frame.
+    requested_size: Cell<Option<[(i32, i32); 2]>>,
     stack: gtk::Stack,
     sidebar: gtk::ListBox,
     sidebar_search: gtk::SearchEntry,
