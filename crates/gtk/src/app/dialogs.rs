@@ -13,14 +13,18 @@ pub(super) fn destructive_dialog(heading: &str, body: &str, action: &str) -> adw
 
 impl Ui {
     pub(super) fn request_close(self: &Rc<Self>, id: PaneRef) {
+        let focus = self.focus_serial();
         self.confirm_if_busy(
             vec![id],
             "Close Pane",
             "Closing this pane will stop its running processes",
-            move |ui| ui.run_command(Command::Tab(TabCommand::Close { pane: Some(id) })),
+            move |ui| {
+                ui.run_command_since(focus, Command::Tab(TabCommand::Close { pane: Some(id) }))
+            },
         );
     }
     pub(super) fn request_close_tab(self: &Rc<Self>, id: TabRef) {
+        let focus = self.focus_serial();
         let panes: Vec<_> = self
             .tabs
             .borrow()
@@ -35,7 +39,7 @@ impl Ui {
             panes,
             "Close Tab",
             "Closing this tab will stop the processes in all its panes",
-            move |ui| ui.run_command(Command::Tab(TabCommand::CloseTab { tab: id })),
+            move |ui| ui.run_command_since(focus, Command::Tab(TabCommand::CloseTab { tab: id })),
         );
     }
     pub(super) fn request_quit(self: &Rc<Self>) {
