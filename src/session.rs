@@ -860,7 +860,11 @@ impl TerminalSession {
             // Do not wait for EOF, which background descendants can delay.
             // Reaping before reading ensures this drain follows known exit;
             // no extra poll is needed after WouldBlock in a detached session.
-            self.exited |= pty.child.is_none() && !read_budget_exhausted;
+            if pty.child.is_none() && !read_budget_exhausted {
+                self.exited = true;
+                // A result can keep the pane open, so the exit itself is news.
+                update.changed = true;
+            }
         }
         if self.exited {
             update.changed |= self.engine.set_pty_password_input(false);
@@ -1468,6 +1472,26 @@ mod tests {
         assert!(session.acknowledge_program_status());
         assert!(!session.retain_exited());
         assert!(session.program_status().is_none());
+    }
+
+    #[test]
+    fn silent_exit_after_a_result_is_a_change() {
+        let directory = TestDirectory::new();
+        let mut session = start(
+            1,
+            &directory.0,
+            "stty -echo; printf '\\033]7501;state=done\\007'; IFS= read -r line",
+        );
+        wait_for(|| {
+            session.poll();
+            session.retain_exited()
+        });
+        session.send_text("exit", true).unwrap();
+        wait_for(|| {
+            let update = session.poll();
+            assert!(update.changed || !update.exited);
+            update.exited
+        });
     }
 
     #[test]
