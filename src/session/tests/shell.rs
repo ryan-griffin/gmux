@@ -219,3 +219,59 @@ done; printf '\033]9;listed\007'; read answer"#,
     assert!(!text.contains("LEAKED"), "{text}");
     drop(leaked);
 }
+
+#[test]
+fn a_stalled_launch_holds_no_daemon_descriptors() {
+    use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
+    let directory = TestDirectory::new();
+    let shell = directory.0.join("shell");
+    std::fs::write(&shell, "#!/bin/sh\nread answer\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Executing the file must wait until this write lease ends. The kernel announces that
+    // with SIGIO, which would otherwise end the test.
+    let lease = std::fs::File::open(&shell).unwrap();
+    unsafe { libc::signal(libc::SIGIO, libc::SIG_IGN) };
+    // Another test's fork can briefly keep the file open for writing.
+    wait_for(|| unsafe { libc::fcntl(lease.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) } == 0);
+    let (reader, writer) = std::io::pipe().unwrap();
+    let (session, launch) = TerminalSession::prepare(
+        1,
+        directory.0.clone(),
+        CursorStyle::default(),
+        &Theme::adwaita(true),
+        Command::new(&shell),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let wake = gmux_platform::unix::ipc::Wake::new().unwrap();
+    let mut launching = Box::new(LaunchingSession::start(session, launch, wake).unwrap());
+    // A pending break shows that the child has reached exec.
+    wait_for(|| unsafe { libc::fcntl(lease.as_raw_fd(), libc::F_GETLEASE) } != libc::F_WRLCK);
+    drop(writer);
+    let mut closed = libc::pollfd {
+        fd: reader.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    assert_eq!(unsafe { libc::poll(&mut closed, 1, 2000) }, 1);
+    launching = launching.finish().err().expect("The launch did not stall");
+    drop(lease);
+    let mut launching = Some(launching);
+    wait_for(|| match launching.take().unwrap().finish() {
+        Ok(session) => session.is_ok(),
+        Err(pending) => {
+            launching = Some(pending);
+            false
+        }
+    });
+}
+
+#[test]
+fn a_started_session_is_polled_without_an_event() {
+    let directory = TestDirectory::new();
+    // The background process keeps the terminal open, so the exit is not a hangup.
+    let mut session = start(1, &directory.0, "trap '' HUP; sleep 5 & exit 0");
+    assert!(session.needs_output_poll());
+    wait_for(|| session.poll().exited);
+}
