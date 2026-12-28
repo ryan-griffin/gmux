@@ -173,6 +173,21 @@ pub(crate) struct LaunchingSession {
 }
 
 impl LaunchingSession {
+    fn start(
+        session: TerminalSession,
+        launch: pty::Launch,
+        wake: gmux_platform::unix::ipc::Wake,
+    ) -> anyhow::Result<Self> {
+        let (sender, started) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("gmux-launch".into())
+            .spawn(move || {
+                let _ = sender.send(launch.run());
+                wake.notify();
+            })?;
+        Ok(Self { session, started })
+    }
+
     /// Return the outcome, or the launch itself while its shell is still starting.
     pub(crate) fn finish(
         mut self: Box<Self>,
@@ -437,20 +452,15 @@ impl TerminalSession {
             None,
             limits,
         )?;
-        let (sender, started) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name("gmux-launch".into())
-            .spawn(move || {
-                let _ = sender.send(launch.run());
-                wake.notify();
-            })?;
-        Ok(LaunchingSession { session, started })
+        LaunchingSession::start(session, launch, wake)
     }
 
     fn attach_process(&mut self, started: Started) {
         self.pid = Some(started.child.id());
         self.shell = started.shell;
         self.pty.as_mut().unwrap().child = Some(started.child);
+        // The process may have exited already, and its SIGCHLD may be gone. Poll once.
+        self.read_yielded = true;
     }
 
     /// Set up everything except the process.

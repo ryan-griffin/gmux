@@ -2,11 +2,17 @@
 
 use super::shell::ShellTracker;
 use std::{
-    io,
+    collections::BTreeMap,
+    ffi::CString,
+    io::{self, Read},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-        unix::process::CommandExt,
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            process::CommandExt,
+        },
     },
+    path::Path,
     process::{Child, Command},
 };
 
@@ -82,57 +88,156 @@ pub(super) struct Started {
 impl Launch {
     /// Wait until the program executes or fails to. Slow storage can delay this.
     pub(super) fn run(self) -> anyhow::Result<Started> {
-        let Self { mut command, slave } = self;
+        let Self { command, slave } = self;
         // A pane can outlive its saved directory.
-        if !command.get_current_dir().is_some_and(|dir| dir.is_dir()) {
-            command.current_dir(gmux_platform::unix::paths::home());
-        }
-        command
-            .stdin(slave.try_clone()?)
+        let directory = command
+            .get_current_dir()
+            .filter(|dir| dir.is_dir())
+            .map_or_else(gmux_platform::unix::paths::home, Path::to_owned);
+        let (mut status, sender) = io::pipe()?;
+        let image = Image::new(&command, &directory, sender.as_raw_fd())?;
+        // Command only forks and connects the terminal. The image executes itself, so
+        // it can drop the daemon's descriptors first and still report a failure.
+        let mut fork = Command::new(command.get_program());
+        fork.stdin(slave.try_clone()?)
             .stdout(slave.try_clone()?)
             .stderr(slave);
-        unsafe { command.pre_exec(enter_terminal) };
-        let child = command.spawn().map_err(|error| {
+        unsafe { fork.pre_exec(move || image.run()) };
+        let mut child = fork.spawn()?;
+        drop(sender);
+        // Executing closes the pipe. Otherwise it carries the error.
+        let mut error = Vec::new();
+        status.read_to_end(&mut error)?;
+        if let Ok(code) = error.try_into() {
+            child.wait()?;
+            let error = io::Error::from_raw_os_error(i32::from_ne_bytes(code));
             let program = command.get_program().display();
-            let directory = command.get_current_dir().unwrap().display();
-            anyhow::anyhow!("Could not start {program} in {directory}: {error}")
-        })?;
+            let directory = directory.display();
+            anyhow::bail!("Could not start {program} in {directory}: {error}");
+        }
         let shell = ShellTracker::new(Some(child.id()));
         Ok(Started { child, shell })
     }
 }
 
-/// Prepare the forked child. Only async-signal-safe calls are allowed here.
-fn enter_terminal() -> io::Result<()> {
-    unsafe {
-        for signal in [
-            libc::SIGCHLD,
-            libc::SIGHUP,
-            libc::SIGINT,
-            libc::SIGQUIT,
-            libc::SIGTERM,
-            libc::SIGALRM,
-        ] {
-            libc::signal(signal, libc::SIG_DFL);
-        }
-        let mut mask = std::mem::zeroed::<libc::sigset_t>();
-        libc::sigemptyset(&mut mask);
-        check(libc::sigprocmask(
-            libc::SIG_SETMASK,
-            &mask,
-            std::ptr::null_mut(),
-        ))?;
-        check(libc::setsid())?;
-        check(libc::ioctl(0, libc::TIOCSCTTY, 0))?;
-        // Let exec close inherited descriptors. Closing them now would also close the
-        // pipe that Command uses to report whether exec succeeded.
-        let result = libc::syscall(
-            libc::SYS_close_range,
-            3 as libc::c_uint,
-            libc::c_uint::MAX,
-            libc::CLOSE_RANGE_CLOEXEC,
-        );
-        check(result as libc::c_int)?;
+/// Everything a forked child needs to become the program without allocating.
+struct Image {
+    program: CString,
+    directory: CString,
+    arguments: Strings,
+    environment: Strings,
+    /// The close-on-exec descriptor that reports a failure.
+    status: RawFd,
+}
+
+/// A null-terminated array of C strings.
+struct Strings {
+    pointers: Vec<*const libc::c_char>,
+    _owned: Vec<CString>,
+}
+
+// The pointers refer to heap storage that the same value owns and never changes.
+unsafe impl Send for Strings {}
+unsafe impl Sync for Strings {}
+
+impl Strings {
+    fn new(values: impl IntoIterator<Item = Vec<u8>>) -> anyhow::Result<Self> {
+        let owned = values
+            .into_iter()
+            .map(CString::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        let pointers = owned
+            .iter()
+            .map(|value| value.as_ptr())
+            .chain([std::ptr::null()])
+            .collect();
+        Ok(Self {
+            pointers,
+            _owned: owned,
+        })
     }
-    Ok(())
+}
+
+impl Image {
+    fn new(command: &Command, directory: &Path, status: RawFd) -> anyhow::Result<Self> {
+        let mut environment: BTreeMap<_, _> = std::env::vars_os().collect();
+        for (name, value) in command.get_envs() {
+            match value {
+                Some(value) => environment.insert(name.to_owned(), value.to_owned()),
+                None => environment.remove(name),
+            };
+        }
+        let program = command.get_program();
+        Ok(Self {
+            program: CString::new(program.as_bytes())?,
+            directory: CString::new(directory.as_os_str().as_bytes())?,
+            arguments: Strings::new(
+                std::iter::once(program)
+                    .chain(command.get_args())
+                    .map(|argument| argument.as_bytes().to_vec()),
+            )?,
+            environment: Strings::new(environment.into_iter().map(|(name, value)| {
+                let mut entry = name.into_vec();
+                entry.push(b'=');
+                entry.extend(value.into_vec());
+                entry
+            }))?,
+            status,
+        })
+    }
+
+    /// Replace the forked child, or report why not and exit.
+    fn run(&self) -> io::Result<()> {
+        let Err(error) = self.execute();
+        let code = error.raw_os_error().unwrap_or(libc::EIO).to_ne_bytes();
+        unsafe {
+            libc::write(self.status, code.as_ptr().cast(), code.len());
+            libc::_exit(127)
+        }
+    }
+
+    /// Only async-signal-safe calls are allowed here.
+    fn execute(&self) -> io::Result<std::convert::Infallible> {
+        unsafe extern "C" {
+            static mut environ: *const *const libc::c_char;
+        }
+        unsafe {
+            for signal in [
+                libc::SIGCHLD,
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGALRM,
+            ] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            let mut mask = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigemptyset(&mut mask);
+            check(libc::sigprocmask(
+                libc::SIG_SETMASK,
+                &mask,
+                std::ptr::null_mut(),
+            ))?;
+            check(libc::setsid())?;
+            check(libc::ioctl(0, libc::TIOCSCTTY, 0))?;
+            // The steps after this can stall on slow storage. Holding the daemon's locks
+            // or the terminal's master meanwhile would outlast a daemon that stops.
+            let status = self.status as libc::c_uint;
+            if status > 3 {
+                close_range(3, status - 1)?;
+            }
+            close_range(status + 1, libc::c_uint::MAX)?;
+            check(libc::chdir(self.directory.as_ptr()))?;
+            // execvp searches the new environment's PATH.
+            environ = self.environment.pointers.as_ptr();
+            libc::execvp(self.program.as_ptr(), self.arguments.pointers.as_ptr());
+        }
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn close_range(first: libc::c_uint, last: libc::c_uint) -> io::Result<()> {
+    let result = unsafe { libc::syscall(libc::SYS_close_range, first, last, 0) };
+    check(result as libc::c_int).map(drop)
 }
