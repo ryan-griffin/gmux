@@ -66,17 +66,20 @@ deadline passes, or when its caller disconnects, never runs. Work that has
 started is not canceled. Timeout and disconnect errors include an `outcome`:
 
 - `not_started`: the request did not run and is safe to retry.
-- `started`: the request ran, but its reply is late. Creations also include
-  their `daemon`, `tab`, and `pane`.
+- `started`: the request began, but its reply is late. Creations also include
+  their `daemon`, `tab`, and `pane` once the shell has executed. Without those
+  IDs, the pane may still appear or its shell may fail to start. Check state
+  before retrying.
 - `unknown`: the request may have run. Check state before retrying.
 
 GTK forwards the caller's deadline to the daemon. Once GTK has sent a request to
 the daemon, disconnecting the caller no longer cancels it. Direct TCP requests
 do not carry deadlines, and the only outcome they report is `started`.
 
-`new` and `split` reply after the daemon saves its layout. The Rust client first
-receives a receipt with the live `daemon`, `tab`, and `pane`, so a timeout or
-disconnect during the save reports `started`. `Endpoint::create_async` runs
+`new` and `split` wait for the shell to execute and return an error if it cannot.
+They reply after the daemon saves its layout. Once the shell has executed, the
+Rust client receives a receipt with the live `daemon`, `tab`, and `pane`, so a
+timeout or disconnect during the save reports `started` with those IDs. `Endpoint::create_async` runs
 client work as soon as the receipt arrives.
 
 Use `status` to discover the daemon identity and protocol version. IDs are
