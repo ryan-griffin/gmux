@@ -197,6 +197,13 @@ with AppFixture({"appearance": "dark"}, prefix="gmux-scrollback-") as fixture, (
         assert f"pane {pane}" in error and f"tab {created['tab']}" in error, error
         assert str(fixture.config) in error, error
 
+    with scenario("a saved shell with a missing interpreter preserves the layout for retry"):
+        broken = fixture.path / "broken-shell"
+        broken.write_text("#!/no-such-interpreter\n")
+        broken.chmod(0o700)
+        error = failed_restore(broken)
+        assert f"pane {survivor}" in error and str(broken) in error, error
+
     with scenario("a repaired layout restores both histories and prunes orphaned snapshots"):
         orphan = snapshot_path.parent / ("99-" + "f" * 32 + ".snapshot")
         orphan.write_bytes(b"interrupted publication")
@@ -207,6 +214,15 @@ with AppFixture({"appearance": "dark"}, prefix="gmux-scrollback-") as fixture, (
         assert "SNAPSHOT_BEGIN" in history(pane)
         ready(survivor)
         assert "SURVIVING_HISTORY" in history(survivor)
+        with scenario("a new pane reports a shell that cannot execute"):
+            shell = Path(fixture.env["SHELL"])
+            working = shell.read_bytes()
+            shell.write_bytes(broken.read_bytes())
+            for method, params in [("new", {}), ("split", {"pane": pane})]:
+                reply = fixture.rpc(method, check=False, **params)
+                assert str(shell) in reply.get("error", ""), reply
+            shell.write_bytes(working)
+            assert [tab["id"] for tab in fixture.rpc("list")["tabs"]] == [tab["id"] for tab in saved["tabs"]]
         stop(daemon)
 
     def flip(offset):

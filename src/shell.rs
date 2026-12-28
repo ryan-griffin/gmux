@@ -1,6 +1,8 @@
 //! Locate packaged hooks and reproduce Ghostty's supported injection startup.
-use portable_pty::CommandBuilder;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 fn resources() -> Option<PathBuf> {
     let installed = std::env::current_exe()
@@ -21,7 +23,7 @@ fn resources() -> Option<PathBuf> {
     .and_then(|dir| dir.canonicalize().ok())
 }
 
-pub(crate) fn configure(command: &mut CommandBuilder, shell: &Path) {
+pub(crate) fn configure(command: &mut Command, shell: &Path) {
     let Some(resources) = resources() else { return };
     command.env("GMUX_RESOURCES_DIR", &resources);
     if std::env::var_os("GMUX_SHELL_INTEGRATION").is_some_and(|v| v == "0") {

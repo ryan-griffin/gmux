@@ -1,10 +1,11 @@
 //! Control commands and their ordered persistence.
 use super::*;
 use crate::persistence::{SaveMode, SaveResult};
+use crate::session::LaunchingSession;
 use gmux_platform::unix::ipc::CommittedCreation;
 use gmux_protocol::control::*;
 use gmux_protocol::directory::Directory;
-use std::path::Path;
+use std::path::PathBuf;
 
 enum Cancellation {
     /// Local Unix IPC request: transitions Pending -> Started atomically before
@@ -143,9 +144,19 @@ enum ControlStep {
         request: ExecutionRequest,
         count: u64,
     },
+    Launching {
+        session: Box<LaunchingSession>,
+        creation: Creation,
+    },
+}
+/// Where a new pane goes once its shell has executed.
+enum Creation {
+    New { tab: u64, name: Option<String> },
+    Split { target: u64, down: bool },
 }
 pub(super) enum StartOutcome {
     Complete,
+    Launching(LaunchingControl),
     Saving(PendingControl),
     WaitingForIds(WaitingControl),
 }
@@ -180,6 +191,37 @@ impl WaitingControl {
             daemon,
             worker,
         )
+    }
+}
+/// A creation waiting for its shell to execute.
+pub(super) struct LaunchingControl {
+    session: Box<LaunchingSession>,
+    creation: Creation,
+    reply: Reply,
+    output_only: bool,
+    cancellation: Cancellation,
+}
+impl LaunchingControl {
+    pub(super) fn fail(self, daemon: &Daemon, message: String) {
+        ControlReply {
+            sender: self.reply,
+            result: Err(anyhow::anyhow!(message)),
+            output_only: self.output_only,
+        }
+        .send(daemon);
+    }
+    /// Create the pane, or keep waiting if its shell is still starting.
+    pub(super) fn finish(mut self, daemon: &mut Daemon, worker: &Worker) -> StartOutcome {
+        let result = match self.session.finish() {
+            Ok(result) => result,
+            Err(session) => {
+                self.session = session;
+                return StartOutcome::Launching(self);
+            }
+        };
+        let result =
+            result.and_then(|session| daemon.create(self.creation, session, &self.cancellation));
+        PendingControl::apply(result, self.reply, self.output_only, daemon, worker)
     }
 }
 pub(super) struct PendingControl {
@@ -248,7 +290,7 @@ impl PendingControl {
         daemon: &mut Daemon,
         worker: &Worker,
     ) -> StartOutcome {
-        let (result, effects) = match daemon.control(request, &cancellation) {
+        let result = match daemon.control(request, &cancellation) {
             Ok(ControlStep::Cancelled) => return StartOutcome::Complete,
             Ok(ControlStep::NeedIds { request, count }) => {
                 return StartOutcome::WaitingForIds(WaitingControl {
@@ -259,7 +301,30 @@ impl PendingControl {
                     count,
                 });
             }
-            Ok(ControlStep::Done(Mutation { value, effects })) => (Ok(value), effects),
+            Ok(ControlStep::Launching { session, creation }) => {
+                return StartOutcome::Launching(LaunchingControl {
+                    session,
+                    creation,
+                    reply: sender,
+                    output_only,
+                    cancellation,
+                });
+            }
+            Ok(ControlStep::Done(mutation)) => Ok(mutation),
+            Err(error) => Err(error),
+        };
+        Self::apply(result, sender, output_only, daemon, worker)
+    }
+
+    fn apply(
+        result: anyhow::Result<Mutation<ControlValue>>,
+        sender: Reply,
+        output_only: bool,
+        daemon: &mut Daemon,
+        worker: &Worker,
+    ) -> StartOutcome {
+        let (result, effects) = match result {
+            Ok(Mutation { value, effects }) => (Ok(value), effects),
             Err(error) => (Err(error), Effects::None),
         };
         let reply = ControlReply {
@@ -405,18 +470,92 @@ impl Daemon {
             tabs,
         })
     }
-    fn spawn_session(&mut self, pane: u64, tab: u64, directory: &Path) -> anyhow::Result<()> {
-        let session = TerminalSession::spawn(
+    fn launch(
+        &self,
+        pane: u64,
+        tab: u64,
+        directory: PathBuf,
+        creation: Creation,
+    ) -> anyhow::Result<ControlStep> {
+        let session = TerminalSession::launch(
             pane,
             tab,
-            directory.to_path_buf(),
+            directory,
             CursorStyle::default(),
             &Theme::adwaita(true),
-            None,
             self.limits,
+            self.wake.clone(),
         )?;
+        Ok(ControlStep::Launching {
+            session: Box::new(session),
+            creation,
+        })
+    }
+    /// Add a pane whose shell has executed. Dropping the session ends the shell.
+    fn create(
+        &mut self,
+        creation: Creation,
+        mut session: TerminalSession,
+        cancellation: &Cancellation,
+    ) -> anyhow::Result<Mutation<ControlValue>> {
+        session.attach_reapers(self.reapers.clone());
+        // Limits can change while the shell starts.
+        session.set_scrollback_limits(self.limits)?;
+        let pane = session.id();
+        let directory = session.directory().to_path_buf();
+        let (tab, output) = match creation {
+            Creation::New { tab, name } => {
+                let created_at = creation_timestamp(
+                    self.state
+                        .tabs
+                        .iter()
+                        .map(|tab| tab.created_at)
+                        .max()
+                        .unwrap_or(0),
+                    SystemTime::now(),
+                );
+                self.state.tabs.insert(
+                    0,
+                    ExecutionTab {
+                        id: tab,
+                        created_at,
+                        name: name.clone().unwrap_or_else(|| {
+                            gmux_platform::unix::paths::directory_name(&directory)
+                        }),
+                        custom_name: name.is_some(),
+                        layout: PaneTree::Pane(pane),
+                        directories: HashMap::from([(pane, directory)]),
+                    },
+                );
+                (tab, CommandOutput::New { tab, pane })
+            }
+            Creation::Split { target, down } => {
+                let tab = self.split_target(target)?;
+                tab.layout.split(target, pane, down);
+                tab.directories.insert(pane, directory);
+                (tab.id, CommandOutput::Split { pane })
+            }
+        };
         self.insert_session(session);
-        Ok(())
+        cancellation.record_started(CommittedCreation {
+            daemon: self.id,
+            tab,
+            pane,
+        });
+        Ok(self.execution_mutation(ControlValue::Command(output.into())))
+    }
+    fn split_target(&mut self, target: u64) -> anyhow::Result<&mut ExecutionTab> {
+        let tab = self
+            .state
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.layout.contains(target))
+            .with_context(|| format!("Pane {target} does not exist"))?;
+        anyhow::ensure!(
+            tab.layout.ids().len() < 24,
+            "A tab can have at most 24 panes"
+        );
+        Ok(tab)
     }
     fn control(
         &mut self,
@@ -457,51 +596,11 @@ impl Daemon {
                     AllocResult::Exhausted => anyhow::bail!("No IDs remain"),
                 };
                 let pane = tab + 1;
-                self.spawn_session(pane, tab, &directory)?;
                 let name = name.filter(|n| !n.trim().is_empty());
-                let created_at = creation_timestamp(
-                    self.state
-                        .tabs
-                        .iter()
-                        .map(|tab| tab.created_at)
-                        .max()
-                        .unwrap_or(0),
-                    SystemTime::now(),
-                );
-                self.state.tabs.insert(
-                    0,
-                    ExecutionTab {
-                        id: tab,
-                        created_at,
-                        name: name.clone().unwrap_or_else(|| {
-                            gmux_platform::unix::paths::directory_name(&directory)
-                        }),
-                        custom_name: name.is_some(),
-                        layout: PaneTree::Pane(pane),
-                        directories: HashMap::from([(pane, directory)]),
-                    },
-                );
-                cancellation.record_started(CommittedCreation {
-                    daemon: self.id,
-                    tab,
-                    pane,
-                });
-                return Ok(ControlStep::Done(self.execution_mutation(
-                    ControlValue::Command(CommandOutput::New { tab, pane }.into()),
-                )));
+                return self.launch(pane, tab, directory, Creation::New { tab, name });
             }
             ExecutionRequest::Split { pane: target, down } => {
-                let tab = self
-                    .state
-                    .tabs
-                    .iter()
-                    .find(|t| t.layout.contains(target))
-                    .context("Pane has no tab")?;
-                anyhow::ensure!(
-                    tab.layout.ids().len() < 24,
-                    "A tab can have at most 24 panes"
-                );
-                let tab_id = tab.id;
+                let tab = self.split_target(target)?.id;
                 let pane = match self.ids.allocate_if(1, || cancellation.begin()) {
                     AllocResult::Allocated(id) => id,
                     AllocResult::NeedRefill => {
@@ -515,18 +614,7 @@ impl Daemon {
                 };
                 self.sessions.get_mut(&target).unwrap().refresh_directory();
                 let directory = self.sessions[&target].directory().to_path_buf();
-                self.spawn_session(pane, tab_id, &directory)?;
-                let tab = self.state.tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
-                tab.layout.split(target, pane, down);
-                tab.directories.insert(pane, directory);
-                cancellation.record_started(CommittedCreation {
-                    daemon: self.id,
-                    tab: tab_id,
-                    pane,
-                });
-                return Ok(ControlStep::Done(self.execution_mutation(
-                    ControlValue::Command(CommandOutput::Split { pane }.into()),
-                )));
+                return self.launch(pane, tab, directory, Creation::Split { target, down });
             }
             ExecutionRequest::Close { pane } => {
                 self.close(pane);
@@ -819,7 +907,22 @@ mod tests {
             StartOutcome::Saving(pending) => Some(pending),
             StartOutcome::Complete => None,
             StartOutcome::WaitingForIds(_) => panic!("Unexpected ID refill wait in test"),
+            StartOutcome::Launching(_) => panic!("Unexpected shell launch in test"),
         }
+    }
+
+    fn finish_launch(
+        mut outcome: StartOutcome,
+        daemon: &mut Daemon,
+        worker: &Worker,
+    ) -> StartOutcome {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let StartOutcome::Launching(launch) = outcome {
+            assert!(Instant::now() < deadline, "The shell did not start");
+            std::thread::sleep(Duration::from_millis(1));
+            outcome = launch.finish(daemon, worker);
+        }
+        outcome
     }
 
     fn idle_worker() -> Worker {
@@ -1060,7 +1163,9 @@ mod tests {
         };
         assert_eq!(new_state.started_ids(), None);
         assert!(daemon.ids.complete_refill(128, Ok(128)).is_ok());
-        let StartOutcome::Saving(new_pending) = waiting.retry(&mut daemon, &worker) else {
+        let launch = waiting.retry(&mut daemon, &worker);
+        assert_eq!(new_state.started_ids(), None);
+        let StartOutcome::Saving(new_pending) = finish_launch(launch, &mut daemon, &worker) else {
             panic!("Expected Saving for New");
         };
         assert_eq!(
@@ -1090,7 +1195,9 @@ mod tests {
         };
         assert_eq!(split_state.started_ids(), None);
         assert!(daemon.ids.complete_refill(128, Ok(128)).is_ok());
-        let StartOutcome::Saving(split_pending) = waiting.retry(&mut daemon, &worker) else {
+        let launch = waiting.retry(&mut daemon, &worker);
+        let StartOutcome::Saving(split_pending) = finish_launch(launch, &mut daemon, &worker)
+        else {
             panic!("Expected Saving for Split");
         };
         assert_eq!(
@@ -1106,7 +1213,21 @@ mod tests {
                 .complete(&mut daemon, &worker, Ok(None))
                 .is_none()
         );
+        // The target can close while the new shell starts.
+        let (orphan, reply) = request(json!({"method":"split", "pane":67, "down":false}));
+        let launch = PendingControl::start(orphan, &mut daemon, &worker);
         daemon.close(67);
+        assert!(matches!(
+            finish_launch(launch, &mut daemon, &worker),
+            StartOutcome::Complete
+        ));
+        assert!(
+            reply.recv().unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("67")
+        );
+        assert_eq!(daemon.sessions.len(), 1);
         daemon.close(66);
     }
 }
