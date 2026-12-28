@@ -217,8 +217,8 @@ parallel:
   suites each, plus the `daemon` suite's desktop checks. Each suite gets its own
   compositor, and a failure does not stop the others. These render in software.
 
-The **Headless** check, which `main` requires, passes only when the Rust and
-headless suite jobs all succeed. The native jobs are not part of it.
+The **Headless** check, which `main` requires, passes only when all of these jobs
+succeed, including the native ones. After a random failure, rerun the failed job.
 
 `ci/suites.py` divides the suites in `scripts/check_suites.py` by their approximate
 CI durations, so new suites are included automatically.
