@@ -130,6 +130,12 @@ See [terminal rendering](renderer.md) for cache behavior and diagnostics.
 
 ## Daemon and persistence
 
+`src/session/pty.rs` opens PTYs and starts their processes. A launch finishes
+only once the program executes or fails to, so exec errors reach the caller.
+Restoring saved panes waits for each launch. New panes launch on a short-lived
+thread and join the layout when their shell executes, so slow storage does not
+block the daemon.
+
 `src/daemon.rs` owns live sessions and execution state. Its submodules handle:
 
 - `event_loop.rs`: PTYs, sockets, signals, disk-worker completions, and fair ready queues.

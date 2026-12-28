@@ -146,7 +146,7 @@ fn unlinking_the_running_shell_does_not_replace_it() {
     let directory = TestDirectory::new();
     let shell = directory.0.join("shell");
     std::fs::copy("/bin/sh", &shell).unwrap();
-    let mut command = CommandBuilder::new(&shell);
+    let mut command = Command::new(&shell);
     command.args(["-c", "read answer"]);
     let mut session = TerminalSession::spawn_command(
         1,
@@ -178,4 +178,44 @@ fn replacing_the_shell_keeps_the_same_pid_but_marks_the_pane_busy() {
     wait_for(|| std::fs::read_link(&exe).is_ok_and(|path| path.ends_with("sleep")));
     assert!(session.busy_for_close());
     assert_eq!(session.foreground_pid(), session.pid);
+}
+
+#[test]
+fn a_shell_that_cannot_execute_is_a_launch_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = TestDirectory::new();
+    let shell = directory.0.join("shell");
+    std::fs::write(&shell, "#!/no-such-interpreter\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Only exec finds the missing interpreter, so this also proves that spawning waits for exec.
+    let result = TerminalSession::spawn_command(
+        1,
+        directory.0.clone(),
+        CursorStyle::default(),
+        &Theme::adwaita(true),
+        Command::new(&shell),
+        None,
+        Default::default(),
+    );
+    let error = result.err().expect("The launch succeeded").to_string();
+    assert!(error.contains(shell.to_str().unwrap()), "{error}");
+}
+
+#[test]
+fn shells_do_not_inherit_descriptors() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let directory = TestDirectory::new();
+    // Unlike descriptors that Rust opens, this one stays open across exec.
+    let leaked = unsafe { OwnedFd::from_raw_fd(libc::dup(2)) };
+    let mut session = start(
+        1,
+        &directory.0,
+        r#"for fd in /proc/$$/fd/*; do
+    case ${fd##*/} in [012]) ;; *) [ -e "$fd" ] && printf 'LEAKED %s\n' "$fd" ;; esac
+done; printf '\033]9;listed\007'; read answer"#,
+    );
+    wait_for(|| notification(&mut session, "listed"));
+    let text = session.text().unwrap();
+    assert!(!text.contains("LEAKED"), "{text}");
+    drop(leaked);
 }

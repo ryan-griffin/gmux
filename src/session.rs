@@ -1,5 +1,6 @@
 //! Terminal processes and state, independent of GTK widgets and rendering.
 
+mod pty;
 mod shell;
 
 use crate::{
@@ -14,12 +15,15 @@ use gmux_protocol::{
     theme::Theme,
     transport::{KeyAction, KeyLayout},
 };
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use pty::{Master, PtySize, Started};
 use shell::ShellTracker;
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
+    process::{Child, Command},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -52,7 +56,7 @@ struct TerminalGeometry {
 }
 
 struct ClosingChild {
-    child: Box<dyn Child + Send + Sync>,
+    child: Child,
     kill_at: Option<Instant>,
 }
 
@@ -76,10 +80,8 @@ impl Reapers {
                 Ok(None) => {}
             }
             if pending.kill_at.is_some_and(|deadline| now >= deadline) {
-                if let Some(pid) = pending.child.process_id() {
-                    unsafe {
-                        libc::kill(pid as i32, libc::SIGKILL);
-                    }
+                unsafe {
+                    libc::kill(pending.child.id() as i32, libc::SIGKILL);
                 }
                 pending.kill_at = None;
             }
@@ -105,8 +107,8 @@ impl Drop for Reapers {
 
 struct Pty {
     reapers: Option<std::rc::Rc<Reapers>>,
-    master: Box<dyn MasterPty + Send>,
-    child: Option<Box<dyn Child + Send + Sync>>,
+    master: Master,
+    child: Option<Child>,
     pending: RefCell<VecDeque<u8>>,
     deferred_reports: Option<Box<ViewReports>>,
     eof: bool,
@@ -120,10 +122,8 @@ impl Drop for Pty {
                     libc::kill(-fg, libc::SIGHUP);
                 }
             }
-            if let Some(pid) = child.process_id() {
-                unsafe {
-                    libc::kill(pid as i32, libc::SIGHUP);
-                }
+            unsafe {
+                libc::kill(child.id() as i32, libc::SIGHUP);
             }
             let reapers = self.reapers.take().unwrap_or_default();
             reapers.0.borrow_mut().push(ClosingChild {
@@ -164,6 +164,42 @@ pub(crate) struct TerminalSession {
     clipboard_queued: Cell<usize>,
     after_response: RefCell<Vec<u8>>,
     delayed_resize: Option<TerminalGeometry>,
+}
+
+/// A session whose shell has not executed yet.
+pub(crate) struct LaunchingSession {
+    session: TerminalSession,
+    started: mpsc::Receiver<anyhow::Result<Started>>,
+}
+
+impl LaunchingSession {
+    /// Return the outcome, or the launch itself while its shell is still starting.
+    pub(crate) fn finish(
+        mut self: Box<Self>,
+    ) -> Result<anyhow::Result<TerminalSession>, Box<Self>> {
+        let started = match self.started.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return Err(self),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow::anyhow!("The shell launch was interrupted"))
+            }
+        };
+        Ok(started.map(|started| {
+            self.session.attach_process(started);
+            self.session
+        }))
+    }
+}
+
+fn login_shell(pane: u64, tab: u64) -> Command {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+    let mut command = Command::new(&shell);
+    command.env("SHELL", &shell);
+    crate::shell::configure(&mut command, Path::new(&shell));
+    command.arg("-l");
+    command.env("GMUX_TAB", tab.to_string());
+    command.env("GMUX_PANE", pane.to_string());
+    command
 }
 
 impl TerminalSession {
@@ -262,7 +298,7 @@ impl TerminalSession {
         self.engine.progress_deadline()
     }
     fn pty_local_flags(&self) -> Option<libc::tcflag_t> {
-        let fd = self.pty.as_ref()?.master.as_raw_fd()?;
+        let fd = self.pty.as_ref()?.master.as_raw_fd();
         let mut termios = std::mem::MaybeUninit::<libc::termios>::zeroed();
         // tcgetattr initializes termios on success.
         unsafe {
@@ -339,6 +375,7 @@ impl TerminalSession {
     ) -> anyhow::Result<T> {
         self.engine.with_view(view, f)
     }
+    /// Start a login shell, waiting until it executes.
     pub(crate) fn spawn(
         id: u64,
         tab: u64,
@@ -348,18 +385,12 @@ impl TerminalSession {
         checkpoint: Option<&PaneCheckpoint>,
         limits: gmux_protocol::retention::ScrollbackLimits,
     ) -> anyhow::Result<Self> {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-        let mut command = CommandBuilder::new(&shell);
-        crate::shell::configure(&mut command, Path::new(&shell));
-        command.arg("-l");
-        command.env("GMUX_TAB", tab.to_string());
-        command.env("GMUX_PANE", id.to_string());
         Self::spawn_command(
             id,
             directory,
             cursor_style,
             theme,
-            command,
+            login_shell(id, tab),
             checkpoint,
             limits,
         )
@@ -370,11 +401,68 @@ impl TerminalSession {
         directory: PathBuf,
         cursor_style: CursorStyle,
         theme: &Theme,
-        mut command: CommandBuilder,
+        command: Command,
         checkpoint: Option<&PaneCheckpoint>,
         limits: gmux_protocol::retention::ScrollbackLimits,
     ) -> anyhow::Result<Self> {
-        // Complete fallible setup before spawning a process we must clean up.
+        let (mut session, launch) = Self::prepare(
+            id,
+            directory,
+            cursor_style,
+            theme,
+            command,
+            checkpoint,
+            limits,
+        )?;
+        session.attach_process(launch.run()?);
+        Ok(session)
+    }
+
+    /// Start a login shell without waiting for it. `wake` signals completion.
+    pub(crate) fn launch(
+        id: u64,
+        tab: u64,
+        directory: PathBuf,
+        cursor_style: CursorStyle,
+        theme: &Theme,
+        limits: gmux_protocol::retention::ScrollbackLimits,
+        wake: gmux_platform::unix::ipc::Wake,
+    ) -> anyhow::Result<LaunchingSession> {
+        let (session, launch) = Self::prepare(
+            id,
+            directory,
+            cursor_style,
+            theme,
+            login_shell(id, tab),
+            None,
+            limits,
+        )?;
+        let (sender, started) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("gmux-launch".into())
+            .spawn(move || {
+                let _ = sender.send(launch.run());
+                wake.notify();
+            })?;
+        Ok(LaunchingSession { session, started })
+    }
+
+    fn attach_process(&mut self, started: Started) {
+        self.pid = Some(started.child.id());
+        self.shell = started.shell;
+        self.pty.as_mut().unwrap().child = Some(started.child);
+    }
+
+    /// Set up everything except the process.
+    fn prepare(
+        id: u64,
+        directory: PathBuf,
+        cursor_style: CursorStyle,
+        theme: &Theme,
+        mut command: Command,
+        checkpoint: Option<&PaneCheckpoint>,
+        limits: gmux_protocol::retention::ScrollbackLimits,
+    ) -> anyhow::Result<(Self, pty::Launch)> {
         let restored = checkpoint.and_then(|pane| {
             match Engine::restore(&pane.snapshot, limits).and_then(|mut engine| {
                 if let Some(subpixels) = pane.cell_subpixels {
@@ -415,17 +503,8 @@ impl TerminalSession {
             pixel_width,
             pixel_height,
         };
-        let pair = native_pty_system().openpty(size)?;
-        let fd = pair
-            .master
-            .as_raw_fd()
-            .context("PTY has no file descriptor")?;
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        anyhow::ensure!(
-            flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0,
-            "Could not set nonblocking PTY"
-        );
-        command.cwd(&directory);
+        let (master, slave) = Master::open(size)?;
+        command.current_dir(&directory);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         command.env("TERM_PROGRAM", "gmux");
@@ -439,28 +518,24 @@ impl TerminalSession {
         {
             let mut path = parent.as_os_str().to_owned();
             path.push(":");
-            path.push(command.get_env("PATH").unwrap_or_default());
+            path.push(std::env::var_os("PATH").unwrap_or_default());
             command.env("PATH", path);
         }
-        let child = pair.slave.spawn_command(command)?;
-        let pid = child.process_id();
-        let shell = ShellTracker::new(pid);
-        drop(pair.slave);
-        Ok(Self {
+        let session = Self {
             id,
             engine,
             compression,
             graphics_deadline: None,
             pty: Some(Pty {
                 reapers: None,
-                master: pair.master,
-                child: Some(child),
+                master,
+                child: None,
                 pending: RefCell::default(),
                 deferred_reports: None,
                 eof: false,
             }),
-            pid,
-            shell,
+            pid: None,
+            shell: ShellTracker::new(None),
             directory,
             geometry: TerminalGeometry {
                 pty: size,
@@ -478,7 +553,8 @@ impl TerminalSession {
             after_response: RefCell::default(),
             delayed_resize: None,
             kitty_media: None,
-        })
+        };
+        Ok((session, pty::Launch { command, slave }))
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -755,7 +831,7 @@ impl TerminalSession {
                     pty.pending.take();
                 }
             }
-            let fd = pty.master.as_raw_fd().unwrap();
+            let fd = pty.master.as_raw_fd();
             let pending = pty.pending.get_mut();
             let mut budget = 512 * 1024;
             while !pending.is_empty() && budget > 0 {
@@ -1121,7 +1197,7 @@ impl TerminalSession {
             return None;
         }
         Some((
-            pty.master.as_raw_fd()?,
+            pty.master.as_raw_fd(),
             if pty.eof || self.output_paused() {
                 0
             } else {
@@ -1262,7 +1338,7 @@ mod tests {
     }
 
     fn start(id: u64, directory: &Path, script: &str) -> TerminalSession {
-        let mut command = CommandBuilder::new("/bin/sh");
+        let mut command = Command::new("/bin/sh");
         command.args(["-c", script]);
         // Scripts can start an interactive Bash, which saves its history on exit.
         command.env("HISTFILE", "");
@@ -1779,8 +1855,13 @@ mod tests {
         // Pixel and cell dimensions still reach the terminal when the grid
         // has not changed, as happens with zoom or fractional scaling.
         assert!(session.resize((91, 37), (9, 18), (819, 666), None).unwrap());
-        let size = session.pty.as_ref().unwrap().master.get_size().unwrap();
-        assert_eq!((size.pixel_width, size.pixel_height), (819, 666));
+        let mut size = unsafe { std::mem::zeroed::<libc::winsize>() };
+        let master = session.pty.as_ref().unwrap().master.as_raw_fd();
+        assert_eq!(
+            unsafe { libc::ioctl(master, libc::TIOCGWINSZ, &mut size) },
+            0
+        );
+        assert_eq!((size.ws_xpixel, size.ws_ypixel), (819, 666));
         session.send_text("go", true).unwrap();
         wait_for(|| notification(&mut session, "changed-directory"));
         assert_eq!(
@@ -1804,7 +1885,7 @@ mod tests {
         let literal = directory.0.join("literal (deleted)");
         std::fs::create_dir(&removed).unwrap();
         std::fs::create_dir(&literal).unwrap();
-        let mut command = CommandBuilder::new("/bin/sh");
+        let mut command = Command::new("/bin/sh");
         command.args([
             "-c",
             r#"

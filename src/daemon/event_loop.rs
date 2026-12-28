@@ -10,7 +10,7 @@ pub fn run() -> anyhow::Result<()> {
     let path = gmux_platform::unix::ipc::socket_path();
     let storage = storage::DaemonStorage::acquire(&path)?;
     // Blocking these signals before spawning shells lets signalfd wake the poll loop.
-    // Child shells restore their signal mask in portable-pty's exec setup.
+    // Child shells clear their signal mask before exec.
     let mut mask = unsafe { std::mem::zeroed::<libc::sigset_t>() };
     unsafe {
         libc::sigemptyset(&mut mask);
@@ -31,7 +31,7 @@ pub fn run() -> anyhow::Result<()> {
     let stream_path = gmux_platform::unix::ipc::companion_path(".stream");
     let (listener, _cleanup) = gmux_platform::unix::ipc::bind_socket(stream_path)?;
     let remote_config = storage::load("remote-access.json")?;
-    let mut daemon = Daemon::new(media)?;
+    let mut daemon = Daemon::new(media, wake.clone())?;
     let (dispatch, incoming) = network::Dispatch::new(wake.clone(), server.admission.clone());
     daemon.remote_access = remote_access::RemoteAccess::start(daemon.id, dispatch, remote_config);
     let mut persistence = Worker::new(wake.clone());
@@ -40,6 +40,7 @@ pub fn run() -> anyhow::Result<()> {
     persistence.submit(Save::Prune, SaveMode::Explicit)?;
     let mut saving: Option<PendingControl> = None;
     let mut waiting_ids: Option<WaitingControl> = None;
+    let mut launching: Vec<LaunchingControl> = Vec::new();
     let mut controls = VecDeque::new();
     let mut control_pending = false;
     let mut remote_turn = false;
@@ -279,6 +280,11 @@ pub fn run() -> anyhow::Result<()> {
         {
             waiting.fail(&daemon, "Daemon is shutting down".into());
         }
+        if daemon.quitting {
+            for launch in launching.drain(..) {
+                launch.fail(&daemon, "Daemon is shutting down".into());
+            }
+        }
         for (requested, result) in id_worker.results() {
             match daemon.ids.complete_refill(requested, result) {
                 Ok(()) => {
@@ -292,6 +298,7 @@ pub fn run() -> anyhow::Result<()> {
                             &id_worker,
                             &mut saving,
                             &mut waiting_ids,
+                            &mut launching,
                         );
                     }
                 }
@@ -382,6 +389,22 @@ pub fn run() -> anyhow::Result<()> {
         if waiting_ids.as_ref().is_some_and(WaitingControl::cancelled) {
             waiting_ids = None;
         }
+        // Finished launches change the layout, so they wait for a pending save.
+        // Other commands run meanwhile, however long a shell takes to execute.
+        for launch in std::mem::take(&mut launching) {
+            if saving.is_some() || waiting_ids.is_some() {
+                launching.push(launch);
+                continue;
+            }
+            apply_start_outcome(
+                launch.finish(&mut daemon, &persistence),
+                &mut daemon,
+                &id_worker,
+                &mut saving,
+                &mut waiting_ids,
+                &mut launching,
+            );
+        }
         let mut control_budget = gmux_platform::work::Budget::new(Duration::from_millis(2), 32);
         while saving.is_none() && waiting_ids.is_none() && control_budget.take() {
             let Some(request) = controls.pop_front() else {
@@ -393,6 +416,7 @@ pub fn run() -> anyhow::Result<()> {
                 &id_worker,
                 &mut saving,
                 &mut waiting_ids,
+                &mut launching,
             );
         }
         loop {
@@ -457,6 +481,7 @@ pub fn run() -> anyhow::Result<()> {
                     &id_worker,
                     &mut saving,
                     &mut waiting_ids,
+                    &mut launching,
                 );
             }
         }
@@ -560,7 +585,7 @@ pub fn run() -> anyhow::Result<()> {
         }
         daemon.poll_password_input();
         drop(pty_cost);
-        daemon.sync_git(&wake);
+        daemon.sync_git();
         if let Some(git) = &mut daemon.git
             && (fds[1].revents != 0
                 || git_index.is_some_and(|index| fds[index].revents != 0)
@@ -579,7 +604,7 @@ pub fn run() -> anyhow::Result<()> {
             daemon.flush_frontends_budgeted(&mut budget);
         }
         save_exits(&mut daemon, &persistence, exited.drain(..));
-        daemon.sync_git(&wake);
+        daemon.sync_git();
         if daemon.frontends.is_empty() {
             daemon.changed.clear();
             daemon.metadata_changed.clear();
@@ -659,10 +684,12 @@ fn apply_start_outcome(
     id_worker: &IdWorker,
     saving: &mut Option<PendingControl>,
     waiting_ids: &mut Option<WaitingControl>,
+    launching: &mut Vec<LaunchingControl>,
 ) {
     match outcome {
         StartOutcome::Complete => {}
         StartOutcome::Saving(pending) => *saving = Some(pending),
+        StartOutcome::Launching(launch) => launching.push(launch),
         StartOutcome::WaitingForIds(waiting) => {
             match daemon.ids.request_refill(waiting.count(), id_worker) {
                 Ok(()) => *waiting_ids = Some(waiting),

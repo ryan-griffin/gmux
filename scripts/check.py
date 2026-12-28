@@ -103,7 +103,7 @@ def check_dependencies(args, headless_packages):
         if included:
             fail(f"FAIL dependencies: {' '.join(packages)} includes {', '.join(sorted(included))}")
 
-    execution_and_gui = {"gmux-daemon", "gtk4", "libadwaita", "portable-pty", "bindgen", "cc", "glib"}
+    execution_and_gui = {"gmux-daemon", "gtk4", "libadwaita", "bindgen", "cc", "glib"}
     check(["-p", "gmux-client"], execution_and_gui)
     check(["-p", "gmux-platform"], execution_and_gui | {"gmux-client"})
     check(["-p", "gmux-protocol"], execution_and_gui | {"gmux-client", "gmux-platform", "libc", "directories"})

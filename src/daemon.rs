@@ -38,7 +38,7 @@ mod profile;
 mod remote_access;
 mod resources;
 
-use commands::{ControlRequest, PendingControl, StartOutcome, WaitingControl};
+use commands::{ControlRequest, LaunchingControl, PendingControl, StartOutcome, WaitingControl};
 pub use event_loop::run;
 use frontend::Frontend;
 use mutation::{Completion, Effects, Mutation, PendingEffects, Progress};
@@ -130,6 +130,7 @@ struct Daemon {
     reapers: std::rc::Rc<crate::session::Reapers>,
     kitty_media: Option<crate::engine::kitty_media::Loader>,
     graphics_budget: std::rc::Rc<crate::engine::GraphicsBudget>,
+    wake: gmux_platform::unix::ipc::Wake,
     id: DaemonId,
     ids: IdAllocator,
     remote_access: remote_access::RemoteAccess,
@@ -161,7 +162,7 @@ struct Daemon {
     git_dirty: bool,
 }
 impl Daemon {
-    fn sync_git(&mut self, wake: &gmux_platform::unix::ipc::Wake) {
+    fn sync_git(&mut self) {
         if !std::mem::take(&mut self.git_dirty) {
             return;
         }
@@ -180,12 +181,13 @@ impl Daemon {
             self.git = None;
         } else {
             self.git
-                .get_or_insert_with(|| crate::branch::Service::new(wake.clone()))
+                .get_or_insert_with(|| crate::branch::Service::new(self.wake.clone()))
                 .sync(wanted);
         }
     }
-    fn with_ids(ids: IdAllocator) -> Self {
+    fn with_ids(ids: IdAllocator, wake: gmux_platform::unix::ipc::Wake) -> Self {
         Self {
+            wake,
             clipboard: Default::default(),
             sessions: HashMap::new(),
             reapers: Default::default(),
@@ -221,7 +223,10 @@ impl Daemon {
             git_dirty: false,
         }
     }
-    fn new(kitty_media: Option<crate::engine::kitty_media::Loader>) -> anyhow::Result<Self> {
+    fn new(
+        kitty_media: Option<crate::engine::kitty_media::Loader>,
+        wake: gmux_platform::unix::ipc::Wake,
+    ) -> anyhow::Result<Self> {
         let limits =
             storage::load::<gmux_protocol::retention::ScrollbackLimits>("daemon-settings.json")?
                 .resolve()?;
@@ -230,7 +235,7 @@ impl Daemon {
         let mut daemon = Self {
             kitty_media,
             limits,
-            ..Self::with_ids(ids)
+            ..Self::with_ids(ids, wake)
         };
         let mut checkpoint_bytes = 0;
         let mut checkpoint_panes = 0;
@@ -435,7 +440,10 @@ impl Daemon {
 impl Daemon {
     fn empty_for_test() -> Self {
         let id = gmux_platform::unix::identity::daemon_id().unwrap();
-        Self::with_ids(IdAllocator::for_test(id, 0, 64))
+        Self::with_ids(
+            IdAllocator::for_test(id, 0, 64),
+            gmux_platform::unix::ipc::Wake::new().unwrap(),
+        )
     }
 }
 

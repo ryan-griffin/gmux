@@ -175,7 +175,7 @@ symlink, saves keep the link and replace the file it leads to, leaving a hidden
 `.lock` file beside it. `daemon-id.json` cannot be a symlink.
 
 The daemon validates all saved tabs and pane IDs before starting any shells.
-If the layout is invalid or a saved pane's shell cannot start, the daemon exits
+If the layout is invalid or a saved pane's shell cannot execute, the daemon exits
 and leaves the saved layout and checkpoints intact. Fix the reported error and
 start the daemon again.
 Detached startup failures return a nonzero status and write details to `daemon.log`.
