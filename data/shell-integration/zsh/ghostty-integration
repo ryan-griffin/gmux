@@ -35,6 +35,13 @@
 # builtins with `builtin` to avoid accidentally invoking user-defined functions.
 # We avoid `function` reserved word as an additional defensive measure.
 
+# Gmux: we require zsh 5.4+ (released Aug 2017), the first version in which
+# .zshenv can autoload this file by its absolute path. Do nothing in older
+# versions. Check before defining any functions so that none are left behind, and
+# without is-at-least, which depends on fpath and would stay loaded.
+(( ${ZSH_VERSION%%.*} > 5 ||
+   ${ZSH_VERSION%%.*} == 5 && ${${ZSH_VERSION#*.}%%[^0-9]*} >= 4 )) || builtin return 0
+
 # Note that updating options with `builtin emulate -L zsh` affects the global options
 # if it's called outside of a function. So nearly all code has to be in functions.
 _entrypoint() {
@@ -42,13 +49,6 @@ _entrypoint() {
 
     [[ -o interactive ]]              || builtin return 0  # non-interactive shell
     (( ! $+_ghostty_state ))          || builtin return 0  # already initialized
-
-    # We require zsh 5.1+ (released Sept 2015) for features like functions_source,
-    # introspection arrays, and array pattern substitution.
-    if ! { builtin autoload -- is-at-least 2>/dev/null && is-at-least 5.1; }; then
-        builtin echo "Zsh ${ZSH_VERSION} is too old for ghostty shell integration (5.1+ required)" >&2
-        builtin return 1
-    fi
 
     # 0: no OSC 133 [AC] marks have been written yet.
     # 1: the last written OSC 133 C has not been closed with D yet.

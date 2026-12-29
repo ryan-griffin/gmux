@@ -16,7 +16,9 @@ and is restored if startup files replace `PROMPT_COMMAND`. It requires Bash 4.4,
 so Ghostty's bundled bash-preexec for older versions is left out.
 The Zsh integration omits idle command-end markers when its preexec hook did
 not run. Empty input and prompt redraws then preserve the last reported status.
-The Zsh startup loader is unchanged.
+It requires Zsh 5.4, the first version that can autoload a function by absolute
+path. The startup loader and the integration script both check for it and
+silently do nothing in older versions.
 
 Both scripts omit Ghostty's `path`, `sudo`, `ssh-env`, `ssh-terminfo`, and
 `title` features. `GHOSTTY_SHELL_FEATURES` only controls `cursor`, which Gmux
