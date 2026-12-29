@@ -58,14 +58,17 @@ impl Launcher {
                     return Err(std::io::Error::last_os_error());
                 }
                 // The daemon outlives its launcher, so it must not keep files such
-                // as locks that the launcher inherited. Older kernels lack this call,
-                // and the libc crate only wraps it for glibc.
-                libc::syscall(
+                // as locks that the launcher inherited. The libc crate only wraps
+                // this call for glibc.
+                if libc::syscall(
                     libc::SYS_close_range,
                     3 as libc::c_uint,
                     libc::c_uint::MAX,
                     libc::CLOSE_RANGE_CLOEXEC,
-                );
+                ) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
@@ -238,7 +241,7 @@ async fn spawn_daemon(
             if let Some(cancellation) = cancellation {
                 cancellation.check()?;
             }
-            let child = StartedChild(Some(command.spawn()?));
+            let child = StartedChild(Some(command.spawn().context("Could not start daemon")?));
             Ok((command, child))
         }),
     )
