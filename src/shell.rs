@@ -62,6 +62,6 @@ pub(crate) fn configure(command: &mut Command, shell: &Path) {
         _ => return,
     }
     // Use a bar while editing the prompt and restore the terminal default
-    // before commands. Leave the other optional shell features disabled.
+    // before commands.
     command.env("GHOSTTY_SHELL_FEATURES", "cursor");
 }
