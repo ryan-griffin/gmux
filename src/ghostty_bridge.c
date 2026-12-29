@@ -156,6 +156,8 @@ struct GmuxEngine {
     bool held_graphics;
     bool status_reported;
     bool history_pruned;
+    bool history_erased;
+    uint8_t erase_tail[3];
     GhosttyTrackedGridRef checkpoint_row;
     GhosttyTrackedGridRef selection_start, selection_end, selection_anchor;
     OutputAnchor output_anchor;
@@ -1125,9 +1127,10 @@ static bool primary_history_rows(GhosttyTerminal terminal, size_t *rows) {
         !ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS, rows);
 }
 
-// Eviction clamps a discarded reference to the first row. Track the second
+// Eviction clamps a discarded reference to the first cell. Track the second row
 // so that even a whole page discarded during ordinary output is detectable.
 static void track_checkpoint(GmuxEngine *e) {
+    e->history_erased = false;
     ghostty_tracked_grid_ref_free(e->checkpoint_row);
     e->checkpoint_row = NULL;
     GhosttyPoint point = {.tag=GHOSTTY_POINT_TAG_SCREEN, .value.coordinate={0, 1}};
@@ -1137,9 +1140,33 @@ static void track_checkpoint(GmuxEngine *e) {
 
 bool gmux_engine_checkpoint_stale(GmuxEngine *e) {
     GhosttyPointCoordinate point;
-    return e->history_pruned || !e->checkpoint_row ||
+    return e->history_pruned || e->history_erased || !e->checkpoint_row ||
         ghostty_tracked_grid_ref_point(e->checkpoint_row, GHOSTTY_POINT_TAG_SCREEN, &point) ||
-        point.y != 1;
+        // Reflow can also move the row, but never to the first cell.
+        (point.x == 0 && point.y == 0);
+}
+
+// Clearing a screen without history discards no rows, so its tracked reference
+// survives. Find the CSI 3 J that ends a clear, even when reads split it. Search
+// for the final byte because color sequences share the rest.
+static void track_erase(GmuxEngine *e, const uint8_t *data, size_t len) {
+    static const uint8_t prefix[] = {0x1b, '[', '3'};
+    uint8_t *tail = e->erase_tail;
+    if (!e->checkpoint_row || e->history_erased || !len) return;
+    const uint8_t *next = data, *end = data + len;
+    while (next < end && (next = memchr(next, 'J', (size_t)(end - next)))) {
+        size_t before = (size_t)(next++ - data);
+        size_t local = before < sizeof(prefix) ? before : sizeof(prefix);
+        size_t split = sizeof(prefix) - local;
+        if (!memcmp(tail + local, prefix, split) &&
+            !memcmp(data + before - local, prefix + split, local)) {
+            e->history_erased = true;
+            return;
+        }
+    }
+    size_t fresh = len < sizeof(prefix) ? len : sizeof(prefix);
+    memmove(tail, tail + fresh, sizeof(prefix) - fresh);
+    memcpy(tail + sizeof(prefix) - fresh, end - fresh, fresh);
 }
 
 void gmux_engine_checkpoint_captured(GmuxEngine *e) {
@@ -1459,6 +1486,7 @@ bool gmux_engine_feed(GmuxEngine *e, const uint8_t *data, size_t len, size_t *co
         ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_VT_GROUND, &ground);
         if (ground) changed |= gmux_engine_clear_screen(e) == 0;
     }
+    track_erase(e, data, *consumed);
     if (changed) {
         e->text_generation++;
         if (e->prompt_count || e->output.point || e->completed_output.point) shell_prune(e);
@@ -1487,6 +1515,7 @@ int gmux_engine_clear_screen(GmuxEngine *e) {
     const char clear[] = "\x1b[2J\x1b[3J\x1b[H";
     e->text_generation++;
     e->history_reset++;
+    e->history_erased = true;
     shell_clear(e);
     ghostty_terminal_vt_write(e->terminal, (const uint8_t *)clear, sizeof(clear) - 1);
     gmux_engine_clear_selection(e);

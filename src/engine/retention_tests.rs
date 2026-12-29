@@ -189,6 +189,55 @@ fn restored_history_obeys_current_limits_and_keeps_fresh_shell_state() {
 }
 
 #[test]
+fn checkpoints_become_stale_only_when_their_history_is_discarded() {
+    type Change = (&'static str, bool, fn(&mut Engine));
+    let changes: [Change; 10] = [
+        ("output", false, |e| {
+            e.write("more\r\n".repeat(200).as_bytes());
+        }),
+        ("narrower", false, |e| e.resize(20, 24, 0, 0).unwrap()),
+        ("wider", false, |e| e.resize(200, 24, 0, 0).unwrap()),
+        ("alternate screen", false, |e| {
+            e.write(b"\x1b[?1049h\x1b[2J");
+        }),
+        ("program clear", true, |e| {
+            e.write(b"\x1b[H\x1b[2J\x1b[3J");
+        }),
+        ("clear split between reads", true, |e| {
+            for byte in b"\x1b[H\x1b[2J\x1b[3J" {
+                e.write(&[*byte]);
+            }
+        }),
+        ("Clear Screen", true, |e| e.clear_screen().unwrap()),
+        ("reset", true, |e| {
+            e.write(b"\x1bc");
+        }),
+        ("zero limit", true, |e| {
+            e.set_scrollback_limits(limits(Some(0), None)).unwrap();
+        }),
+        ("eviction", true, |e| {
+            e.set_scrollback_limits(limits(None, Some(300))).unwrap();
+            assert!(!e.checkpoint_stale());
+            e.write("more\r\n".repeat(3000).as_bytes());
+        }),
+    ];
+    // The first line wraps, so resizing moves the tracked row. The shorter
+    // content fits on the screen, where clearing discards no rows.
+    for rows in [3, 100] {
+        let mut source = Engine::new().unwrap();
+        source.write("x".repeat(200).as_bytes());
+        source.write("\r\nline".repeat(rows).as_bytes());
+        let checkpoint = source.checkpoint(MAX_PANE_BYTES).unwrap();
+        for (name, stale, change) in changes {
+            let mut engine = Engine::restore(&checkpoint, limits(None, None)).unwrap();
+            engine.prepare_shell((0, 0)).unwrap();
+            change(&mut engine);
+            assert_eq!(engine.checkpoint_stale(), stale, "{name} with {rows} rows");
+        }
+    }
+}
+
+#[test]
 fn linked_pages_fit_the_same_byte_limit_after_restore() {
     let policy = ScrollbackLimits::default();
     let mut source = Engine::new().unwrap();

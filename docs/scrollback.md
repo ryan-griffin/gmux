@@ -84,7 +84,8 @@ prevents a crash from bringing discarded rows back under the higher limit.
 
 If a checkpoint write fails after pruning, the response includes an error even
 when `saved` and `applied` are both true. The new policy remains in effect.
-Retry the update to save the pruned history.
+Retry the update to save the pruned history. A later shutdown that also cannot
+write the pane's checkpoint drops the old one instead of restoring pruned rows.
 
 A failure before settings publication returns `saved:false` and `applied:false`.
 Running limits and history remain unchanged. A durability error after rename
