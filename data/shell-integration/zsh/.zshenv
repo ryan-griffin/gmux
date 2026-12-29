@@ -47,7 +47,11 @@ fi
     # Zsh ignores rc files that are directories, and so does source.
     [[ ! -r "$_ghostty_file" ]] || 'builtin' 'source' '--' "$_ghostty_file"
 } always {
-    if [[ -o 'interactive' ]]; then
+    # Gmux: autoload only accepts an absolute path in zsh 5.4+. Older versions
+    # start without the integration. Words inside (( )) are not alias-expanded.
+    if [[ -o 'interactive' ]] &&
+       (( ${ZSH_VERSION%%.*} > 5 ||
+          ${ZSH_VERSION%%.*} == 5 && ${${ZSH_VERSION#*.}%%[^0-9]*} >= 4 )); then
         # ${(%):-%x} is the path to the current file.
         # On top of it we add :A:h to get the directory.
         'builtin' 'typeset' _ghostty_file="${${(%):-%x}:A:h}"/ghostty-integration

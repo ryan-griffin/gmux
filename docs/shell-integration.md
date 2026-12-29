@@ -121,10 +121,11 @@ commands, so add hooks before sourcing either script.
 
 Repeated sourcing is harmless. Manual sourcing also covers nested shells and
 systems whose global Zsh startup overrides `ZDOTDIR`. Bash requires version 4.4
-or later, and Zsh 5.1 or later. Older Bash versions start normally without the
-hooks. For an SSH shell, install or copy `share/gmux/shell-integration` on the
-remote machine and source the appropriate script there. Alternatively, use an
-existing remote OSC 133 integration. Gmux does not modify remote startup files.
+or later, and Zsh 5.4 or later. Older versions of both shells start normally
+without the hooks. For an SSH shell, install or copy
+`share/gmux/shell-integration` on the remote machine and source the appropriate
+script there. Alternatively, use an existing remote OSC 133 integration. Gmux
+does not modify remote startup files.
 
 Set `GMUX_SHELL_INTEGRATION=0` in the daemon's environment to disable automatic
 hook injection. Existing OSC 133 markers remain supported. `GMUX_RESOURCES_DIR`
