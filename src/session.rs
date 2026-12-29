@@ -225,11 +225,16 @@ impl TerminalSession {
         self.engine.attach_graphics_budget(budget);
     }
 
+    /// Whether the saved checkpoint holds history this terminal has discarded.
+    pub(crate) fn checkpoint_stale(&self) -> bool {
+        self.engine.checkpoint_stale()
+    }
+
     pub(crate) fn refresh_checkpoint(
         &mut self,
         limit: usize,
     ) -> anyhow::Result<Option<PaneCheckpoint>> {
-        if !self.engine.checkpoint_stale() {
+        if !self.checkpoint_stale() {
             return Ok(None);
         }
         let (pane, _) = self.checkpoint(limit)?;

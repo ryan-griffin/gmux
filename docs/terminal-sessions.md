@@ -252,6 +252,12 @@ publication, the previous generation remains available. Cleanup removes
 unreferenced checkpoints after a successful save. Removing `scrollback/` clears saved
 terminal contents and state while keeping tabs and pane layout.
 
+If a pane's new checkpoint cannot be written, the save reports the failure and
+keeps the checkpoint that pane was restored from, so the next start restores that
+older history. The pane opens empty instead if it has since discarded any of that
+history, whether by clearing its scrollback, resetting, or reaching a
+[retention limit](scrollback.md). Checkpoints of closed panes are removed.
+
 ## Frontend transport
 
 The control socket is `$GMUX_SOCKET`, normally `$XDG_RUNTIME_DIR/gmux.sock`.

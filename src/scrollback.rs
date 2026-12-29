@@ -26,6 +26,8 @@ pub(crate) struct PaneCheckpoint {
 }
 
 pub(crate) struct Checkpoint {
+    /// Until written, its checkpoint references mark the panes that may keep
+    /// their previous checkpoint if this one cannot be saved.
     pub(crate) session: SavedExecution,
     pub(crate) panes: Vec<(u64, PaneCheckpoint)>,
     pub(crate) warnings: Vec<String>,
@@ -48,7 +50,10 @@ impl Checkpoint {
                     <= MAX_TOTAL_BYTES,
             "Checkpoint exceeds aggregate budget"
         );
-        session.scrollback.clear();
+        // A pane omitted from this checkpoint has no failed write to recover from.
+        session
+            .scrollback
+            .retain(|id, _| panes.iter().any(|(pane, _)| pane == id));
         Ok(Self {
             session,
             panes,
@@ -74,6 +79,11 @@ impl Checkpoint {
         // Reclaim interrupted publications before adding another generation.
         // A damaged layout must still remain untouched, as for normal saves.
         let committed: SavedExecution = storage::load_at(path)?;
+        // Use the names on disk. An earlier attempt may have published its layout
+        // before failing, and pruning keeps only those files.
+        let mut previous = committed.scrollback.clone();
+        previous.retain(|id, _| self.session.scrollback.contains_key(id));
+        self.session.scrollback.clear();
         let ready = prune_at(&committed, directory).and_then(|()| {
             if !directory.is_dir() {
                 std::fs::DirBuilder::new()
@@ -101,25 +111,43 @@ impl Checkpoint {
         });
         let directory_failed = ready.is_err();
         if let Err(error) = ready {
-            self.session.scrollback.clear();
+            self.session.scrollback = std::mem::take(&mut previous);
             self.warnings.push(format!("Scrollback directory: {error}"));
             self.panes.clear();
         }
+        let mut written = Vec::new();
         let mut failed = Vec::new();
         for (id, pane) in self.panes {
             let target = directory.join(&self.session.scrollback[&id]);
-            if write_snapshot(&target, id, &pane).is_err() {
+            if write_snapshot(&target, id, &pane).is_ok() {
+                written.push(pane.snapshot.len());
+            } else {
                 failed.push((target, id, pane));
             }
         }
+        let mut lost = Vec::new();
         for (target, id, pane) in failed {
             if let Err(error) = write_snapshot(&target, id, &pane) {
                 self.session.scrollback.remove(&id);
                 self.warnings.push(format!("Pane {id}: {error}"));
+                lost.push(id);
+            } else {
+                written.push(pane.snapshot.len());
             }
         }
-        if !self.session.scrollback.is_empty() {
+        if !written.is_empty() {
             std::fs::File::open(directory)?.sync_all()?;
+        }
+        // Older checkpoints must not take restore budget from the new ones.
+        let mut remaining = MAX_TOTAL_BYTES - written.iter().sum::<usize>();
+        for id in lost {
+            if let Some(name) = previous.remove(&id)
+                && let size = saved_len(&directory.join(&name)).unwrap_or(0)
+                && size <= remaining
+            {
+                remaining -= size;
+                self.session.scrollback.insert(id, name);
+            }
         }
         storage::save_locked_at(path, &self.session)?;
         if let Err(error) = prune_at(&self.session, directory) {
@@ -150,16 +178,7 @@ impl Refresh {
                     "Saved checkpoint reference changed or missing for pane {id}"
                 );
                 let target = directory.join(name);
-                let old_size = match target.symlink_metadata() {
-                    Ok(meta)
-                        if meta.is_file() && meta.len() <= (HEADER + MAX_PANE_BYTES) as u64 =>
-                    {
-                        (meta.len() as usize).saturating_sub(HEADER)
-                    }
-                    Ok(_) => 0,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-                    Err(error) => return Err(error.into()),
-                };
+                let old_size = saved_len(&target)?;
                 let size = if let Some(pane) = self.panes.remove(&id) {
                     let size = pane.snapshot.len();
                     writes.push((size > old_size, target, id, pane));
@@ -180,6 +199,19 @@ impl Refresh {
             std::fs::File::open(directory)?.sync_all()?;
             Ok(())
         })
+    }
+}
+
+/// Payload bytes a saved checkpoint can use at restore. Files that restore
+/// would reject use none.
+fn saved_len(path: &Path) -> std::io::Result<usize> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.len() <= (HEADER + MAX_PANE_BYTES) as u64 => {
+            Ok((meta.len() as usize).saturating_sub(HEADER))
+        }
+        Ok(_) => Ok(0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
     }
 }
 
@@ -518,6 +550,78 @@ mod tests {
             let pane = load_at(id, name, &cache.join(name), MAX_PANE_BYTES).unwrap();
             assert_eq!(pane.snapshot, [id as u8]);
         }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn failed_writes_keep_previous_checkpoints_only_for_permitted_panes() {
+        let directory = test_directory();
+        let path = directory.join("execution.json");
+        let cache = directory.join("scrollback");
+        let write = |ids: &[u64], keep: &[u64], payload: &[u8], fail: &[u64]| {
+            let saved: SavedExecution = storage::load_at(&path).unwrap();
+            let mut session = saved_pane();
+            session.tabs = ids
+                .iter()
+                .map(|&id| ExecutionTab {
+                    id: id + 10,
+                    layout: PaneTree::Pane(id),
+                    ..session.tabs[0].clone()
+                })
+                .collect();
+            session.scrollback = saved.scrollback;
+            session.scrollback.retain(|id, _| keep.contains(id));
+            let panes = ids
+                .iter()
+                .map(|&id| (id, test_checkpoint(payload.to_vec())))
+                .collect();
+            let checkpoint = Checkpoint::new(session, panes, vec![]).unwrap();
+            storage::with_lock_at(&path, || {
+                checkpoint.write_locked(&path, &cache, |target, id, pane| {
+                    anyhow::ensure!(!fail.contains(&id), "write failed");
+                    write_pane(target, id, pane)
+                })
+            })
+        };
+        // What the next startup restores after its own cleanup.
+        let restored = || {
+            let saved: SavedExecution = storage::load_at(&path).unwrap();
+            prune_at(&saved, &cache).unwrap();
+            assert_eq!(
+                std::fs::read_dir(&cache).unwrap().count(),
+                saved.scrollback.len()
+            );
+            let mut panes = saved
+                .scrollback
+                .iter()
+                .map(|(&id, name)| {
+                    let pane = load_at(id, name, &cache.join(name), MAX_PANE_BYTES).unwrap();
+                    (id, pane.snapshot)
+                })
+                .collect::<Vec<_>>();
+            panes.sort_unstable();
+            panes
+        };
+        let first = || b"first".to_vec();
+        let second = || b"second".to_vec();
+
+        assert!(write(&[2, 3, 4, 5], &[], b"first", &[]).unwrap().is_none());
+        // Pane 3 discarded its history and pane 5 was closed.
+        let warning = write(&[2, 3, 4], &[2, 4], b"second", &[2, 3]).unwrap();
+        assert_eq!(
+            warning.as_deref(),
+            Some("Pane 2: write failed; Pane 3: write failed")
+        );
+        assert_eq!(restored(), [(2, first()), (4, second())]);
+
+        // A file in place of the directory cannot be listed, even by root.
+        let hidden = directory.join("hidden");
+        std::fs::rename(&cache, &hidden).unwrap();
+        std::fs::write(&cache, b"unavailable").unwrap();
+        assert!(write(&[2, 4], &[2], b"third", &[]).is_err());
+        std::fs::remove_file(&cache).unwrap();
+        std::fs::rename(&hidden, &cache).unwrap();
+        assert_eq!(restored(), [(2, first())]);
         std::fs::remove_dir_all(directory).unwrap();
     }
 

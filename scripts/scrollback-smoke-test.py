@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
+import os
 from pathlib import Path
 from cargo_test_support import cargo_binary
 from stream_test_support import Client
@@ -347,6 +348,44 @@ with AppFixture({"appearance": "dark"}, prefix="gmux-scrollback-") as fixture, (
         probe.close()
         fixture.rpc("close", pane=pane)
         stop(daemon)
+
+    # Root ignores these permissions. A Rust test covers both failures for any user.
+    for name, mode in [("written", 0o500), ("listed", 0o300)] if os.geteuid() else []:
+        with scenario(f"earlier checkpoints survive a snapshot directory that cannot be {name}"):
+            cache = fixture.config / "scrollback"
+            daemon = start()
+            cleared = fixture.rpc("new", directory=str(root))["pane"]
+            for target in (new_pane, cleared):
+                ready(target)
+                send(target, f"echo FIRST_SAVE_{mode:o}")
+                wait_for(lambda: f"FIRST_SAVE_{mode:o}" in fixture.rpc("read", pane=target)["text"])
+            stop(daemon)
+            earlier = json.loads(session_path.read_text())["scrollback"][str(new_pane)]
+            daemon = start()
+            for target in (new_pane, cleared):
+                ready(target)
+                assert f"FIRST_SAVE_{mode:o}" in history(target)
+            send(new_pane, "echo SECOND_SAVE")
+            wait_for(lambda: "SECOND_SAVE" in fixture.rpc("read", pane=new_pane)["text"])
+            # The output still fits on the screen, so this erases no history rows.
+            send(cleared, r"printf '\033[H\033[2J\033[3JCLEARED\n'")
+            wait_for(lambda: "CLEARED" in fixture.rpc("read", pane=cleared)["text"])
+            cache.chmod(mode)
+            try:
+                result = fixture.rpc("stop")
+                assert result["ok"] and "Permission denied" in result.get("warning", ""), result
+                assert daemon.wait(timeout=8) == 0
+            finally:
+                cache.chmod(0o700)
+            assert json.loads(session_path.read_text())["scrollback"] == {str(new_pane): earlier}
+            daemon = start()
+            for target in (new_pane, cleared):
+                ready(target)
+            assert f"FIRST_SAVE_{mode:o}" in history(new_pane)
+            assert f"FIRST_SAVE_{mode:o}" not in history(cleared), "Erased output returned"
+            wait_for(lambda: [path.name for path in cache.iterdir()] == [earlier])
+            fixture.rpc("close", pane=cleared)
+            stop(daemon)
 
     with scenario("snapshot directory failure still saves the layout and quits"):
         cache = fixture.config / "scrollback"

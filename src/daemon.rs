@@ -432,7 +432,12 @@ impl Daemon {
                 Err(error) => warnings.push(format!("Pane {id}: {error}")),
             }
         }
-        crate::scrollback::Checkpoint::new(self.saved_execution(), panes, warnings)
+        let mut session = self.saved_execution();
+        // A failed write must not bring back history that a pane has discarded.
+        session
+            .scrollback
+            .retain(|id, _| !self.sessions[id].checkpoint_stale());
+        crate::scrollback::Checkpoint::new(session, panes, warnings)
     }
 }
 
