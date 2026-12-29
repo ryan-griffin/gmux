@@ -94,55 +94,6 @@ if builtin declare -F __ghostty_precmd >/dev/null; then
   builtin return 0
 fi
 
-# Add Ghostty binary to PATH if the path feature is enabled
-if [[ "$GHOSTTY_SHELL_FEATURES" == *"path"* && -n "$GHOSTTY_BIN_DIR" ]]; then
-  if [[ ":$PATH:" != *":$GHOSTTY_BIN_DIR:"* ]]; then
-    export PATH="$PATH:$GHOSTTY_BIN_DIR"
-  fi
-fi
-
-# Sudo
-if [[ "$GHOSTTY_SHELL_FEATURES" == *"sudo"* && -n "$TERMINFO" ]]; then
-  # Wrap `sudo` command to ensure Ghostty terminfo is preserved.
-  #
-  # This approach supports wrapping a `sudo` alias, but the alias definition
-  # must come _after_ this function is defined. Otherwise, the alias expansion
-  # will take precedence over this function, and it won't be wrapped.
-  function sudo {
-    builtin local sudo_has_sudoedit_flags="no"
-    for arg in "$@"; do
-      # Check if argument is '-e' or '--edit' (sudoedit flags)
-      if [[ "$arg" == "-e" || $arg == "--edit" ]]; then
-        sudo_has_sudoedit_flags="yes"
-        builtin break
-      fi
-      # Check if argument is neither an option nor a key-value pair
-      if [[ "$arg" != -* && "$arg" != *=* ]]; then
-        builtin break
-      fi
-    done
-    if [[ "$sudo_has_sudoedit_flags" == "yes" ]]; then
-      builtin command sudo "$@"
-    else
-      builtin command sudo --preserve-env=TERMINFO "$@"
-    fi
-  }
-fi
-
-# SSH Integration
-#
-# Wrap `ssh` with `ghostty +ssh` and translate the shell-integration
-# feature flags into command options.
-if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-* ]]; then
-  function ssh() {
-    builtin local -a flags
-    flags=()
-    [[ "$GHOSTTY_SHELL_FEATURES" != *ssh-env* ]] && flags+=(--forward-env=false)
-    [[ "$GHOSTTY_SHELL_FEATURES" != *ssh-terminfo* ]] && flags+=(--terminfo=false)
-    "$GHOSTTY_BIN_DIR/ghostty" +ssh "${flags[@]}" -- "$@"
-  }
-fi
-
 # This is set to 1 when we're executing a command so that we don't
 # send prompt marks multiple times.
 _ghostty_executing=""
@@ -180,11 +131,6 @@ function __ghostty_precmd() {
       [[ "$PS1" != *"\[\e[${cursor} q\]"* ]] && PS1=$PS1"\[\e[${cursor} q\]"
       [[ "$PS0" != *'\[\e[0 q\]'* ]] && PS0=$PS0'\[\e[0 q\]' # reset
     fi
-
-    # Title (working directory)
-    if [[ "$GHOSTTY_SHELL_FEATURES" == *"title"* ]]; then
-      PS1=$PS1'\[\e]2;\w\a\]'
-    fi
   fi
 
   if test "$_ghostty_executing" != ""; then
@@ -219,29 +165,13 @@ function __ghostty_precmd() {
   _ghostty_executing=0
 }
 
-function __ghostty_preexec() {
-  builtin local cmd="$1"
-
+__ghostty_preexec_hook() {
   PS1="$_GHOSTTY_SAVE_PS1"
   PS2="$_GHOSTTY_SAVE_PS2"
-
-  # Title (current command)
-  if [[ -n $cmd && "$GHOSTTY_SHELL_FEATURES" == *"title"* ]]; then
-    builtin printf "\e]2;%s\a" "${cmd//[[:cntrl:]]/}"
-  fi
 
   # End of input, start of output.
   builtin printf "\e]133;C;\a"
   _ghostty_executing=1
-}
-
-__ghostty_preexec_hook() {
-  builtin local cmd
-  cmd=$(LC_ALL=C HISTTIMEFORMAT='' builtin history 1)
-  cmd="${cmd#*[[:digit:]][* ] }"  # remove leading history number
-  # Gmux: lifecycle reporting must also work when history is disabled or
-  # this command was excluded from history. Command text is optional.
-  __ghostty_preexec "$cmd"
 }
 
 __ghostty_hook() {

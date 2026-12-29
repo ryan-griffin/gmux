@@ -244,7 +244,7 @@ _ghostty_deferred_init() {
     #      the sequence are written with $'...' quoting instead.
     #   2. ${PWD//[[:cntrl:]]} removes raw control bytes (such as a real
     #      ESC or BEL) that may be part of the name. $HOST gets the same
-    #      treatment. The title code below does the same thing.
+    #      treatment.
     _ghostty_report_pwd() {
       builtin print -rnu $_ghostty_fd -- \
         $'\e]7;kitty-shell-cwd://'"${HOST//[[:cntrl:]]}""${PWD//[[:cntrl:]]}"$'\a'
@@ -255,14 +255,6 @@ _ghostty_deferred_init() {
     functions[_ghostty_precmd]+="
         _ghostty_report_pwd"
     _ghostty_report_pwd
-
-    if [[ "$GHOSTTY_SHELL_FEATURES" == *"title"* ]]; then
-      # Enable terminal title changes, formatted for user-friendly display.
-      functions[_ghostty_precmd]+="
-          builtin print -rnu $_ghostty_fd \$'\\e]2;'\"\${(%):-%(4~|…/%3~|%~)}\"\$'\\a'"
-      functions[_ghostty_preexec]+="
-          builtin print -rnu $_ghostty_fd \$'\\e]2;'\"\${1//[[:cntrl:]]}\"\$'\\a'"
-    fi
 
     if [[ "$GHOSTTY_SHELL_FEATURES" == *"cursor"* ]]; then
       # Enable cursor shape changes depending on the current keymap.
@@ -294,50 +286,6 @@ _ghostty_deferred_init() {
             builtin print -nu \$_ghostty_fd '\\e]133;P;k=i\\a\\e]133;B\\a'
         fi
     "${functions[_ghostty_zle_line_init]}
-
-    # Add Ghostty binary to PATH if the path feature is enabled
-    if [[ "$GHOSTTY_SHELL_FEATURES" == *"path"* ]] && [[ -n "$GHOSTTY_BIN_DIR" ]]; then
-      if [[ ":$PATH:" != *":$GHOSTTY_BIN_DIR:"* ]]; then
-        builtin export PATH="$PATH:$GHOSTTY_BIN_DIR"
-      fi
-    fi
-
-    # Sudo
-    if [[ "$GHOSTTY_SHELL_FEATURES" == *"sudo"* ]] && [[ -n "$TERMINFO" ]]; then
-      # Wrap `sudo` command to ensure Ghostty terminfo is preserved
-      function sudo() {
-        builtin local sudo_has_sudoedit_flags="no"
-        for arg in "$@"; do
-          # Check if argument is '-e' or '--edit' (sudoedit flags)
-          if [[ "$arg" == "-e" || $arg == "--edit" ]]; then
-            sudo_has_sudoedit_flags="yes"
-            builtin break
-          fi
-          # Check if argument is neither an option nor a key-value pair
-          if [[ "$arg" != -* && "$arg" != *=* ]]; then
-            builtin break
-          fi
-        done
-        if [[ "$sudo_has_sudoedit_flags" == "yes" ]]; then
-          builtin command sudo "$@";
-        else
-          builtin command sudo --preserve-env=TERMINFO "$@";
-        fi
-      }
-    fi
-
-    # SSH Integration
-    #
-    # Wrap `ssh` with `ghostty +ssh` and translate the shell-integration
-    # feature flags into command options.
-    if [[ "$GHOSTTY_SHELL_FEATURES" == *ssh-* ]]; then
-      function ssh() {
-        local flags=()
-        [[ "$GHOSTTY_SHELL_FEATURES" != *ssh-env* ]] && flags+=(--forward-env=false)
-        [[ "$GHOSTTY_SHELL_FEATURES" != *ssh-terminfo* ]] && flags+=(--terminfo=false)
-        "$GHOSTTY_BIN_DIR/ghostty" +ssh $flags -- "$@"
-      }
-    fi
 
     # Some zsh users manually run `source ~/.zshrc` in order to apply rc file
     # changes to the current shell. This is a terrible practice that breaks many
