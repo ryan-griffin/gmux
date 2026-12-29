@@ -158,6 +158,9 @@ struct Daemon {
     sent_rows: u64,
     started: Instant,
     checkpointed: bool,
+    /// Saved checkpoints that startup could not read, but a later start might.
+    /// Their panes opened empty, so they are not part of `state.scrollback`.
+    unread_checkpoints: HashMap<u64, String>,
     git: Option<crate::branch::Service>,
     git_dirty: bool,
 }
@@ -219,6 +222,7 @@ impl Daemon {
             sent_rows: 0,
             started: Instant::now(),
             checkpointed: false,
+            unread_checkpoints: HashMap::new(),
             git: None,
             git_dirty: false,
         }
@@ -247,6 +251,7 @@ impl Daemon {
                     .filter(|p| p.is_dir())
                     .cloned()
                     .unwrap_or_else(gmux_platform::unix::paths::home);
+                let mut unread = None;
                 let checkpoint = saved.scrollback.get(&id).and_then(|name| {
                     if checkpoint_panes >= crate::scrollback::MAX_PANES {
                         eprintln!(
@@ -266,11 +271,14 @@ impl Daemon {
                         }
                         Err(error) => {
                             eprintln!("{error:#}");
+                            if crate::scrollback::may_recover(&error) {
+                                unread = Some(name.clone());
+                            }
                             None
                         }
                     }
                 });
-                let session = TerminalSession::spawn(
+                let mut session = TerminalSession::spawn(
                     id,
                     tab.id,
                     directory,
@@ -286,6 +294,10 @@ impl Daemon {
                     && let Some(name) = saved.scrollback.get(&id)
                 {
                     daemon.state.scrollback.insert(id, name.clone());
+                }
+                if let Some(unread) = unread {
+                    session.track_unread_checkpoint();
+                    daemon.unread_checkpoints.insert(id, unread);
                 }
                 daemon.insert_session(session);
             }
@@ -337,6 +349,7 @@ impl Daemon {
         self.git_dirty |= self.git.is_some();
         self.sessions.remove(&id);
         self.state.scrollback.remove(&id);
+        self.unread_checkpoints.remove(&id);
         self.unread.remove(&id);
         self.notifications.remove(&id);
         self.broadcast_errors();
@@ -370,7 +383,13 @@ impl Daemon {
     }
     fn saved_execution(&mut self) -> SavedExecution {
         self.refresh_state();
-        self.state.clone()
+        let mut saved = self.state.clone();
+        saved.scrollback.extend(
+            self.unread_checkpoints
+                .iter()
+                .map(|(&id, name)| (id, name.clone())),
+        );
+        saved
     }
     fn execution_reply(&self) -> gmux_protocol::control::CommandReply {
         gmux_protocol::control::CommandReply {
@@ -396,6 +415,7 @@ impl Daemon {
 
     fn prepare_checkpoint(&mut self) -> anyhow::Result<crate::scrollback::Checkpoint> {
         let mut panes = Vec::new();
+        let mut kept = HashSet::new();
         let mut warnings = Vec::new();
         let mut bytes = 0;
         // Layout order makes the aggregate cap deterministic.
@@ -419,6 +439,13 @@ impl Daemon {
                 break;
             }
             session.poll_for_checkpoint(self.kitty_media.as_ref());
+            // An unused shell has nothing worth replacing the unread history with.
+            let restorable =
+                self.unread_checkpoints.contains_key(&id) && !session.checkpoint_stale();
+            if restorable && !session.used() {
+                kept.insert(id);
+                continue;
+            }
             match session.checkpoint(remaining) {
                 Ok((snapshot, omitted_images)) => {
                     bytes += snapshot.snapshot.len();
@@ -429,14 +456,22 @@ impl Daemon {
                         ));
                     }
                 }
-                Err(error) => warnings.push(format!("Pane {id}: {error}")),
+                Err(error) => {
+                    warnings.push(format!("Pane {id}: {error}"));
+                    if restorable {
+                        kept.insert(id);
+                    }
+                }
             }
         }
         let mut session = self.saved_execution();
-        // A failed write must not bring back history that a pane has discarded.
-        session
-            .scrollback
-            .retain(|id, _| !self.sessions[id].checkpoint_stale());
+        // A failed write falls back to the previous checkpoint. It must not
+        // bring back history that a pane has discarded.
+        session.scrollback.retain(|id, _| {
+            kept.contains(id)
+                || (panes.iter().any(|(pane, _)| pane == id)
+                    && !self.sessions[id].checkpoint_stale())
+        });
         crate::scrollback::Checkpoint::new(session, panes, warnings)
     }
 }

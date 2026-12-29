@@ -28,7 +28,7 @@ impl Save {
                 })
             }
             Self::Refresh(refresh) => refresh.write(),
-            Self::Execution(value) => crate::scrollback::save_execution(&value),
+            Self::Execution(value) => crate::scrollback::save_execution(value),
             Self::Checkpoint(value) => return value.write(),
             Self::Prune => crate::scrollback::prune_committed(),
         }?;

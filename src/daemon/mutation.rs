@@ -109,12 +109,13 @@ impl AfterSave {
             Self::ScrollbackSettings(limits) => match result {
                 Ok(_) => {
                     if daemon.raises_limit(limits) {
+                        daemon.unread_checkpoints.clear();
                         daemon.checkpoints_saved();
                     }
                     let reply = daemon.apply_scrollback_limits(limits);
                     // Capture after pruning. Even an old active screen may now
                     // contain rows that the new policy erased.
-                    let save = match daemon.prepare_refresh() {
+                    let save = match daemon.prepare_refresh(false) {
                         Ok(None) => return Progress::Complete(Completion::Scrollback(reply)),
                         Ok(Some(refresh)) => Ok(Save::Refresh(refresh)),
                         Err(error) => Err(error),
@@ -176,14 +177,14 @@ impl Daemon {
 
     fn prepare_settings(&mut self, limits: ScrollbackLimits) -> anyhow::Result<Save> {
         let refresh = if self.raises_limit(limits) {
-            self.prepare_refresh()?
+            self.prepare_refresh(true)?
         } else {
             None
         };
         Ok(Save::Settings(limits, refresh))
     }
 
-    fn prepare_refresh(&mut self) -> anyhow::Result<Option<Refresh>> {
+    fn prepare_refresh(&mut self, raising: bool) -> anyhow::Result<Option<Refresh>> {
         let mut panes = HashMap::new();
         let mut remaining = crate::scrollback::MAX_TOTAL_BYTES;
         for &id in self.state.scrollback.keys() {
@@ -196,9 +197,22 @@ impl Daemon {
                 panes.insert(id, pane);
             }
         }
-        Ok((!panes.is_empty()).then(|| Refresh {
-            references: self.state.scrollback.clone(),
+        // An unread checkpoint cannot be rewritten to fit the current policy, so
+        // it is only safe to restore under limits at least as strict.
+        let unread: Vec<_> = self
+            .unread_checkpoints
+            .keys()
+            .map(|&id| (id, !raising && !self.sessions[&id].checkpoint_stale()))
+            .collect();
+        let discards = unread.iter().any(|&(_, restorable)| !restorable);
+        Ok((!panes.is_empty() || discards).then(|| Refresh {
+            references: if panes.is_empty() {
+                HashMap::new()
+            } else {
+                self.state.scrollback.clone()
+            },
             panes,
+            unread,
         }))
     }
 

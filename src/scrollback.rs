@@ -27,14 +27,15 @@ pub(crate) struct PaneCheckpoint {
 
 pub(crate) struct Checkpoint {
     /// Until written, its checkpoint references mark the panes that may keep
-    /// their previous checkpoint if this one cannot be saved.
+    /// their previous checkpoint. Those also in `panes` keep it only if the new
+    /// one cannot be saved.
     pub(crate) session: SavedExecution,
     pub(crate) panes: Vec<(u64, PaneCheckpoint)>,
     pub(crate) warnings: Vec<String>,
 }
 impl Checkpoint {
     pub(crate) fn new(
-        mut session: SavedExecution,
+        session: SavedExecution,
         panes: Vec<(u64, PaneCheckpoint)>,
         warnings: Vec<String>,
     ) -> anyhow::Result<Self> {
@@ -50,10 +51,6 @@ impl Checkpoint {
                     <= MAX_TOTAL_BYTES,
             "Checkpoint exceeds aggregate budget"
         );
-        // A pane omitted from this checkpoint has no failed write to recover from.
-        session
-            .scrollback
-            .retain(|id, _| panes.iter().any(|(pane, _)| pane == id));
         Ok(Self {
             session,
             panes,
@@ -115,6 +112,15 @@ impl Checkpoint {
             self.warnings.push(format!("Scrollback directory: {error}"));
             self.panes.clear();
         }
+        let mut keep: Vec<_> = self
+            .session
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.layout.ids())
+            .filter(|id| {
+                previous.contains_key(id) && !self.panes.iter().any(|(pane, _)| pane == id)
+            })
+            .collect();
         let mut written = Vec::new();
         let mut failed = Vec::new();
         for (id, pane) in self.panes {
@@ -125,12 +131,11 @@ impl Checkpoint {
                 failed.push((target, id, pane));
             }
         }
-        let mut lost = Vec::new();
         for (target, id, pane) in failed {
             if let Err(error) = write_snapshot(&target, id, &pane) {
                 self.session.scrollback.remove(&id);
                 self.warnings.push(format!("Pane {id}: {error}"));
-                lost.push(id);
+                keep.push(id);
             } else {
                 written.push(pane.snapshot.len());
             }
@@ -140,13 +145,18 @@ impl Checkpoint {
         }
         // Older checkpoints must not take restore budget from the new ones.
         let mut remaining = MAX_TOTAL_BYTES - written.iter().sum::<usize>();
-        for id in lost {
-            if let Some(name) = previous.remove(&id)
-                && let size = saved_len(&directory.join(&name)).unwrap_or(0)
-                && size <= remaining
-            {
+        for id in keep {
+            let Some(name) = previous.remove(&id) else {
+                continue;
+            };
+            let size = saved_len(&directory.join(&name)).unwrap_or(0);
+            if size <= remaining {
                 remaining -= size;
                 self.session.scrollback.insert(id, name);
+            } else {
+                self.warnings.push(format!(
+                    "Pane {id}: Earlier checkpoint omitted: checkpoint byte budget reached"
+                ));
             }
         }
         storage::save_locked_at(path, &self.session)?;
@@ -161,45 +171,91 @@ impl Checkpoint {
 pub(crate) struct Refresh {
     pub(crate) references: HashMap<u64, String>,
     pub(crate) panes: HashMap<u64, PaneCheckpoint>,
+    /// Panes with an unread checkpoint, and whether it may still be restored.
+    /// It is kept only if the refreshed ones leave room for it.
+    pub(crate) unread: Vec<(u64, bool)>,
 }
 
 impl Refresh {
     // Keep references valid for layout saves queued during the settings update.
-    pub(crate) fn write(mut self) -> anyhow::Result<()> {
+    pub(crate) fn write(self) -> anyhow::Result<()> {
         storage::with_state_lock("execution.json", |path| {
-            let committed: SavedExecution = storage::load_at(path)?;
-            let directory = directory();
-            let mut remaining = MAX_TOTAL_BYTES;
-            let mut writes = Vec::new();
-            // Only checkpoints accepted at startup belong to the live layout.
-            for (id, name) in self.references {
-                anyhow::ensure!(
-                    owned_name(&name) == Some(id) && committed.scrollback.get(&id) == Some(&name),
-                    "Saved checkpoint reference changed or missing for pane {id}"
-                );
-                let target = directory.join(name);
-                let old_size = saved_len(&target)?;
-                let size = if let Some(pane) = self.panes.remove(&id) {
-                    let size = pane.snapshot.len();
-                    writes.push((size > old_size, target, id, pane));
-                    size
+            self.write_locked(path, &directory())
+        })
+    }
+
+    fn write_locked(mut self, path: &Path, directory: &Path) -> anyhow::Result<()> {
+        let mut committed: SavedExecution = storage::load_at(path)?;
+        let mut remaining = MAX_TOTAL_BYTES;
+        let mut writes = Vec::new();
+        // Only checkpoints accepted at startup belong to the live layout.
+        for (id, name) in self.references {
+            anyhow::ensure!(
+                owned_name(&name) == Some(id) && committed.scrollback.get(&id) == Some(&name),
+                "Saved checkpoint reference changed or missing for pane {id}"
+            );
+            let target = directory.join(name);
+            let old_size = saved_len(&target)?;
+            let size = if let Some(pane) = self.panes.remove(&id) {
+                let size = pane.snapshot.len();
+                writes.push((size > old_size, target, id, pane));
+                size
+            } else {
+                old_size
+            };
+            remaining = remaining
+                .checked_sub(size)
+                .context("Checkpoint exceeds aggregate budget")?;
+        }
+        anyhow::ensure!(self.panes.is_empty(), "Missing checkpoint references");
+        let (kept, discarded): (Vec<_>, Vec<_>) = self.unread.iter().partition(|pane| pane.1);
+        let ids = |panes: Vec<(u64, bool)>| panes.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        if !writes.is_empty() {
+            // Older checkpoints must not take restore budget from the new ones.
+            let mut omitted = ids(kept);
+            omitted.sort_unstable();
+            omitted.retain(|id| {
+                let size = committed
+                    .scrollback
+                    .get(id)
+                    .map_or(0, |name| saved_len(&directory.join(name)).unwrap_or(0));
+                let fits = size <= remaining;
+                if fits {
+                    remaining -= size;
                 } else {
-                    old_size
-                };
-                remaining = remaining
-                    .checked_sub(size)
-                    .context("Checkpoint exceeds aggregate budget")?;
-            }
-            anyhow::ensure!(self.panes.is_empty(), "Missing checkpoint references");
+                    eprintln!(
+                        "Pane {id}: Unread checkpoint discarded: checkpoint byte budget reached"
+                    );
+                }
+                !fits
+            });
+            discard(&mut committed, &omitted, path, directory)?;
             // Shrink first so even an interrupted refresh fits the restore budget.
             writes.sort_unstable_by_key(|write| write.0);
             for (_, target, id, pane) in writes {
                 write_pane(&target, id, &pane)?;
             }
             std::fs::File::open(directory)?.sync_all()?;
-            Ok(())
-        })
+        }
+        discard(&mut committed, &ids(discarded), path, directory)
     }
+}
+
+fn discard(
+    committed: &mut SavedExecution,
+    panes: &[u64],
+    path: &Path,
+    directory: &Path,
+) -> anyhow::Result<()> {
+    let saved = committed.scrollback.len();
+    committed.scrollback.retain(|id, _| !panes.contains(id));
+    // A missing layout has nothing to discard and must not be replaced.
+    if committed.scrollback.len() < saved {
+        storage::save_locked_at(path, committed)?;
+        // The directory may still be inaccessible. Later saves retry this.
+        let _ = prune_at(committed, directory);
+    }
+    Ok(())
 }
 
 /// Payload bytes a saved checkpoint can use at restore. Files that restore
@@ -289,6 +345,18 @@ pub(crate) fn load(id: u64, name: &str, max_bytes: usize) -> anyhow::Result<Pane
         )
     })
 }
+/// Whether a failed load may succeed later. Missing, damaged and incompatible
+/// checkpoints cannot recover by themselves.
+pub(crate) fn may_recover(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| match error.kind() {
+            ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::UnexpectedEof => false,
+            // The checkpoint path is a symlink or a socket.
+            _ => !matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENXIO)),
+        })
+}
 fn load_at(id: u64, name: &str, path: &Path, max_bytes: usize) -> anyhow::Result<PaneCheckpoint> {
     anyhow::ensure!(owned_name(name) == Some(id), "Invalid snapshot reference");
     let mut file = OpenOptions::new()
@@ -330,10 +398,18 @@ fn load_at(id: u64, name: &str, path: &Path, max_bytes: usize) -> anyhow::Result
     })
 }
 
-pub(crate) fn save_execution(session: &SavedExecution) -> anyhow::Result<()> {
+pub(crate) fn save_execution(mut session: SavedExecution) -> anyhow::Result<()> {
     storage::with_state_lock("execution.json", |path| {
-        storage::save_locked_at(path, session)?;
-        prune_at(session, &directory())
+        if path.exists() {
+            // Only checkpoints add references. A settings update may have removed
+            // one after this layout was queued.
+            let committed: SavedExecution = storage::load_at(path)?;
+            session
+                .scrollback
+                .retain(|id, name| committed.scrollback.get(id) == Some(name));
+        }
+        storage::save_locked_at(path, &session)?;
+        prune_at(&session, &directory())
     })
 }
 
@@ -614,6 +690,17 @@ mod tests {
         );
         assert_eq!(restored(), [(2, first()), (4, second())]);
 
+        // Pane 2 could not be read at startup and has nothing new to save.
+        let saved: SavedExecution = storage::load_at(&path).unwrap();
+        let warning = storage::with_lock_at(&path, || {
+            Checkpoint::new(saved, vec![(4, test_checkpoint(second()))], vec![])
+                .unwrap()
+                .write_locked(&path, &cache, write_pane)
+        })
+        .unwrap();
+        assert!(warning.is_none());
+        assert_eq!(restored(), [(2, first()), (4, second())]);
+
         // A file in place of the directory cannot be listed, even by root.
         let hidden = directory.join("hidden");
         std::fs::rename(&cache, &hidden).unwrap();
@@ -622,6 +709,44 @@ mod tests {
         std::fs::remove_file(&cache).unwrap();
         std::fs::rename(&hidden, &cache).unwrap();
         assert_eq!(restored(), [(2, first())]);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn refreshed_checkpoints_take_budget_before_unread_ones() {
+        let directory = test_directory();
+        let path = directory.join("execution.json");
+        let cache = directory.join("scrollback");
+        std::fs::create_dir(&cache).unwrap();
+        let mut session = saved_pane();
+        let tab = session.tabs[0].clone();
+        session.tabs.clear();
+        // Panes 8 and 9 are unread. Growing pane 7 leaves room for only one.
+        for id in 1..=9 {
+            session.tabs.push(ExecutionTab {
+                id: id + 10,
+                layout: PaneTree::Pane(id),
+                ..tab.clone()
+            });
+            let name = format!("{id}-{}.snapshot", "a".repeat(32));
+            let len = if id == 7 { 1 } else { MAX_PANE_BYTES };
+            let file = std::fs::File::create(cache.join(&name)).unwrap();
+            file.set_len((HEADER + len) as u64).unwrap();
+            session.scrollback.insert(id, name);
+        }
+        storage::with_lock_at(&path, || storage::save_locked_at(&path, &session)).unwrap();
+        let mut references = session.scrollback.clone();
+        references.retain(|id, _| *id <= 7);
+        let refresh = Refresh {
+            references,
+            panes: [(7, test_checkpoint(vec![7; MAX_PANE_BYTES]))].into(),
+            unread: vec![(9, true), (8, true)],
+        };
+        storage::with_lock_at(&path, || refresh.write_locked(&path, &cache)).unwrap();
+        let saved: SavedExecution = storage::load_at(&path).unwrap();
+        let dropped = session.scrollback.remove(&9).unwrap();
+        assert_eq!(saved.scrollback, session.scrollback);
+        assert!(!cache.join(dropped).exists());
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -641,14 +766,27 @@ mod tests {
         for offset in [0, 8, 12, 52, 60] {
             let mut changed = file.clone();
             changed[offset] ^= 1;
-            assert!(load(&changed).is_err());
+            assert!(!may_recover(&load(&changed).err().unwrap()));
         }
         for len in [0, 1, HEADER - 1, file.len() - 1] {
-            assert!(load(&file[..len]).is_err());
+            assert!(!may_recover(&load(&file[..len]).err().unwrap()));
         }
         let mut trailing = file;
         trailing.push(0);
-        assert!(load(&trailing).is_err());
+        assert!(!may_recover(&load(&trailing).err().unwrap()));
+        std::fs::remove_file(&path).unwrap();
+        let load = |path: &Path| load_at(2, &name, path, MAX_PANE_BYTES).err().unwrap();
+        assert!(!may_recover(&load(&path)));
+        std::os::unix::fs::symlink("elsewhere", &path).unwrap();
+        assert!(!may_recover(&load(&path)));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        assert!(!may_recover(&load(&path.join("child"))));
+        // Permission checks do not apply to root, so build the errors directly.
+        for code in [libc::EACCES, libc::EIO, libc::ESTALE, libc::EMFILE] {
+            let error = anyhow::Error::from(std::io::Error::from_raw_os_error(code));
+            assert!(may_recover(&error.context("load")));
+        }
         assert!(header(2, &test_checkpoint(vec![0; MAX_PANE_BYTES + 1])).is_err());
         assert!(
             Checkpoint::new(

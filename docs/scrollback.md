@@ -81,6 +81,12 @@ When an update prunes a restored pane, the daemon saves its current screen and
 remaining history before reporting success. If later output evicts checkpointed
 rows, the daemon refreshes that checkpoint before raising either limit. This
 prevents a crash from bringing discarded rows back under the higher limit.
+Raising either limit discards any checkpoint that
+[could not be read at startup](terminal-sessions.md#unreadable-checkpoints),
+because it cannot be refreshed. Lowering a limit keeps it, and the lower limit
+applies when it is restored. Byte zero discards it, as does lowering a limit while
+a full-screen program runs in the pane or when refreshed checkpoints leave no room
+for it in the 64 MiB layout budget.
 
 If a checkpoint write fails after pruning, the response includes an error even
 when `saved` and `applied` are both true. The new policy remains in effect.
