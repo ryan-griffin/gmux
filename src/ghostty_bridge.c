@@ -1342,7 +1342,11 @@ int gmux_engine_restore(const uint8_t *data, size_t len, const GmuxRetentionLimi
     }
     *out = engine_new(terminal, userdata, callback);
     if (*out) {
-        (*out)->restored_history = saved_rows;
+        // Leaving a saved alternate screen can evict a row before tracking starts.
+        // Without scrollback the row count cannot show it, so assume that it did.
+        bool unseen = gmux_engine_alternate_screen(*out) &&
+            !limits->max_bytes.unlimited && !limits->max_bytes.value;
+        (*out)->restored_history = unseen ? UINT64_MAX : saved_rows;
         track_restored(*out);
     }
     return *out ? GHOSTTY_SUCCESS : GHOSTTY_OUT_OF_MEMORY;
