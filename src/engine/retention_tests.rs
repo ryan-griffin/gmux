@@ -245,6 +245,41 @@ fn checkpoints_become_stale_only_when_their_history_is_discarded() {
 }
 
 #[test]
+fn checkpoint_staleness_follows_the_first_row_through_reflow() {
+    // Without scrollback, output evicts single rows. A narrower first line can
+    // then lose only its beginning.
+    let mut source = Engine::new().unwrap();
+    source.write("x".repeat(64).as_bytes());
+    source.write(b"\r\nline\r\nline");
+    let checkpoint = source.checkpoint(MAX_PANE_BYTES).unwrap();
+    let mut engine = Engine::restore(&checkpoint, limits(Some(0), None)).unwrap();
+    engine.prepare_shell((0, 0)).unwrap();
+    engine.resize(20, 24, 0, 0).unwrap();
+    assert!(!engine.checkpoint_stale());
+    let mut lines = 0;
+    while engine.text().unwrap().matches('x').count() == 64 {
+        assert!(!engine.checkpoint_stale(), "{lines} lines of output");
+        engine.write(b"more\r\n");
+        lines += 1;
+        assert!(lines < 100);
+    }
+    assert!(engine.checkpoint_stale());
+
+    // Resizing alone keeps rows whose tracked cell is blank.
+    for first in ["", "$", "$ ", "\u{754c}"] {
+        let mut source = Engine::new().unwrap();
+        source.write(format!("{first}{}", "\r\nline".repeat(100)).as_bytes());
+        let checkpoint = source.checkpoint(MAX_PANE_BYTES).unwrap();
+        let mut engine = Engine::restore(&checkpoint, limits(None, None)).unwrap();
+        engine.prepare_shell((0, 0)).unwrap();
+        for cols in [20, 200, 3, 80] {
+            engine.resize(cols, 24, 0, 0).unwrap();
+            assert!(!engine.checkpoint_stale(), "{first:?} at {cols} columns");
+        }
+    }
+}
+
+#[test]
 fn linked_pages_fit_the_same_byte_limit_after_restore() {
     let policy = ScrollbackLimits::default();
     let mut source = Engine::new().unwrap();

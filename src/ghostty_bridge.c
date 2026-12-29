@@ -1128,13 +1128,13 @@ static bool primary_history_rows(GhosttyTerminal terminal, size_t *rows) {
         !ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS, rows);
 }
 
-// Eviction clamps a discarded reference to the first cell. Track the second row
-// so that even a whole page discarded during ordinary output is detectable.
+// Eviction clamps a discarded reference to the first cell. Track the second cell
+// so that losing even the first row is detectable, however it has rewrapped.
 static void track_checkpoint(GmuxEngine *e) {
     e->history_erased = false;
     ghostty_tracked_grid_ref_free(e->checkpoint_row);
     e->checkpoint_row = NULL;
-    GhosttyPoint point = {.tag=GHOSTTY_POINT_TAG_SCREEN, .value.coordinate={0, 1}};
+    GhosttyPoint point = {.tag=GHOSTTY_POINT_TAG_SCREEN, .value.coordinate={1, 0}};
     if (!gmux_engine_alternate_screen(e))
         ghostty_terminal_grid_ref_track(e->terminal, point, &e->checkpoint_row);
 }
@@ -1149,7 +1149,7 @@ bool gmux_engine_checkpoint_stale(GmuxEngine *e) {
     GhosttyPointCoordinate point;
     return e->history_pruned || e->history_erased || !e->checkpoint_row ||
         ghostty_tracked_grid_ref_point(e->checkpoint_row, GHOSTTY_POINT_TAG_SCREEN, &point) ||
-        // Reflow can also move the row, but never to the first cell.
+        // Reflow can also move the cell, but never to the first position.
         (point.x == 0 && point.y == 0);
 }
 
