@@ -158,6 +158,7 @@ struct GmuxEngine {
     bool history_pruned;
     bool history_erased;
     uint8_t erase_tail[3];
+    uint64_t restored_history;
     GhosttyTrackedGridRef checkpoint_row;
     GhosttyTrackedGridRef selection_start, selection_end, selection_anchor;
     OutputAnchor output_anchor;
@@ -1138,6 +1139,12 @@ static void track_checkpoint(GmuxEngine *e) {
         ghostty_terminal_grid_ref_track(e->terminal, point, &e->checkpoint_row);
 }
 
+static void track_restored(GmuxEngine *e) {
+    size_t rows;
+    e->history_pruned = !primary_history_rows(e->terminal, &rows) || rows < e->restored_history;
+    track_checkpoint(e);
+}
+
 bool gmux_engine_checkpoint_stale(GmuxEngine *e) {
     GhosttyPointCoordinate point;
     return e->history_pruned || e->history_erased || !e->checkpoint_row ||
@@ -1325,10 +1332,8 @@ int gmux_engine_restore(const uint8_t *data, size_t len, const GmuxRetentionLimi
         if (!result && consumed != len) result = GHOSTTY_INVALID_VALUE;
     }
     uint64_t saved_rows = 0;
-    size_t restored_rows;
-    bool pruned = !result && (ghostty_snapshot_decoder_get(decoder,
-        GHOSTTY_SNAPSHOT_DECODER_DATA_HISTORY_ROWS_PRIMARY, &saved_rows) ||
-        !primary_history_rows(terminal, &restored_rows) || restored_rows < saved_rows);
+    if (!result && ghostty_snapshot_decoder_get(decoder,
+        GHOSTTY_SNAPSHOT_DECODER_DATA_HISTORY_ROWS_PRIMARY, &saved_rows)) saved_rows = UINT64_MAX;
     ghostty_snapshot_decoder_free(decoder);
     snapshot_usage = NULL;
     if (result) {
@@ -1337,8 +1342,8 @@ int gmux_engine_restore(const uint8_t *data, size_t len, const GmuxRetentionLimi
     }
     *out = engine_new(terminal, userdata, callback);
     if (*out) {
-        (*out)->history_pruned = pruned;
-        track_checkpoint(*out);
+        (*out)->restored_history = saved_rows;
+        track_restored(*out);
     }
     return *out ? GHOSTTY_SUCCESS : GHOSTTY_OUT_OF_MEMORY;
 }
@@ -1346,6 +1351,8 @@ int gmux_engine_restore(const uint8_t *data, size_t len, const GmuxRetentionLimi
 int gmux_engine_prepare_shell(GmuxEngine *e, uint32_t cw, uint32_t ch) {
     int result = ghostty_snapshot_prepare_shell(e->terminal);
     if (result) return result;
+    // Primary history can only be tracked once a saved alternate screen is left.
+    if (!e->checkpoint_row) track_restored(e);
     e->cell_width = cw;
     e->cell_height = ch;
     return 0;

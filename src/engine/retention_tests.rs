@@ -223,16 +223,23 @@ fn checkpoints_become_stale_only_when_their_history_is_discarded() {
     ];
     // The first line wraps, so resizing moves the tracked row. The shorter
     // content fits on the screen, where clearing discards no rows.
-    for rows in [3, 100] {
+    for (rows, full_screen) in [(3, false), (100, false), (100, true)] {
         let mut source = Engine::new().unwrap();
         source.write("x".repeat(200).as_bytes());
         source.write("\r\nline".repeat(rows).as_bytes());
+        if full_screen {
+            source.write(b"\x1b[?1049heditor");
+        }
         let checkpoint = source.checkpoint(MAX_PANE_BYTES).unwrap();
         for (name, stale, change) in changes {
             let mut engine = Engine::restore(&checkpoint, limits(None, None)).unwrap();
             engine.prepare_shell((0, 0)).unwrap();
             change(&mut engine);
-            assert_eq!(engine.checkpoint_stale(), stale, "{name} with {rows} rows");
+            assert_eq!(
+                engine.checkpoint_stale(),
+                stale,
+                "{name} with {rows} rows, full screen {full_screen}"
+            );
         }
     }
 }
