@@ -199,6 +199,85 @@ for shell, options in [("bash", {}), ("bash", dict(array=True)),
                        ("bash", dict(no_history=True, relative_resources=True)), ("zsh", {})]:
     shell_fixture(shell, **options)
 
+
+def bash_prompt_hooks():
+    """Existing prompt commands keep working beside Gmux's hook, whatever their syntax."""
+    executable = shutil.which("bash")
+    assert executable, "Install bash to run the shell integration suite"
+    source = 'source "$GMUX_RESOURCES_DIR/shell-integration/bash/ghostty.bash"\n'
+    with AppFixture(prefix="gmux-bash-hooks-") as f:
+        f.env.update(SHELL=executable, GMUX_RESOURCES_DIR=str(root / "data"))
+        f.start_server(binary, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        hooks, errors = f.home / "hooks", f.home / "errors"
+
+        def lines():
+            return hooks.read_text().splitlines() if hooks.exists() else []
+
+        def open_pane(profile):
+            hooks.unlink(missing_ok=True)
+            # System startup files can make the variable an array.
+            (f.home / ".bash_profile").write_text(f"unset PROMPT_COMMAND\n{profile}PS1='GMUX-PROMPT> '\n")
+            pane = f.rpc("new", directory=str(f.home))["pane"]
+            state = lambda: f.rpc("metadata", pane=pane)["meta"]
+            wait_for(lambda: state()["command"]["phase"] == "input")
+
+            def run(command, code):
+                f.rpc("send", pane=pane, text=command, enter=True)
+                wait_for(lambda: (c := state()["command"])["phase"] == "input" and c["last_exit_code"] == code)
+            return pane, state, run
+
+        hook = "echo \"$?:${PIPESTATUS[*]}\" >> ~/hooks"
+        with scenario("Bash prompt hook ending in a comment sees the original statuses"):
+            _, _, run = open_pane(f"PROMPT_COMMAND={shlex.quote(hook + ' # comment')}\n")
+            run("(exit 3)", 3)
+            run("false | true", 0)
+            assert lines()[-2:] == ["3:3", "0:1 0"], lines()
+        with scenario("Bash guarded failures neither exit under set -e nor fire the ERR trap"):
+            run("trap 'echo \"$BASH_COMMAND\" >> ~/errors' ERR; set -e", 0)
+            run("test -d missing && cd missing", 1)
+            run("(exit 0)", 0)
+            assert not errors.exists(), errors.read_text()
+        with scenario("Bash prompt hook ending in & runs and keeps command tracking"):
+            pane, state, run = open_pane("PROMPT_COMMAND='echo hook >> ~/hooks &'\n")
+            run("(exit 4)", 4)
+            wait_for(lambda: lines() == ["hook"] * 2)
+            f.rpc("send", pane=pane, text="read -r answer", enter=True)
+            wait_for(lambda: (m := state())["busy"] and m["command"]["phase"] == "running")
+        with scenario("Bash integration survives PROMPT_COMMAND assignments after it was sourced"):
+            assign = f"PROMPT_COMMAND={shlex.quote(hook)}\n"
+            _, _, run = open_pane(source + "unset PROMPT_COMMAND\n" + assign)
+            run("(exit 3)", 3)
+            assert lines()[-1] == "3:3", lines()
+            _, _, run = open_pane(source + 'PROMPT_COMMAND="echo before; $PROMPT_COMMAND"\n')
+            run("(exit 6)", 6)
+            _, _, run = open_pane(source + f'PROMPT_COMMAND="$PROMPT_COMMAND; "{shlex.quote(hook)}\n')
+            run("false | true", 0)
+            assert lines()[-1] == "0:1 0", lines()
+            _, _, run = open_pane("PROMPT_COMMAND=(true)\n")
+            run("PROMPT_COMMAND=:", 0)
+            run("(exit 4)", 4)
+            # A nested shell inherits the hook that its startup file adds to.
+            rc = 'export PROMPT_COMMAND="echo \'nested\' >> ~/hooks; $PROMPT_COMMAND"\n' + source
+            (f.home / ".bashrc").write_text(rc)
+            pane, _, run = open_pane(rc)
+            run("(exit 3)", 3)
+            hooks.unlink()
+            f.rpc("send", pane=pane, text="bash", enter=True)
+            wait_for(lambda: lines() == ["nested"] * 2)
+            run("(exit 5)", 5)
+        with scenario("Bash prompt hooks are not added again when ~/.bashrc is sourced twice"):
+            # The check that direnv's hook uses.
+            (f.home / ".bashrc").write_text(
+                'direnv_hook() { echo direnv >> ~/hooks; }\n'
+                '[[ ";${PROMPT_COMMAND[*]:-};" == *";direnv_hook;"* ]] || '
+                'PROMPT_COMMAND="direnv_hook${PROMPT_COMMAND:+;$PROMPT_COMMAND}"\n')
+            _, _, run = open_pane("PROMPT_COMMAND=true\n. ~/.bashrc\n")
+            run(". ~/.bashrc; (exit 7)", 7)
+            assert lines() == ["direnv"] * 2, lines()
+
+
+bash_prompt_hooks()
+
 with AppFixture(prefix="gmux-semantic-") as f:
     address = f.start_server(binary, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pane = f.rpc("new", directory=str(f.path))["pane"]

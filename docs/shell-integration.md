@@ -6,6 +6,12 @@ OSC 133 prompt, input, command-start, and command-end markers. Gmux also accepts
 markers from other shell integrations, including shells with native OSC 133
 support. Unsupported shells start normally and use foreground-process detection.
 
+## Bash prompt hooks
+
+Existing `PROMPT_COMMAND` hooks run before Gmux's and see the original `$?` and
+`PIPESTATUS`. Gmux wraps a string value together with its own hook, and adds a
+separate entry to an array.
+
 ## Cursor style
 
 Bash and Zsh use a bar cursor at the prompt and restore the terminal's default
@@ -91,7 +97,7 @@ fresh shell and restores text history without old command state or prompt anchor
 
 ## Manual and nested shells
 
-For Bash, source this early in `~/.bashrc`:
+For Bash, source this in `~/.bashrc`, after any `PROMPT_COMMAND` assignments:
 
 ```bash
 if [[ -n ${GMUX_RESOURCES_DIR-} ]]; then
@@ -107,9 +113,16 @@ if [[ -n ${GMUX_RESOURCES_DIR-} ]]; then
 fi
 ```
 
+In automatically integrated Bash shells, Gmux repairs its hook if startup files
+change `PROMPT_COMMAND` after sourcing the script. Elsewhere, a later change can
+remove the hook or make it report the wrong status. Source the script again to
+repair it. Gmux does not rearrange a value that also contains bash-preexec's
+commands, so add hooks before sourcing either script.
+
 Repeated sourcing is harmless. Manual sourcing also covers nested shells and
-systems whose global Zsh startup overrides `ZDOTDIR`. Zsh requires version 5.1
-or later. For an SSH shell, install or copy `share/gmux/shell-integration` on the
+systems whose global Zsh startup overrides `ZDOTDIR`. Bash requires version 4.4
+or later, and Zsh 5.1 or later. Older Bash versions start normally without the
+hooks. For an SSH shell, install or copy `share/gmux/shell-integration` on the
 remote machine and source the appropriate script there. Alternatively, use an
 existing remote OSC 133 integration. Gmux does not modify remote startup files.
 

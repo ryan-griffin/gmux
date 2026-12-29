@@ -79,9 +79,20 @@ if [ -n "$GHOSTTY_BASH_INJECT" ]; then
   builtin unset GHOSTTY_BASH_RCFILE
 fi
 
+# Gmux: older versions have no PS0 to report the start of a command.
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+  builtin return 0
+fi
+
 # Gmux: repeated manual sourcing and startup-file reentrancy are harmless.
-# Also keep an integration already installed by the user's startup files.
-if builtin declare -F __ghostty_precmd >/dev/null; then builtin return; fi
+# Also keep an integration already installed by the user's startup files, but
+# put its prompt hook back if they assigned PROMPT_COMMAND after sourcing it.
+if builtin declare -F __ghostty_precmd >/dev/null; then
+  if builtin declare -F __ghostty_install_prompt_hook >/dev/null; then
+    __ghostty_install_prompt_hook
+  fi
+  builtin return 0
+fi
 
 # Add Ghostty binary to PATH if the path feature is enabled
 if [[ "$GHOSTTY_SHELL_FEATURES" == *"path"* && -n "$GHOSTTY_BIN_DIR" ]]; then
@@ -224,66 +235,81 @@ function __ghostty_preexec() {
   _ghostty_executing=1
 }
 
-if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )); then
-  __ghostty_preexec_hook() {
-    builtin local cmd
-    cmd=$(LC_ALL=C HISTTIMEFORMAT='' builtin history 1)
-    cmd="${cmd#*[[:digit:]][* ] }"  # remove leading history number
-    # Gmux: lifecycle reporting must also work when history is disabled or
-    # this command was excluded from history. Command text is optional.
-    __ghostty_preexec "$cmd"
-  }
+__ghostty_preexec_hook() {
+  builtin local cmd
+  cmd=$(LC_ALL=C HISTTIMEFORMAT='' builtin history 1)
+  cmd="${cmd#*[[:digit:]][* ] }"  # remove leading history number
+  # Gmux: lifecycle reporting must also work when history is disabled or
+  # this command was excluded from history. Command text is optional.
+  __ghostty_preexec "$cmd"
+}
 
-  # Bash 5.1+ restores the command status for each PROMPT_COMMAND array entry.
-  # Scalar values need to save and restore it before existing commands run.
-  __ghostty_restore_status() {
-    builtin return "$1"
-  }
+__ghostty_hook() {
+  __ghostty_precmd "${1:-$?}"
 
-  __ghostty_hook() {
-    builtin local ret="${__ghostty_status:-$?}"
-    builtin unset __ghostty_status
-    __ghostty_precmd "$ret"
-
-    # Append preexec hook to PS0 if not already present.
-    # Use function substitution in 5.3+, otherwise command substitution.
-    if [[ "$PS0" != *"__ghostty_preexec_hook"* ]]; then
-      if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3) )); then
-        # shellcheck disable=SC2016
-        PS0+='${ __ghostty_preexec_hook; }'
-      else
-        # shellcheck disable=SC2016
-        PS0+='$(__ghostty_preexec_hook >/dev/tty)'
-      fi
-    fi
-  }
-
-  # Append our hook to PROMPT_COMMAND, preserving its existing type. Array
-  # entries receive their command's status directly, while scalar values
-  # need a leading status capture before existing commands run.
-  #
-  # The 2>/dev/null suppresses "command not found" in subshells that inherit
-  # PROMPT_COMMAND without the function definitions. This also silences any
-  # errors from inside our hooks, but those are all terminal escape sequences
-  # and non-actionable.
-  # shellcheck disable=SC2128,SC2178,SC2179
-  if [[ "${PROMPT_COMMAND[*]:-}" != *"__ghostty_hook 2>/dev/null"* ]]; then
-    if [[ -z "${PROMPT_COMMAND[*]}" ]]; then
-      if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
-        PROMPT_COMMAND=("__ghostty_hook 2>/dev/null")
-      else
-        PROMPT_COMMAND="__ghostty_hook 2>/dev/null"
-      fi
-    elif [[ $(builtin declare -p PROMPT_COMMAND 2>/dev/null) == "declare -a"* ]]; then
-      PROMPT_COMMAND+=("__ghostty_hook 2>/dev/null")
+  # Append preexec hook to PS0 if not already present.
+  # Use function substitution in 5.3+, otherwise command substitution.
+  if [[ "$PS0" != *"__ghostty_preexec_hook"* ]]; then
+    if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3) )); then
+      # shellcheck disable=SC2016
+      PS0+='${ __ghostty_preexec_hook; }'
     else
-      PROMPT_COMMAND='__ghostty_status=$?;if builtin declare -F __ghostty_restore_status >/dev/null;then __ghostty_restore_status "$__ghostty_status";else (exit "$__ghostty_status");fi;'"${PROMPT_COMMAND}"
-      [[ "${PROMPT_COMMAND}" =~ (\;[[:space:]]*|$'\n')$ ]] || PROMPT_COMMAND+=";"
-      PROMPT_COMMAND+="__ghostty_hook 2>/dev/null"
+      # shellcheck disable=SC2016
+      PS0+='$(__ghostty_preexec_hook >/dev/tty)'
     fi
   fi
-else
-  builtin source "$(dirname -- "${BASH_SOURCE[0]}")/bash-preexec.sh"
-  preexec_functions+=(__ghostty_preexec)
-  precmd_functions+=(__ghostty_precmd)
-fi
+}
+
+# Run our hook after the existing prompt commands, without changing the $? and
+# PIPESTATUS they see or joining our text to theirs. Expanding $? as an
+# argument of eval saves the status without running a command, which would
+# reset PIPESTATUS. PROMPT_COMMAND stays a string, since tools such as older
+# bash-preexec versions only handle its first array entry.
+#
+# An empty PROMPT_COMMAND becomes ":", so that startup files can still add to
+# it with "$PROMPT_COMMAND; ...".
+#
+# The 2>/dev/null suppresses "command not found" in subshells that inherit
+# PROMPT_COMMAND without the function definitions. This also silences any
+# errors from inside our hooks, but those are all terminal escape sequences
+# and non-actionable.
+# shellcheck disable=SC2128,SC2178,SC2179
+__ghostty_install_prompt_hook() {
+  builtin local command="${PROMPT_COMMAND-}" quote="'" escaped="'\\''"
+  builtin local start="eval '# Gmux" end=$'\n'"__ghostty_hook '\"\$?\"' 2>/dev/null'"
+  # Bash 5.1+ runs every array entry, and older versions only the first.
+  builtin local runs="$command" attributes=""
+  if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+    runs="${PROMPT_COMMAND[*]-}" attributes="${PROMPT_COMMAND@a}"
+  fi
+
+  if [[ "$command" == *"$start"*"$end"* && "$command" != *__bp_* ]]; then
+    # Unwrap ours, which may come from a parent shell, so that commands added
+    # around it are wrapped together with the original. bash-preexec keeps the
+    # status, and needs its own commands to stay outside.
+    builtin local before="${command%%"$start"*}" after="${command#*"$end"}"
+    command="${command#*"$start"}"
+    command="${command%%"$end"*}"
+    command="${command#*$'\n'}"
+    if [[ -z "$before" && "$command" == : && "$after" == *([[:blank:]])[$';\n']* ]]; then
+      command="${after#*[$';\n']}"  # our placeholder would reset the status
+    else
+      command="$before${command//"$escaped"/$quote}$after"
+    fi
+  elif [[ "$runs" == *"__ghostty_hook "* ]]; then
+    builtin return 0
+  elif [[ "$attributes" == *a* ]]; then
+    PROMPT_COMMAND+=("__ghostty_hook 2>/dev/null")  # gets the original status
+    builtin return 0
+  fi
+
+  command="${command:-:}"
+  command="${command//$quote/$escaped}"
+  # List the commands in the comment too. Tools such as direnv look for
+  # ";command;" to avoid adding theirs twice. bash-preexec turns ";:;" into a
+  # newline, which would end the comment, so leave out colons and its commands.
+  builtin local list=""
+  if [[ "$command" != *__bp_* ]]; then list=";${command//[$':\n']/;};"; fi
+  PROMPT_COMMAND="$start$list"$'\n'"$command$end"
+}
+__ghostty_install_prompt_hook
