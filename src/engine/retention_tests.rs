@@ -245,7 +245,7 @@ fn checkpoints_become_stale_only_when_their_history_is_discarded() {
 }
 
 #[test]
-fn checkpoint_staleness_follows_the_first_row_through_reflow() {
+fn checkpoint_staleness_follows_the_first_row_through_restore_and_reflow() {
     // Without scrollback, output evicts single rows. A narrower first line can
     // then lose only its beginning.
     let mut source = Engine::new().unwrap();
@@ -264,6 +264,20 @@ fn checkpoint_staleness_follows_the_first_row_through_reflow() {
         assert!(lines < 100);
     }
     assert!(engine.checkpoint_stale());
+
+    // The shell handoff evicts a row from a full primary screen.
+    for full_screen in [false, true] {
+        let mut source = Engine::new().unwrap();
+        source.write(format!("first{}", "\r\nline".repeat(23)).as_bytes());
+        if full_screen {
+            source.write(b"\x1b[?1049heditor");
+        }
+        let checkpoint = source.checkpoint(MAX_PANE_BYTES).unwrap();
+        let mut engine = Engine::restore(&checkpoint, limits(Some(0), None)).unwrap();
+        engine.prepare_shell((0, 0)).unwrap();
+        assert!(!engine.text().unwrap().contains("first"));
+        assert!(engine.checkpoint_stale(), "full screen {full_screen}");
+    }
 
     // Resizing alone keeps rows whose tracked cell is blank.
     for first in ["", "$", "$ ", "\u{754c}"] {
