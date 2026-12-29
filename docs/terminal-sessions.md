@@ -233,8 +233,10 @@ Ghostty source revision, pane ID, PTY and cell dimensions, and payload length.
 `GHOSTTY_PREFIX` must point to a build matching the pin in
 `scripts/bootstrap-ghostty.py`. Missing, incompatible, or damaged checkpoints
 log a warning and that pane opens with an empty terminal. Other panes still
-restore. Changes to the checkpoint format or Ghostty pin invalidate earlier
-checkpoints. Export text with `gmux read` before upgrading if you need to keep it.
+restore. A checkpoint that may become readable again is
+[kept for a later start](#unreadable-checkpoints). Changes to the checkpoint
+format or Ghostty pin invalidate earlier checkpoints. Export text with
+`gmux read` before upgrading if you need to keep it.
 
 Limits are 8 MiB per pane, 64 MiB per layout, and 128 panes. The decoder has a
 64 MiB allocation budget per pane and applies the current
@@ -257,6 +259,24 @@ keeps the checkpoint that pane was restored from, so the next start restores tha
 older history. The pane opens empty instead if it has since discarded any of that
 history, whether by clearing its scrollback, resetting, or reaching a
 [retention limit](scrollback.md). Checkpoints of closed panes are removed.
+
+### Unreadable checkpoints
+
+If a temporary problem such as a permission or I/O error prevents reading a
+checkpoint at startup, the pane opens empty and its checkpoint stays on disk. The
+first start that can read it restores it. Until then, each pane still has at most
+one saved checkpoint:
+
+- If no line was submitted in the pane, its checkpoint is left as it is.
+- Once a line was submitted, the next successful save replaces the checkpoint
+  with the pane's new contents. If that save fails, the earlier checkpoint stays.
+
+The checkpoint is discarded if the pane is closed or cleared, if its new output
+reaches a retention limit, or if either [retention limit](scrollback.md) is raised,
+because the earlier history cannot be pruned to the previous limit first. Lowering
+a limit also discards it while a full-screen program runs in the pane. New and
+refreshed checkpoints of other panes take the layout's 64 MiB budget first, so it is
+also discarded if it no longer fits.
 
 ## Frontend transport
 

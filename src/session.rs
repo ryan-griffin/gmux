@@ -230,6 +230,18 @@ impl TerminalSession {
         self.engine.checkpoint_stale()
     }
 
+    /// Treat a checkpoint that could not be read as history above this empty
+    /// terminal, so that it becomes stale once that history would be discarded.
+    pub(crate) fn track_unread_checkpoint(&mut self) {
+        self.engine.checkpoint_captured();
+        self.engine.checkpoint_saved();
+    }
+
+    /// Whether the terminal may hold more than its shell's startup output.
+    pub(crate) fn used(&self) -> bool {
+        self.shell.used()
+    }
+
     pub(crate) fn refresh_checkpoint(
         &mut self,
         limit: usize,

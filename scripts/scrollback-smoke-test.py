@@ -387,6 +387,68 @@ with AppFixture({"appearance": "dark"}, prefix="gmux-scrollback-") as fixture, (
             fixture.rpc("close", pane=cleared)
             stop(daemon)
 
+    for unreadable in ("directory", "files") if os.geteuid() else []:
+        with scenario(f"unreadable checkpoint {unreadable} at startup do not lose earlier history"):
+            cache = fixture.config / "scrollback"
+            daemon = start()
+            idle, used, cleared, large = panes = [fixture.rpc("new", directory=str(root))["pane"] for _ in range(4)]
+            fixture.rpc("scrollback", max_bytes="unlimited")
+            for target in panes:
+                ready(target)
+                send(target, "echo UNREAD_$((40 + 2))")
+                wait_for(lambda: "UNREAD_42" in fixture.rpc("read", pane=target)["text"])
+            stop(daemon)
+            references = json.loads(session_path.read_text())["scrollback"]
+            blocked = [cache] if unreadable == "directory" else [cache / references[str(target)] for target in panes]
+            modes = [path.stat().st_mode & 0o777 for path in blocked]
+            for path in blocked:
+                path.chmod(0)
+            try:
+                daemon = start()
+                for target in panes:
+                    ready(target)
+                    assert "UNREAD_42" not in history(target)
+                # Opening a window resizes the pane, which is not new history.
+                probe = History(fixture, idle)
+                probe.send("resize", cols=60, rows=12, cw=120_000_000, ch=400_000_000, width=480, height=240)
+                probe.packet(lambda header: header["frame"] is not None and header["frame"]["cols"] == 60)
+                probe.close()
+                send(used, "echo INTERIM_$((40 + 2))")
+                wait_for(lambda: "INTERIM_42" in fixture.rpc("read", pane=used)["text"])
+                send(cleared, r"printf '\033[H\033[2J\033[3JCLEARED\n'")
+                wait_for(lambda: "CLEARED" in fixture.rpc("read", pane=cleared)["text"])
+                if unreadable == "files":
+                    # Too large for a checkpoint, so nothing replaces the earlier one.
+                    send(large, "seq 1500000; echo LARGE_$((40 + 2))")
+                    wait_for(lambda: "LARGE_42" in fixture.rpc("read", pane=large)["text"], timeout=30)
+                tab = next(tab["id"] for tab in fixture.rpc("list")["tabs"])
+                fixture.rpc("rename", tab=tab, name=f"Unreadable {unreadable}")
+                saved = json.loads(session_path.read_text())["scrollback"]
+                assert all(saved[str(target)] == references[str(target)] for target in panes), saved
+                result = fixture.rpc("stop")
+                reason = "Permission denied" if unreadable == "directory" else "exceeds checkpoint byte budget"
+                assert result["ok"] and reason in result.get("warning", ""), result
+                assert daemon.wait(timeout=8) == 0
+            finally:
+                for path, mode in zip(blocked, modes):
+                    if path.exists():
+                        path.chmod(mode)
+            daemon = start()
+            for target in panes:
+                ready(target)
+            assert "UNREAD_42" in history(idle) and "UNREAD_42" in history(large)
+            # A checkpoint saved after the pane was used replaces the earlier one.
+            text = history(used)
+            replaced = unreadable == "files"
+            assert ("INTERIM_42" in text, "UNREAD_42" in text) == (replaced, not replaced), text
+            assert "UNREAD_42" not in history(cleared), "Erased output returned"
+            wait_for(lambda: {path.name for path in cache.iterdir()}
+                     == set(json.loads(session_path.read_text())["scrollback"].values()))
+            for target in panes:
+                fixture.rpc("close", pane=target)
+            fixture.rpc("scrollback", max_bytes="default")
+            stop(daemon)
+
     with scenario("snapshot directory failure still saves the layout and quits"):
         cache = fixture.config / "scrollback"
         # The prior Stop left one referenced snapshot; replace the cache with

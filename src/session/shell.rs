@@ -17,6 +17,7 @@ pub(super) struct ShellTracker {
     executable: Option<Executable>,
     replaced: bool,
     submission: Cell<Submission>,
+    used: Cell<bool>,
     command_owner: Option<Executable>,
 }
 
@@ -27,8 +28,14 @@ impl ShellTracker {
             executable,
             replaced: false,
             submission: Cell::new(executable.map_or(Submission::None, Submission::Pending)),
+            used: Cell::new(false),
             command_owner: None,
         }
+    }
+
+    /// Whether any input line was submitted, by a user or through the API.
+    pub(super) fn used(&self) -> bool {
+        self.used.get()
     }
 
     pub(super) fn replaced(&self) -> bool {
@@ -40,6 +47,7 @@ impl ShellTracker {
         if !enter && boundary.is_none() {
             return;
         }
+        self.used.set(true);
         // Only a single submission at a marked prompt has an unambiguous owner.
         let single = boundary.is_none_or(|i| !enter && i + 1 == bytes.len());
         let owner = if single && matches!(self.submission.get(), Submission::Prompt) {

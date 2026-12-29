@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Check daemon retention controls and optionally measure pruning, memory, and latency."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
+import os
 import platform
 from pathlib import Path
 import socket
@@ -120,7 +122,74 @@ done
         retained_screen()
 
 
+def unreadable_checkpoint(binary):
+    with AppFixture(prefix="gmux-retention-unread-", shell_script="#!/bin/sh\necho READY\nexec cat\n") as fixture:
+        def start():
+            daemon = fixture.start(binary, "serve")
+            wait_for(lambda: fixture.rpc("status")["pid"] == daemon.pid)
+            return daemon
+
+        def history(pane):
+            return fixture.rpc("read", pane=pane, start=0)["text"]
+
+        def references():
+            return set(json.loads(layout.read_text())["scrollback"])
+
+        def update(**limits):
+            result = fixture.rpc("scrollback", **limits)
+            assert result["saved"] and result["applied"], result
+
+        daemon = start()
+        unread, other, *closing = panes = [fixture.rpc("new")["pane"] for _ in range(4)]
+        for pane in panes:
+            wait_for(lambda: "READY" in history(pane))
+            fixture.rpc("send", pane=pane, text="OLD_HISTORY", enter=True)
+            wait_for(lambda: "OLD_HISTORY" in history(pane))
+        fixture.rpc("stop")
+        assert daemon.wait(timeout=10) == 0
+        layout = fixture.config / "execution.json"
+        snapshot = fixture.config / "scrollback" / json.loads(layout.read_text())["scrollback"][str(unread)]
+        snapshot.chmod(0)
+
+        def raise_while_closing(pane):
+            # Queue a layout save behind the settings update.
+            with (fixture.config / ".daemon-settings.json.lock").open("a") as lock, ThreadPoolExecutor() as pool:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                pending = pool.submit(fixture.rpc, "scrollback", max_lines="default", check=False)
+                wait_for(lambda: any("lock" in path.read_text() for path in
+                                     Path(f"/proc/{daemon.pid}/task").glob("*/wchan")))
+                fixture.rpc("send", pane=pane, text="\x04")
+                wait_for(lambda: len(fixture.rpc("list")["tabs"]) < len(json.loads(layout.read_text())["tabs"]))
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                result = pending.result(timeout=8)
+            wait_for(lambda: len(fixture.rpc("list")["tabs"]) == len(json.loads(layout.read_text())["tabs"]))
+            return result
+
+        daemon = start()
+        assert "OLD_HISTORY" not in history(unread) and "OLD_HISTORY" in history(other)
+        update(max_lines=300)
+        assert references() == set(map(str, panes))
+        # A rejected update keeps the checkpoint, and the next one discards it.
+        settings = fixture.config / "daemon-settings.json"
+        saved = settings.read_bytes()
+        settings.write_text("{broken")
+        assert not raise_while_closing(closing[0])["saved"]
+        settings.write_bytes(saved)
+        assert references() == {str(unread), str(other), str(closing[1])} and snapshot.exists()
+        assert raise_while_closing(closing[1])["saved"]
+        assert references() == {str(other)} and not snapshot.exists()
+        daemon.kill()
+        daemon.wait(timeout=10)
+        start()
+        wait_for(lambda: "READY" in history(unread))
+        assert "OLD_HISTORY" not in history(unread) and "OLD_HISTORY" in history(other)
+
+
 def correctness(binary, report):
+    # Root ignores the permissions that make the checkpoint unreadable.
+    if os.geteuid():
+        with scenario("raising a limit discards a checkpoint that could not be read"):
+            unreadable_checkpoint(binary)
     with scenario("byte zero persists the current screen despite an unrelated oversized checkpoint"):
         crash_recovery(binary, later_output=False)
     with scenario("later eviction survives a failed reset with a missing layout, retry and crash"):
