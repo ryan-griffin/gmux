@@ -967,7 +967,8 @@ impl Terminal {
                     let key = if vertical < 0 { "Up" } else { "Down" };
                     for _ in 0..vertical.unsigned_abs() {
                         for action in [KeyAction::Press, KeyAction::Release] {
-                            t.key_input(key, KeyLayout::default(), 0, action, "");
+                            // This is for the pane under the pointer, not typing to hold.
+                            t.encode_key(key, KeyLayout::default(), 0, action, "");
                         }
                     }
                 }

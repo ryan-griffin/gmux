@@ -197,6 +197,13 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-held-", env={"GT
         time.sleep(.3)
         type_text("thing\nnext\n")
         main.expect("back\nnext\n", "The program received part of a line")
+        shortcut("w")
+        wait_for(lambda: not focused(main.pane))
+        time.sleep(.6)
+        type_text("open dialog")  # Space activates Cancel
+        wait_for(lambda: focused(main.pane))
+        type_text(" more\nlast\n")
+        main.expect("back\nnext\nlast\n", "The program received the rest of a line typed in the confirmation")
 
     with scenario("input typed while a pane closes reaches the pane that takes over once, in order"):
         for confirm in (False, True):

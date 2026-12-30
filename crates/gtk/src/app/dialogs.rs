@@ -27,15 +27,13 @@ struct EarlyInput {
     move_focus: Option<gtk::DirectionType>,
     /// Enter and Tab end the input: later keys would act on the outcome or another widget.
     ended: bool,
-    /// Keys were dropped after that. Holds whether they were an unfinished line.
-    dropped: Rc<Cell<Option<bool>>>,
 }
 impl EarlyInput {
     /// Record a key. Returns false for one that does not act on the dialog.
     fn press(&mut self, key: gdk::Key, shift: bool, is_button: bool) -> bool {
         let enter = matches!(key, gdk::Key::Return | gdk::Key::KP_Enter);
         match key {
-            _ if self.ended => self.dropped.set(Some(!enter)),
+            _ if self.ended => {}
             gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
                 self.move_focus = Some(if shift {
                     gtk::DirectionType::TabBackward
@@ -71,25 +69,24 @@ pub(super) fn present(
     parent: &impl IsA<gtk::Widget>,
     focus: &impl IsA<gtk::Widget>,
 ) {
-    present_with(dialog, parent, focus, &[], Default::default());
+    present_with(dialog, parent, focus, &[], |_| {});
 }
 
-/// Present a dialog as [`present`] does, for a user who has already typed `held`.
+/// Present a dialog as [`present`] does, for a user who has already typed `held`. Calls
+/// `typed` for each key kept for the dialog.
 fn present_with(
     dialog: &impl IsA<adw::Dialog>,
     parent: &impl IsA<gtk::Widget>,
     focus: &impl IsA<gtk::Widget>,
     held: &[HeldKey],
-    dropped: Rc<Cell<Option<bool>>>,
+    typed: impl Fn(gdk::Key) + 'static,
 ) {
     let dialog = dialog.as_ref();
     let is_button = focus.is::<gtk::Button>();
-    let mut input = EarlyInput {
-        dropped,
-        ..Default::default()
-    };
+    let mut input = EarlyInput::default();
     let mut dismissed = false;
     for (key, shift) in held.iter().filter_map(HeldKey::plain) {
+        typed(key);
         if key == gdk::Key::Escape && !shift && !input.ended {
             dismissed = true;
             input.ended = true;
@@ -110,6 +107,7 @@ fn present_with(
         ) {
             return glib::Propagation::Proceed;
         }
+        typed(key);
         let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
         if key == gdk::Key::Escape && !shift {
             if let Some(dialog) = opening.upgrade() {
@@ -280,9 +278,7 @@ impl Ui {
     ) {
         if let Ok(false) = closed {
             let dialog = closing.dialog();
-            let dropped = Rc::new(Cell::new(None));
             let weak = Rc::downgrade(self);
-            let unanswered = dropped.clone();
             dialog.connect_response(None, move |_, response| {
                 let Some(ui) = weak.upgrade() else { return };
                 if response == "confirm" {
@@ -291,18 +287,29 @@ impl Ui {
                     });
                 } else {
                     ui.finish_action(action, None);
-                    if let Some(unfinished) = unanswered.get() {
-                        ui.discard_line(unfinished);
-                    }
                 }
             });
+            let weak = Rc::downgrade(self);
+            let typed = move |key| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.typed_in_confirmation(key);
+                }
+            };
+            let keys = gtk::EventControllerKey::new();
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let received = typed.clone();
+            keys.connect_key_pressed(move |_, key, _, _| {
+                received(key);
+                glib::Propagation::Proceed
+            });
+            dialog.add_controller(keys);
             let cancel = dialog.default_widget().unwrap();
             return present_with(
                 &dialog,
                 &self.window,
                 &cancel,
                 &self.take_held(action),
-                dropped,
+                typed,
             );
         }
         self.finish_action(action, closed.is_ok().then_some(None));
