@@ -63,7 +63,9 @@ combining mark joins a cell that was already displayed. The [default-color
 patch](../scripts/patches/ghostty-default-colors-dirty.patch) redraws every row
 when the default colors or reverse video change. The [column-mode
 patch](../scripts/patches/ghostty-column-mode.patch) keeps the pane's width when
-a program sets DECCOLM, since the size owner controls the grid. An external
+a program sets DECCOLM, since the size owner controls the grid. The [erase-above
+patch](../scripts/patches/ghostty-erase-above.patch) lets Clear Screen keep the rows
+that hold unfinished input. An external
 `GHOSTTY_PREFIX` must provide this exact revision with the integration patches.
 Ghostty implementation types stay inside the C bridge; Rust and frontend clients
 use Gmux's declarations.

@@ -127,7 +127,10 @@ the split shortcuts work, and they reveal the new pane. Close Pane also does not
 while the sidebar has focus and its search or filter hides the active tab.
 
 Clear Screen erases the primary screen and scrollback for all views of a pane,
-clears selections, and restarts each view's Find query. It waits for a complete
+clears selections, and restarts each view's Find query. The shell prompt and
+everything typed at it stay visible, moved to the top. While a command runs, or in a
+shell without prompt markers, only the cursor's line and any rows below it stay, so
+earlier lines of multiline input are hidden there. It waits for a complete
 terminal sequence and rejects the alternate screen used by full-screen apps. Use
 Automatic Tab Name restores the active pane's automatic title.
 

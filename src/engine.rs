@@ -1962,6 +1962,7 @@ mod tests {
         assert!(engine.text().unwrap().contains("responsive"));
         engine.resize(60, 5, 0, 0).unwrap();
         finish_compression(&mut engine);
+        engine.write(b"\r\n");
         engine.clear_screen().unwrap();
         finish_compression(&mut engine);
         assert_eq!(engine.text().unwrap(), "");
@@ -2134,17 +2135,21 @@ mod tests {
 
     #[test]
     fn clear_screen_waits_for_partial_vt_and_utf8_before_erasing() {
-        for (prefix, suffix) in [
-            (b"\x1b]2;Partial title".as_slice(), b"\x07NEW".as_slice()),
-            (b"\x1b[38;2;1;2;".as_slice(), b"3mNEW".as_slice()),
-            (b"\xf0\x9f".as_slice(), b"\xa6\x80NEW".as_slice()),
+        for (prefix, suffix, expected) in [
+            (
+                b"\x1b]2;Partial title".as_slice(),
+                b"\x07NEW".as_slice(),
+                "NEW",
+            ),
+            (b"\x1b[38;2;1;2;".as_slice(), b"3mNEW".as_slice(), "NEW"),
+            (b"\xf0\x9f".as_slice(), b"\xa6\x80NEW".as_slice(), "🦀NEW"),
         ] {
             let mut engine = Engine::new().unwrap();
             engine.write(b"OLD\r\n");
             engine.write(prefix);
             engine.clear_screen().unwrap();
             engine.write(suffix);
-            assert_eq!(engine.text().unwrap(), "NEW");
+            assert_eq!(engine.text().unwrap(), expected);
             assert_eq!(engine.take_events().0, b"");
         }
     }
@@ -2152,7 +2157,7 @@ mod tests {
     #[test]
     fn feed_marks_a_deferred_clear_when_only_the_osc_terminator_arrives() {
         let mut engine = Engine::new().unwrap();
-        engine.write(b"visible\x1b]9;4;1;50");
+        engine.write(b"visible\r\n\x1b]9;4;1;50");
         engine.clear_screen().unwrap();
         engine.write(b"\x1b");
         assert_eq!(engine.feed(b"\\"), (true, 1));
@@ -2175,7 +2180,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        engine.write(b"\x1b[?2026hHELD");
+        engine.write(b"\x1b[?2026hHELD\r\n");
         engine.clear_screen().unwrap();
         assert!(!engine.mode(2026));
         for view in [&mut first, &mut second] {
@@ -3358,6 +3363,7 @@ mod tests {
         engine.select((2, 1), (2, 1), SelectionMode::Line).unwrap();
         assert_eq!(engine.selection(), Some(Selection::linear(0, 23)));
         assert_eq!(engine.copy().unwrap(), "  wrapped_word end");
+        engine.write(b"\r\n");
         engine.clear_screen().unwrap();
         engine.write(b"                      ");
         engine.select((2, 1), (2, 1), SelectionMode::Line).unwrap();

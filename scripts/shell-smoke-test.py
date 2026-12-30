@@ -195,6 +195,29 @@ def shell_fixture(shell, array=False, no_history=False, relative_resources=False
                 assert output == "BUILTIN_VISIBLE", (output, meta(), client.text())
                 f.rpc("send", pane=pane, text="answer", enter=True)
                 expect_exit(0)
+            with scenario(f"{shell} Clear Screen keeps unfinished input visible and out of the next output"):
+                read = lambda: f.rpc("read", pane=pane)["text"].rstrip()
+                def clear():
+                    client.send("clear-screen")
+                    client.until(lambda h: h.get("frame") and "GMUX-PROMPT>" in client.text().splitlines()[0]
+                                 and h["frame"]["scrollback"]["total"] == h["frame"]["rows"])
+                clear()
+                assert read().split() in (["GMUX-PROMPT>"], ["GMUX-PROMPT>", "right"]), read()
+                f.rpc("send", pane=pane, text="echo control; (exit 24)", enter=True)
+                expect_exit(24)
+                assert f.rpc("command-output", pane=pane)["text"] == "control"
+                f.rpc("send", pane=pane, text="touch marker; echo 'one\ntwo'; ")
+                wait_for(lambda: "two';" in read())
+                clear()
+                f.rpc("send", pane=pane, text="(exit 25)")
+                wait_for(lambda: "(exit 25)" in read())
+                lines = read().splitlines()
+                assert lines[0].startswith("GMUX-PROMPT> touch marker; echo 'one"), lines
+                assert not (home / "marker").exists()
+                f.rpc("send", pane=pane, text="", enter=True)
+                expect_exit(25)
+                assert (home / "marker").exists()
+                assert f.rpc("command-output", pane=pane)["text"] == "one\ntwo"
             with scenario(f"{shell} reconnect retains command status, restart starts a fresh shell"):
                 client.close()
                 client = Client(f, pane)

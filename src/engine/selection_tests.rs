@@ -37,6 +37,7 @@ fn rectangles_copy_physical_rows_blanks_and_complete_graphemes_in_every_directio
     assert_eq!(engine.selection().unwrap().shape, Shape::Linear);
     assert_eq!(engine.copy().unwrap(), "01界e\u{301}XYZ\nabc");
 
+    engine.write(b"\r\n");
     engine.clear_screen().unwrap();
     engine.resize(8, 4, 8, 16).unwrap();
     engine.write("1234567界Z".as_bytes());
@@ -74,6 +75,7 @@ fn rectangle_wraps_reflow_mutation_and_screen_changes_use_the_displayed_bounds()
     assert_eq!(engine.copy().unwrap(), "");
     engine.write(b"\x1b[?1049l");
     assert_eq!(engine.copy().unwrap(), "XYZ\nefg\nABC\nEFG");
+    engine.write(b"\x1b[6H");
     engine.clear_screen().unwrap();
     assert_eq!(engine.selection(), None);
     assert_eq!(engine.copy().unwrap(), "");

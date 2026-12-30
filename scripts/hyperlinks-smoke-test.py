@@ -83,6 +83,7 @@ while True:
             second = Client(fixture, pane)
             second.until(lambda h: target(second) == "test:hidden")
         with scenario("clear removes targets in every client"):
+            emit(b'\x1b[99H')
             first.send("clear-screen")
             for client in (first, second):
                 client.until(lambda h: h.get("frame") and not client.links["spans"])
