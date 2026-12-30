@@ -221,7 +221,8 @@ fn main() -> anyhow::Result<()> {
     }
     // IDs inherited from a shell belong to this computer, independently of
     // the active window's default connection.
-    if cli.connection.is_none() && source == Some(ValueSource::EnvVariable) {
+    let inherited = cli.connection.is_none() && source == Some(ValueSource::EnvVariable);
+    if inherited {
         cli.connection = Some("local".into());
     }
     if let Some(command) = cli.command {
@@ -307,7 +308,10 @@ fn main() -> anyhow::Result<()> {
             })?,
             Command::Rpc { request } => gmux_protocol::json::parse(request.as_bytes())?,
         };
-        let response = if let Some(connection) = cli.connection {
+        let response = if inherited && matches!(request["method"].as_str(), Some("read" | "links"))
+        {
+            crate::client::ipc::inspect_local(request)?
+        } else if let Some(connection) = cli.connection {
             anyhow::ensure!(
                 request.get("connection").is_none(),
                 "Select a connection with either --connection or the connection field, not both"

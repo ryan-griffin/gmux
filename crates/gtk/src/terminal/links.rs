@@ -71,8 +71,10 @@ impl Terminal {
     }
 
     pub(crate) fn links(&self) -> serde_json::Value {
-        let displayed = self.displayed_links.borrow();
-        serde_json::json!({"frame":displayed.frame,"hyperlinks":displayed.links})
+        // The painted links go stale while the window is minimized.
+        let session = self.session.borrow();
+        let screen = session.snapshot();
+        serde_json::json!({"frame":screen.frame,"hyperlinks":screen.hyperlinks})
     }
 
     pub(super) fn refresh_link_hover(&self) {

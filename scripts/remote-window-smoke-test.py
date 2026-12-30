@@ -313,6 +313,19 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
     assert not (receiver.config / "execution.json").exists()
     assert not (receiver.config / "daemon.log").exists()
     assert (receiver.config / "clients/gtk/state.json").exists()
+    with scenario("inherited pane IDs reach a local daemon that no window shows"):
+        receiver.start(daemon, "serve", stdout=log, stderr=log)
+        wait_for(lambda: receiver.rpc("status"))
+        unseen = receiver.rpc("new")["pane"]
+        inherited = dict(receiver.env, GMUX_PANE=str(unseen))
+        for running in (False, True):
+            if running:
+                receiver.start(standalone, stdout=log, stderr=log)
+                wait_for(lambda: receiver.rpc("renderer-info", check=False).get("gtk"))
+                assert receiver.rpc("list")["tabs"] == []
+            assert command(receiver, "links", env=inherited)["hyperlinks"]["targets"] == []
+            subprocess.run([str(cli), "read"], env=inherited, check=True, stdout=subprocess.DEVNULL, timeout=10)
+        assert "does not exist" in command(receiver, "links", env=dict(inherited, GMUX_PANE="999"), check=False)
 
 
 with scenario("the saved tab restores when its connection arrives after a startup fallback"), \
@@ -481,6 +494,50 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         assert launcher.wait(timeout=8) == 0
         assert view()["daemon"] == identities[0]
 
+    with scenario("read and links use the displayed viewport for inherited and explicit pane IDs"):
+        shown = a.rpc("new", connection="local", name="Links")
+        inherited = dict(a.env, GMUX_PANE=str(shown["pane"]))
+
+        def inspect(*selector, env=a.env):
+            text = subprocess.run([str(cli), "read", *selector], env=env, check=True, text=True,
+                                  capture_output=True, timeout=10).stdout
+            return text.split(), command(a, "links", *selector, env=env)["hyperlinks"]["targets"]
+
+        def link(name):
+            return rf"\033]8;;https://example.com/{name}\007LINK_{name}\033]8;;\007\n"
+
+        def shows(name):
+            text, targets = inspect(env=inherited)
+            return f"LINK_{name}" in text and targets == [f"https://example.com/{name}"]
+
+        output = f"printf '\\033]133;A\\007{link('EARLIER')}'; seq 200; printf '{link('LATEST')}'"
+        a.rpc("send", pane=shown["pane"], text=output, enter=True)
+        wait_for(lambda: shows("LATEST"))
+        a.rpc("action", name="previous-prompt")
+        for connection in ("server", "local"):
+            # The inherited ID means this computer even when the window defaults to a remote.
+            launcher = a.start(cli, "--connection", connection, stdout=log, stderr=log)
+            assert launcher.wait(timeout=8) == 0
+            wait_for(lambda: shows("EARLIER"), message=f"An inherited ID missed the view with default {connection}")
+        assert inspect("--pane", str(shown["pane"])) == inspect(env=inherited)
+        styled = subprocess.run([str(cli), "read", "--ansi"], env=inherited, check=True, text=True,
+                                capture_output=True, timeout=10).stdout
+        assert "LINK_EARLIER" in styled and "LINK_LATEST" not in styled
+        for method in ("read", "links"):
+            displayed = a.rpc(method, pane=shown["pane"])
+            assert a.rpc(method, pane=shown["pane"], connection="local") == displayed
+            assert a.rpc(method, connection="local") == displayed
+            error = a.rpc(method, connection="server", check=False)["error"]
+            assert "Specify a pane on the selected connection" in error, error
+        # A pane in a hidden tab has no viewport, so both report the daemon's current view.
+        a.rpc("focus", connection="server", pane=own[1]["pane"])
+        a.rpc("send", pane=shown["pane"], text=f"printf '\\033[2J\\033[H{link('HIDDEN')}'", enter=True)
+        wait_for(lambda: shows("HIDDEN"))
+        text, targets = inspect("--pane", str(shown["pane"]))
+        assert "LINK_HIDDEN" in text and targets == ["https://example.com/HIDDEN"], (text, targets)
+        a.rpc("close-tab", tab=shown["tab"])
+        wait_for(lambda: len(view()["tabs"]) == 3)
+
     with scenario("explicit local selectors reject implicit targets on an active remote tab"):
         assert view()["daemon"] == identities[0]
         a.rpc("focus", connection="server", pane=own[1]["pane"])
@@ -646,7 +703,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         before = [f.rpc("_state", client=False)["execution"] for f in (a, b, c)]
         for method, params in [
             ("split", {}), ("close", {}), ("move", {"workspace": None}),
-            ("read", {"pane": own[1]["pane"]}),
+            ("metadata", {"pane": own[1]["pane"]}),
             ("send", {"pane": own[1]["pane"], "text": "DO_NOT_SEND"}),
             ("workspace-add", {"name": "Do not create"}),
         ]:

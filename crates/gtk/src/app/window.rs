@@ -1125,8 +1125,9 @@ impl Ui {
             return;
         }
         if let Request::Public(PublicRequest::Pane(body)) = request {
+            let connection = connection.as_deref();
             let resolved = body
-                .map_ids(&mut |id| ui.sessions.borrow().external_pane(None, id))
+                .map_ids(&mut |id| ui.sessions.borrow().external_pane(connection, id))
                 .and_then(|mut body| {
                     let target = match &mut body {
                         PaneRequest::Metadata { pane }
@@ -1137,6 +1138,14 @@ impl Ui {
                         | PaneRequest::Notify { pane, .. } => pane,
                     };
                     let pane = ui.pane(*target)?;
+                    if target.is_none()
+                        && let Some(name) = connection
+                    {
+                        anyhow::ensure!(
+                            ui.sessions.borrow().connection_id(name)? == pane.id.daemon,
+                            "Specify a pane on the selected connection"
+                        );
+                    }
                     *target = Some(pane.id);
                     Ok((body, pane))
                 });
@@ -1147,7 +1156,9 @@ impl Ui {
                     return;
                 }
             };
-            if let PaneRequest::Links { .. } = body {
+            // The daemon has the current view of a pane that this window does not show.
+            let visible = ui.sessions.borrow().is_visible(pane.id);
+            if visible && matches!(body, PaneRequest::Links { .. }) {
                 if !state.begin() {
                     return;
                 }
@@ -1159,7 +1170,7 @@ impl Ui {
             } = &mut body
                 && start.is_none()
                 && end.is_none()
-                && ui.sessions.borrow().is_visible(pane.id)
+                && visible
             {
                 if !*ansi {
                     if !state.begin() {
