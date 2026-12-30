@@ -152,6 +152,8 @@ pub(crate) struct TerminalSession {
     pty: Option<Pty>,
     pid: Option<u32>,
     shell: ShellTracker,
+    /// Whether the shell had background or suspended jobs at the last refresh.
+    jobs: bool,
     directory: PathBuf,
     geometry: TerminalGeometry,
     exited: bool,
@@ -568,6 +570,7 @@ impl TerminalSession {
             }),
             pid: None,
             shell: ShellTracker::new(None),
+            jobs: false,
             directory,
             geometry: TerminalGeometry {
                 pty: size,
@@ -648,7 +651,7 @@ impl TerminalSession {
             }
         }
         if !reply {
-            self.shell.record_input(self.pid, bytes, enter);
+            self.shell.record_input(bytes, enter);
         }
         Ok(())
     }
@@ -953,7 +956,11 @@ impl TerminalSession {
         {
             update.errors.push(error.to_string());
         }
-        self.shell.handle_events(self.pid, &mut self.engine);
+        if self.engine.take_prompt()
+            && let Some(pid) = self.pid
+        {
+            self.shell.prompt(pid);
+        }
         if self.engine.take_directory_update() {
             let previous = self.directory.clone();
             self.refresh_directory();
@@ -1016,7 +1023,7 @@ impl TerminalSession {
         if self.exited {
             return;
         }
-        self.shell.refresh(self.pid, &mut self.engine);
+        self.refresh_shell();
         if let Some(directory) = self.foreground_pid().and_then(process_directory) {
             self.directory = directory;
         } else {
@@ -1033,19 +1040,57 @@ impl TerminalSession {
 
     pub(crate) fn busy_for_close(&mut self) -> bool {
         if !self.exited {
-            self.shell.refresh(self.pid, &mut self.engine);
+            self.refresh_shell();
         }
         self.busy()
     }
 
+    /// Whether closing the pane would interrupt something, as of the last refresh.
     pub(crate) fn busy(&self) -> bool {
         !self.exited
             && (self.shell.replaced()
+                || self.jobs
                 || self.engine.semantic_busy()
                 || self
                     .foreground_pid()
                     .zip(self.pid)
                     .is_some_and(|(fg, pid)| fg != pid))
+    }
+
+    fn refresh_shell(&mut self) {
+        let Some(pid) = self.pid else { return };
+        self.shell.observe(pid);
+        let foreground = self.foreground_pid() == Some(pid);
+        if self.shell.replaced()
+            && foreground
+            && shell::shows_prompt(pid, self.line_editing())
+            // The previous shell's last markers can still wait to be read. Check this
+            // after the prompt, which follows them.
+            && self.output_read()
+            && self.shell.accept()
+        {
+            self.engine.clear_running_command();
+        }
+        // A foreground command makes the pane busy without its jobs.
+        self.jobs = foreground && shell::has_jobs(pid);
+    }
+
+    fn line_editing(&self) -> bool {
+        self.pty_local_flags()
+            .is_some_and(|flags| flags & libc::ICANON == 0)
+    }
+
+    /// Whether the engine has seen everything written to the terminal so far.
+    fn output_read(&self) -> bool {
+        let Some(pty) = &self.pty else { return true };
+        let mut ready = libc::pollfd {
+            fd: pty.master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        self.output_tail.is_empty()
+            && self.kitty_media.is_none()
+            && unsafe { libc::poll(&mut ready, 1, 0) } == 0
     }
 
     pub(crate) fn command_state(&self) -> gmux_protocol::shell::CommandState {
