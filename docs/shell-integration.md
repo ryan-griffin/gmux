@@ -12,6 +12,12 @@ Existing `PROMPT_COMMAND` hooks run before Gmux's and see the original `$?` and
 `PIPESTATUS`. Gmux wraps a string value together with its own hook, and adds a
 separate entry to an array.
 
+Text that these hooks print is not part of the preceding command's output. To
+report the end of a command before they run, Gmux forks a subshell for each prompt
+with a string value, which takes about 1 ms. An array in Bash 5.1 or later, and
+bash-preexec's `precmd_functions`, get a first entry instead, without a fork. Text
+from a hook that is added in front of Gmux's afterwards is still included.
+
 Gmux writes its markers to the terminal, so they stay out of files that `exec`
 redirects standard output to. Bash writes the prompt itself to standard error,
 so redirecting that also redirects the markers inside the prompt and the one
@@ -20,6 +26,15 @@ that reports a command starting.
 Command tracking works with and without the `promptvars` option. While it is
 off, and always before Bash 5.3, `PS1` and `PS2` keep Gmux's markers when a
 command runs, and a new value assigned later is not marked.
+
+## Zsh prompt hooks
+
+Gmux also leaves text printed by `precmd` hooks out of the preceding command's
+output, together with Zsh's mark for a missing final newline. While a command
+runs, `PROMPT_EOL_MARK` holds an extra marker that Zsh prints before it runs any
+hook. This needs the `prompt_sp` and `prompt_cr` options, which are set by
+default, and a `PROMPT_EOL_MARK` that is not read-only. Otherwise the text is
+included.
 
 ## Cursor style
 
@@ -39,7 +54,8 @@ Use Ctrl+Shift+Up and Ctrl+Shift+Down to go to the previous and next prompt.
 The Terminal Actions menu and command palette also offer these actions, plus
 Select Last Command Output and Copy Last Command Output. Right-click an output
 cell to select or copy the command output containing that cell. Output selection
-excludes the prompt and input and copies wrapped text as logical lines.
+excludes the prompt, input, and text printed after the shell reports the end of
+the command. It copies wrapped text as logical lines.
 
 Navigation and selection belong to the requesting window. They do not move
 another window's viewport. Command state belongs to the shared terminal session

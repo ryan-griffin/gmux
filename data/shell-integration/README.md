@@ -14,10 +14,13 @@ without reading Bash history, so they also work when it is disabled. Its prompt
 hook leaves existing `PROMPT_COMMAND` hooks and the statuses they see unchanged,
 and is restored if startup files replace `PROMPT_COMMAND`. Its markers go to the
 terminal even when stdout is redirected, and command tracking does not depend on
-the `promptvars` option. It requires Bash 4.4,
+the `promptvars` option. It reports the end of a command before existing prompt
+hooks run. It requires Bash 4.4,
 so Ghostty's bundled bash-preexec for older versions is left out.
 The Zsh integration omits idle command-end markers when its preexec hook did
 not run. Empty input and prompt redraws then preserve the last reported status.
+It reports the end of a command through `PROMPT_EOL_MARK`, before Zsh prints that
+mark or runs `precmd` hooks.
 It requires Zsh 5.4, the first version that can autoload a function by absolute
 path. The startup loader and the integration script both check for it and
 silently do nothing in older versions.

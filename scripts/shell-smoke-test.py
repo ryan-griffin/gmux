@@ -406,6 +406,68 @@ def bash_prompt_hooks():
 
 bash_prompt_hooks()
 
+
+def prompt_text_is_not_output(shell, name, startup, eol_mark=""):
+    """Only the command's own text is exported, while hooks run and see its status."""
+    executable = shutil.which(shell)
+    assert executable, f"Install {shell} to run the shell integration suite"
+    with scenario(f"{shell} command output excludes prompt text: {name}"), AppFixture(prefix=f"gmux-{shell}-text-") as f:
+        f.env.update(SHELL=executable, ZDOTDIR=str(f.home), GMUX_RESOURCES_DIR=str(root / "data"))
+        rc = ".bash_profile" if shell == "bash" else ".zshrc"
+        (f.home / rc).write_text(f"unset PROMPT_COMMAND\n{startup}\nPS1='GMUX-PROMPT> '\n")
+        f.start_server(binary, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        pane = f.rpc("new", directory=str(f.home))["pane"]
+        client = Client(f, pane)
+        try:
+            state = lambda: f.rpc("metadata", pane=pane)["meta"]["command"]
+            wait_for(lambda: state()["phase"] == "input")
+
+            def output():
+                result = subprocess.run([str(binary), "command-output", "--pane", str(pane)],
+                                        env=f.env, capture_output=True, text=True)
+                return result.stdout.removesuffix("\n") if result.returncode == 0 else None
+
+            # Alternate statuses, so that each wait needs its own command to finish.
+            for command, code, expected in [
+                ("echo hello", 0, "hello"), ("(exit 3)", 3, None), ("true", 0, None),
+                ("printf value; (exit 4)", 4, "value"), ("printf 100%%", 0, "100%"),
+                (r"printf '\tfirst\n\tsecond\n'; (exit 5)", 5, "        first\n        second"),
+            ]:
+                f.rpc("send", pane=pane, text=command, enter=True)
+                wait_for(lambda: (c := state())["phase"] == "input" and c["last_exit_code"] == code)
+                assert output() == expected, (command, output())
+                client.output(f"HOOK:{code}")
+                if expected == "value":
+                    assert f"value{eol_mark}" in client.text(), client.text()
+            client.send("select-output", point=None, copy="text", serial=1)
+            h = client.until(lambda h: h.get("event_type") == "clipboard")
+            assert h["content"]["text"] == "        first\n        second", h
+            if shell == "zsh":
+                f.rpc("send", pane=pane, text="PROMPT_EOL_MARK='<NEW>'; printf new", enter=True)
+                wait_for(lambda: (c := state())["phase"] == "input" and c["last_exit_code"] == 0)
+                f.rpc("send", pane=pane, text="printf newer; (exit 6)", enter=True)
+                wait_for(lambda: (c := state())["phase"] == "input" and c["last_exit_code"] == 6)
+                assert output() == "newer", output()
+                client.output("newer<NEW>")
+        finally:
+            client.close()
+
+
+HOOK = "echo HOOK:$?"
+for args in [
+    ("bash", "string", f"PROMPT_COMMAND={shlex.quote(HOOK)}"),
+    ("bash", "array", f"PROMPT_COMMAND=({shlex.quote(HOOK)} true)"),
+    # The parts of bash-preexec that matter here: it runs these functions first.
+    ("bash", "bash-preexec", "bash_preexec_imported=defined; precmd_functions=(hook)\n"
+     "hook() { " + HOOK + "; }; status() { return $1; }\n"
+     "__bp_precmd_invoke_cmd() { local s=$? f; for f in \"${precmd_functions[@]}\"; do status $s; $f; done; status $s; }\n"
+     "PROMPT_COMMAND=__bp_precmd_invoke_cmd"),
+    ("zsh", "default mark", f"precmd() {{ {HOOK}; }}", "%"),
+    ("zsh", "custom mark", f"h() {{ {HOOK}; }}; precmd_functions+=(h)\nPROMPT_EOL_MARK='<EOL>'", "<EOL>"),
+    ("zsh", "empty mark", f"precmd() {{ {HOOK}; }}\nPROMPT_EOL_MARK=''"),
+]:
+    prompt_text_is_not_output(*args)
+
 with AppFixture(prefix="gmux-semantic-") as f:
     address = f.start_server(binary, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pane = f.rpc("new", directory=str(f.path))["pane"]
