@@ -38,7 +38,8 @@ pub fn pane_method(method: &str) -> bool {
 }
 
 /// Reject destination fields that this request cannot honor. Ignoring one would
-/// run the command on whichever daemon received it.
+/// run the command on whichever daemon received it. Internal requests nest another
+/// request, whose own type ignores extra fields on methods without any.
 pub fn reject_destination(request: &serde_json::Value) -> anyhow::Result<()> {
     let method = request["method"].as_str().unwrap_or("This request");
     anyhow::ensure!(
@@ -49,6 +50,11 @@ pub fn reject_destination(request: &serde_json::Value) -> anyhow::Result<()> {
         request.get("window").is_none(),
         "{method} does not accept a window field; only a running GTK app can address a window"
     );
+    for nested in ["request", "command"] {
+        if let Some(nested) = request.get(nested) {
+            reject_destination(nested)?;
+        }
+    }
     Ok(())
 }
 
@@ -545,8 +551,10 @@ mod tests {
             ] {
                 let mut body = json!({"method":method, "pane":2, "text":"hello"});
                 body[field] = value;
-                let error = Request::decode(body).err().unwrap().to_string();
-                assert!(error.contains(&format!("{method} does not accept a {field}")));
+                for body in [json!({"method":"_execution", "request":&body}), body] {
+                    let error = Request::decode(body).err().unwrap().to_string();
+                    assert!(error.contains(&format!("{method} does not accept a {field}")));
+                }
             }
         }
     }

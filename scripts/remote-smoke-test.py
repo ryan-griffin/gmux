@@ -182,8 +182,11 @@ with (artifacts / "remote-smoke.log").open("w") as log, \
                         dict(method="status"), dict(method="local-daemon-stop"), dict(method="remote-access-get")):
             for selector in ("server", None, 22):
                 error = command(local, "rpc", json.dumps(dict(request, connection=selector)), check=False)
-                assert "--connection" in error, error
+                configuration = request["method"] in ("local-daemon-stop", "remote-access-get")
+                assert ("omit connection" if configuration else "--connection") in error, error
             assert "window field" in command(local, "rpc", json.dumps(dict(request, window=1)), check=False)
+        nested = dict(method="_execution", request=dict(method="stop", connection="server"))
+        assert "--connection" in command(local, "rpc", json.dumps(nested), check=False)
         # The daemon also protects clients that write to its socket.
         assert "connection field" in local.rpc("stop", connection="server", check=False)["error"]
         assert process.poll() is None and local.rpc("_state")["execution"] == before

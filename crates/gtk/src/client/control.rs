@@ -201,6 +201,9 @@ impl Request {
             }
             Self::Layout(serde_json::from_value(value)?)
         } else if method.starts_with('_') {
+            for nested in ["request", "command"] {
+                gmux_protocol::control::reject_destination(&value[nested])?;
+            }
             Self::Internal(serde_json::from_value(value)?)
         } else {
             let request: PublicRequest = serde_json::from_value(value)?;
@@ -544,6 +547,8 @@ mod tests {
             json!({"method":"rename","tab":1,"name":"Changed","connection":["server"]}),
             json!({"method":"rename","tab":1,"name":"Changed","connection":null}),
             json!({"method":"focus","tab":1,"connection":null}),
+            json!({"method":"_execution","request":{"method":"stop","connection":"server"}}),
+            json!({"method":"_command","command":{"method":"close","connection":"server"}}),
         ] {
             assert!(Request::decode(wire).is_err());
         }

@@ -391,6 +391,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
             request = dict(method="rename", tab=own[0]["tab"], connection=selector, name="Wrong")
             assert "Invalid connection name" in a.rpc(**request, check=False)["error"]
             assert "Invalid connection name" in command(a, "rpc", json.dumps(request), check=False)
+            assert "Invalid connection name" in command(a, "rpc", json.dumps(dict(request, window=first)), check=False)
         assert a.rpc("list", client=False)["tabs"][0]["name"] == "Local"
         for method in ("windows", "new-window"):
             assert "omit window" in a.rpc(method, window=first, check=False)["error"]
