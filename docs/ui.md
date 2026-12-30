@@ -105,7 +105,7 @@ Plain text URL detection and file-path inference are not provided. Reconnecting
 to a running daemon preserves OSC 8 links; restored text history after restarting
 the daemon does not restore links.
 
-`gmux-gtk links` prints a pane's frame and sparse link map, and `gmux-gtk read`
+`gmux-gtk links --json` prints a pane's frame and sparse link map, and `gmux-gtk read`
 prints its text. Both use the active window's scroll position if the pane is in that
 window's selected tab. For other panes, or with no running GTK client, they use the
 daemon's default viewport, like `gmux links` and `gmux read`. A pane ID from

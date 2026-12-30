@@ -21,7 +21,8 @@ artifacts.mkdir(exist_ok=True)
 
 
 def command(fixture, *args, check=True):
-    result = subprocess.run([str(binary), *map(str, args)], env=fixture.env,
+    output = [] if "read" in args else ["--json"]
+    result = subprocess.run([str(binary), *output, *map(str, args)], env=fixture.env,
                             text=True, capture_output=True, timeout=15)
     assert (result.returncode == 0) == check, result.stderr or result.stdout
     if not check:

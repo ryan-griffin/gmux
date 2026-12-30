@@ -183,7 +183,7 @@ See [saved state](terminal-sessions.md#persistence-and-recovery) for terminal
 history and GTK settings.
 
 `gmux connection list` includes this computer, saved remotes, local daemon status,
-and remote access settings, even when no daemon is running. `remote_access` holds
+and remote access settings, even when no daemon is running. With `--json`, `remote_access` holds
 the saved configuration; `running` reports the local daemon's current state and
 `bound_address` reports its active TCP listener, or null. Rename the local entry
 or restore its hostname with:

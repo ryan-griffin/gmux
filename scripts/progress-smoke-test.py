@@ -119,7 +119,7 @@ with (artifacts / "progress-smoke.log").open("w") as log, AppFixture() as owner,
             status = owner.rpc("list")["tabs"][0]
             assert status["progress"] == dict(pane=pane, progress=expected), status
             assert status["panes"][0]["progress"] == expected, status
-            output = subprocess.check_output([str(daemon), "list"], env=owner.env, text=True)
+            output = subprocess.check_output([str(daemon), "list", "--json"], env=owner.env, text=True)
             assert json.loads(output)["tabs"][0]["progress"]["progress"] == expected
 
         with scenario("changing progress preserves frame pacing for another active pane"):

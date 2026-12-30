@@ -531,7 +531,8 @@ thread.
 Completion removes the deadline. Reading compressed history restores it and
 starts another idle delay. Attached, hidden, and detached panes use this policy.
 
-`gmux status` includes `terminal_memory` entries for each pane. `memory` reports
+`gmux status` shows total terminal memory: resident pages plus images. Add `--json`
+for `terminal_memory` entries for each pane. `memory` reports
 page counts, reserved virtual bytes, resident page bytes, compressed pages and
 bytes, image bytes, and platform support. These totals combine both screens.
 Page figures exclude images, native bookkeeping, render caches, Rust buffers,

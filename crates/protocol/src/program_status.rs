@@ -59,6 +59,18 @@ impl Record {
             + self.title.capacity()
             + self.message.capacity()
     }
+    pub fn state_label(&self) -> &'static str {
+        match (self.state, self.kind) {
+            (State::Idle, _) => "Idle",
+            (State::Working, _) => "Working",
+            (State::Done, _) => "Finished",
+            (State::Error, _) => "Failed",
+            (State::Blocked, Some(Kind::Permission)) => "Approval needed",
+            (State::Blocked, Some(Kind::Question)) => "Answer needed",
+            (State::Blocked, Some(Kind::Auth)) => "Authentication needed",
+            (State::Blocked, None) => "Blocked",
+        }
+    }
     pub fn validate(&self) -> bool {
         self.id.len() <= MAX_ID_BYTES
             && self.app.as_ref().is_none_or(|s| s.len() <= MAX_APP_BYTES)
@@ -116,37 +128,28 @@ pub fn representative<S: std::ops::Deref<Target = Summary>>(
         })
 }
 
-/// Reports are plain text. Disarm Unicode formatting outside the terminal grid,
-/// including bidi controls, zero-width characters, fillers and variation selectors.
-pub fn display_text(text: &str) -> String {
-    text.chars()
-        .filter(|&c| {
-            let formatting = matches!(c as u32,
+/// Controls and Unicode formatting, including bidi controls, zero-width
+/// characters, fillers and variation selectors.
+pub fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c as u32,
             0x00ad | 0x034f | 0x0600..=0x0605 | 0x061c | 0x06dd | 0x070f
             | 0x0890..=0x0891 | 0x08e2 | 0x115f..=0x1160 | 0x17b4..=0x17b5
             | 0x180b..=0x180f | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f
             | 0x3164 | 0xfe00..=0xfe0f | 0xfeff | 0xffa0 | 0xfff9..=0xfffb
             | 0x110bd | 0x110cd | 0x13430..=0x1343f | 0x1bca0..=0x1bca3
-            | 0x1d173..=0x1d17a | 0xe0000..=0xe0fff);
-            !c.is_control() && !formatting
-        })
-        .collect()
+            | 0x1d173..=0x1d17a | 0xe0000..=0xe0fff)
+}
+
+/// Reports are plain text. Disarm invisible characters outside the terminal grid.
+pub fn display_text(text: &str) -> String {
+    text.chars().filter(|&c| !invisible(c)).collect()
 }
 
 /// Plain presentation text; pane identity remains in structured metadata.
 pub fn description(summary: &Summary) -> String {
     let record = &summary.record;
-    let state = match (record.state, record.kind) {
-        (State::Idle, _) => "Idle",
-        (State::Working, _) => "Working",
-        (State::Done, _) => "Finished",
-        (State::Error, _) => "Failed",
-        (State::Blocked, Some(Kind::Permission)) => "Approval needed",
-        (State::Blocked, Some(Kind::Question)) => "Answer needed",
-        (State::Blocked, Some(Kind::Auth)) => "Authentication needed",
-        (State::Blocked, None) => "Blocked",
-    };
-    let mut text = state.to_owned();
+    let mut text = record.state_label().to_owned();
     if let Some(p) = record.progress {
         text.push_str(&format!(", {p}%"));
     }

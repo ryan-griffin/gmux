@@ -873,6 +873,9 @@ impl Terminal {
     pub fn exited(&self) -> bool {
         self.session.borrow().exited()
     }
+    pub fn busy(&self) -> bool {
+        self.session.borrow().busy()
+    }
     pub fn set_active(&self, active: bool) {
         if active {
             self.root.add_css_class("active-pane");

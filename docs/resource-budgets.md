@@ -227,7 +227,7 @@ keeps its separate 32-request channel and existing request sizes and timeouts.
 Frontend pressure does not wait for storage, block PTY reads, or suspend terminal
 execution. Closing streams returns admission slots through normal teardown.
 
-`gmux status` reports `frontend_resources`, including current stream count,
+`gmux status --json` reports `frontend_resources`, including current stream count,
 retained output capacity, optional screen-cache bytes, and their limits.
 
 These allowances are not an RSS cap. Output encoding can temporarily grow one
@@ -315,7 +315,7 @@ also disconnects the requesting stream. Existing views on other streams and PTY
 execution continue. Native capture itself remains one nonpreemptible operation,
 as in the scheduling policy.
 
-`gmux status` adds these `frontend_resources` counters:
+`gmux status --json` adds these `frontend_resources` counters:
 
 | Counter | Meaning |
 | --- | --- |

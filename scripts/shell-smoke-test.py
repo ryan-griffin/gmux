@@ -240,7 +240,7 @@ def shell_fixture(shell, array=False, no_history=False, relative_resources=False
                 state = client.until(lambda h: h.get("meta", {}).get("id") == pane)["meta"]
                 assert state["command"]["phase"] == "input", state
                 # CLI reads the same metadata and plain command output contract.
-                result = subprocess.check_output([str(binary), "metadata", "--pane", str(pane)], env=f.env)
+                result = subprocess.check_output([str(binary), "--json", "metadata", "--pane", str(pane)], env=f.env)
                 assert json.loads(result)["meta"]["command"]["phase"] == "input"
                 f.rpc("send", pane=pane, text="false", enter=True)
                 expect_exit(1)
@@ -580,7 +580,7 @@ with AppFixture(prefix="gmux-semantic-") as f:
             second.send("select-output", point=None, copy="text-html", serial=1)
             h = second.until(lambda h: h.get("event_type") == "clipboard")
             assert check_html(h["content"], "result7").links == [("https://example.test/7", "result7")]
-            rich = json.loads(subprocess.check_output([str(binary), "command-output", "--pane", str(pane), "--html"], env=f.env, text=True))
+            rich = json.loads(subprocess.check_output([str(binary), "command-output", "--pane", str(pane), "--html", "--json"], env=f.env, text=True))
             assert check_html(rich, "result7").links == [("https://example.test/7", "result7")]
             result = subprocess.check_output([str(binary), "command-output", "--pane", str(pane)], env=f.env, text=True)
             assert result.rstrip("\n") == "result7", repr(result)
