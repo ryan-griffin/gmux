@@ -1131,7 +1131,6 @@ static bool primary_history_rows(GhosttyTerminal terminal, size_t *rows) {
 // Eviction clamps a discarded reference to the first cell. Track the second cell
 // so that losing even the first row is detectable, however it has rewrapped.
 static void track_checkpoint(GmuxEngine *e) {
-    e->history_erased = false;
     ghostty_tracked_grid_ref_free(e->checkpoint_row);
     e->checkpoint_row = NULL;
     GhosttyPoint point = {.tag=GHOSTTY_POINT_TAG_SCREEN, .value.coordinate={1, 0}};
@@ -1153,27 +1152,50 @@ bool gmux_engine_checkpoint_stale(GmuxEngine *e) {
         (point.x == 0 && point.y == 0);
 }
 
+// Whether the tracked history was cleared, rather than evicted by later output.
+bool gmux_engine_checkpoint_cleared(GmuxEngine *e) { return e->history_erased; }
+
+static bool tracks_erase(GmuxEngine *e) { return e->checkpoint_row && !e->history_erased; }
+
 // Clearing a screen without history discards no rows, so its tracked reference
-// survives. Find the CSI 3 J that ends a clear, even when reads split it. Search
-// for the final byte because color sequences share the rest.
-static void track_erase(GmuxEngine *e, const uint8_t *data, size_t len) {
-    static const uint8_t prefix[] = {0x1b, '[', '3'};
-    uint8_t *tail = e->erase_tail;
-    if (!e->checkpoint_row || e->history_erased || !len) return;
-    const uint8_t *next = data, *end = data + len;
-    while (next < end && (next = memchr(next, 'J', (size_t)(end - next)))) {
-        size_t before = (size_t)(next++ - data);
-        size_t local = before < sizeof(prefix) ? before : sizeof(prefix);
-        size_t split = sizeof(prefix) - local;
-        if (!memcmp(tail + local, prefix, split) &&
-            !memcmp(data + before - local, prefix + split, local)) {
-            e->history_erased = true;
-            return;
-        }
+// survives. Find the CSI 3 J that ends a clear, or a full reset, even when reads
+// split it. Return the offset after the first one from an offset, or len + 1.
+static size_t next_erase(const GmuxEngine *e, const uint8_t *data, size_t from, size_t len) {
+    enum { TAIL = sizeof(e->erase_tail) };
+    // Positions count from the start of the tail kept from earlier reads.
+    const size_t end = len + TAIL;
+#define BYTE(at) ((at) < TAIL ? e->erase_tail[at] : data[(at) - TAIL])
+    for (size_t at = from ? from + TAIL : 0; at < end; at++) {
+        if (at >= TAIL) {
+            const uint8_t *next = memchr(data + at - TAIL, 0x1b, end - at);
+            if (!next) break;
+            at = (size_t)(next - data) + TAIL;
+            // Colored output is dense with ESC. This loop vectorizes.
+            enum { BLOCK = 128 };
+            if (end - at >= BLOCK + 3) {
+                uint8_t found = 0;
+                for (size_t i = 0; i < BLOCK; i++)
+                    found |= (next[i] == 0x1b) & ((next[i + 1] == 'c') | (next[i + 3] == 'J'));
+                if (!found) {
+                    at += BLOCK - 1;
+                    continue;
+                }
+            }
+        } else if (BYTE(at) != 0x1b) continue;
+        if (at + 1 < end && BYTE(at + 1) == 'c') return at + 2 - TAIL;
+        if (at + 3 < end && BYTE(at + 1) == '[' && BYTE(at + 2) == '3' && BYTE(at + 3) == 'J')
+            return at + 4 - TAIL;
     }
-    size_t fresh = len < sizeof(prefix) ? len : sizeof(prefix);
-    memmove(tail, tail + fresh, sizeof(prefix) - fresh);
-    memcpy(tail + sizeof(prefix) - fresh, end - fresh, fresh);
+#undef BYTE
+    return len + 1;
+}
+
+static void track_tail(GmuxEngine *e, const uint8_t *data, size_t len) {
+    uint8_t *tail = e->erase_tail;
+    size_t fresh = len < sizeof(e->erase_tail) ? len : sizeof(e->erase_tail);
+    if (!fresh) return;
+    memmove(tail, tail + fresh, sizeof(e->erase_tail) - fresh);
+    memcpy(tail + sizeof(e->erase_tail) - fresh, data + len - fresh, fresh);
 }
 
 void gmux_engine_checkpoint_captured(GmuxEngine *e) {
@@ -1446,9 +1468,11 @@ bool gmux_engine_feed(GmuxEngine *e, const uint8_t *data, size_t len, size_t *co
     e->graphics_staged = 0;
     bool changed = false;
     unsigned stops = 0;
+    size_t erase = tracks_erase(e) ? next_erase(e, data, 0, len) : len + 1;
     while (*consumed < len && !e->read_id && stops++ < 64) {
         const uint8_t *part = data + *consumed;
-        size_t left = len - *consumed;
+        // Stop after an erase to see which screen it applied to.
+        size_t left = (erase < len ? erase : len) - *consumed;
         // OSC_END stops on ESC, before the ST backslash. Completing that
         // terminator cannot mutate cells, and must not dirty status-only feeds.
         if (e->feed_st && part[0] == 0x5c) {
@@ -1485,6 +1509,11 @@ bool gmux_engine_feed(GmuxEngine *e, const uint8_t *data, size_t len, size_t *co
             changed |= !bare_escape;
         }
         *consumed += stop.consumed;
+        if (*consumed == erase) {
+            // The alternate screen has no history. A reset always leaves it.
+            if (!gmux_engine_alternate_screen(e)) e->history_erased = true;
+            erase = tracks_erase(e) ? next_erase(e, data, erase, len) : len + 1;
+        }
         if (e->defer_kitty_media && (stop.reached & GHOSTTY_TERMINAL_BOUNDARY_APC_END)) {
             e->kitty_media = ghostty_terminal_gmux_kitty_media_take(e->terminal);
             if (e->kitty_media) break;
@@ -1497,7 +1526,7 @@ bool gmux_engine_feed(GmuxEngine *e, const uint8_t *data, size_t len, size_t *co
         ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_VT_GROUND, &ground);
         if (ground) changed |= gmux_engine_clear_screen(e) == 0;
     }
-    track_erase(e, data, *consumed);
+    if (tracks_erase(e)) track_tail(e, data, *consumed);
     if (changed) {
         e->text_generation++;
         if (e->prompt_count || e->output.point || e->completed_output.point) shell_prune(e);
@@ -1526,7 +1555,7 @@ int gmux_engine_clear_screen(GmuxEngine *e) {
     const char clear[] = "\x1b[2J\x1b[3J\x1b[H";
     e->text_generation++;
     e->history_reset++;
-    e->history_erased = true;
+    e->history_erased = e->checkpoint_row != NULL;
     shell_clear(e);
     ghostty_terminal_vt_write(e->terminal, (const uint8_t *)clear, sizeof(clear) - 1);
     gmux_engine_clear_selection(e);

@@ -381,6 +381,21 @@ impl Daemon {
             }
         }
     }
+    /// Forget checkpoints whose history was cleared, so that a crash cannot
+    /// bring it back. Each is dropped once, however often its pane is cleared.
+    /// Unread checkpoints stay, because their history was never shown.
+    fn drop_cleared_checkpoints(&mut self) -> bool {
+        // The shutdown checkpoint replaces these references.
+        if self.quitting {
+            return false;
+        }
+        let saved = self.state.scrollback.len();
+        let sessions = &self.sessions;
+        self.state
+            .scrollback
+            .retain(|id, _| !sessions[id].checkpoint_cleared());
+        self.state.scrollback.len() < saved
+    }
     fn saved_execution(&mut self) -> SavedExecution {
         self.refresh_state();
         let mut saved = self.state.clone();
