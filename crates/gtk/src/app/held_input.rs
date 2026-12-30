@@ -35,6 +35,8 @@ pub(super) struct HeldInput {
     closing: bool,
     /// The last key of a line that is being discarded.
     discarding: Option<Instant>,
+    /// A confirmation received the start of that line, and the user was not told.
+    unreported: bool,
 }
 impl HeldInput {
     fn next_id(&mut self) -> u64 {
@@ -114,10 +116,11 @@ impl Ui {
             return started;
         }
         // The focus is elsewhere now.
-        let discarded = (undecided.is_none() || held.focus != focus) && held.discard();
+        let mut discarded = (undecided.is_none() || held.focus != focus) && held.discard();
         let taken = if undecided.is_none() && self.focus_edits_text() {
             false
         } else if held.continues_discarded(key.ends_line()) {
+            discarded |= std::mem::take(&mut held.unreported);
             true
         } else if let Some(closing) = undecided {
             if held.keys.is_empty() {
@@ -234,10 +237,22 @@ impl Ui {
             Vec::new()
         }
     }
-    /// Discard the rest of a line that a confirmation received in part.
-    pub(super) fn discard_line(&self, unfinished: bool) {
-        self.held.borrow_mut().discarding = unfinished.then(Instant::now);
-        self.report_discarded();
+    /// Text typed in a confirmation does nothing there, so the rest of its line, typed after
+    /// the confirmation closes, must not run either.
+    pub(super) fn typed_in_confirmation(&self, key: gdk::Key) {
+        let mut held = self.held.borrow_mut();
+        if matches!(
+            key,
+            gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::Escape
+        ) {
+            held.discarding = None;
+        } else if held.continues_discarded(false)
+            // A lone Space answers the confirmation.
+            || key.to_unicode().is_some_and(|c| !c.is_control() && c != ' ')
+        {
+            held.discarding = Some(Instant::now());
+            held.unreported = true;
+        }
     }
     /// Whether the user waits for a pane they are creating.
     pub(super) fn awaits_pane(&self) -> bool {

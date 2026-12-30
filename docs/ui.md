@@ -148,8 +148,9 @@ that keys are held.
 Choosing another pane, tab, search field, or dialog, starting another such action, or
 pasting meanwhile discards the held keys with a message, as does a failed action. The
 rest of an unfinished line is also discarded, until Enter or a pause of one second, so
-that no command runs in part. A paste is never held. A tab or split that another
-program creates meanwhile does not take the focus.
+that no command runs in part. The same goes for the rest of a line typed in a
+confirmation. A paste is never held. A tab or split that another program creates
+meanwhile does not take the focus.
 
 ## Dialogs and accessibility
 
