@@ -317,6 +317,7 @@ impl Ui {
             pending: RefCell::new(HashMap::new()),
             controller: RefCell::new(crate::client::window::Controller::new(initial.revision)),
             command_callbacks: RefCell::new(HashMap::new()),
+            closing: Default::default(),
             presenting: Cell::new(false),
             keyboard,
             update_source: RefCell::new(None),
@@ -996,7 +997,7 @@ impl Ui {
         if matches!(request, Request::Public(PublicRequest::Quit)) {
             if ui.sessions.borrow().local_connected() {
                 ui.save_session();
-                ui.request_stop(Some(state), move |ui, result| {
+                ui.request_stop(Some(state), false, move |ui, result| {
                     let result = result.and_then(|value| Ok(serde_json::to_value(value)?));
                     let success = result.is_ok();
                     let _ = reply.try_send(reply_or_error(result));

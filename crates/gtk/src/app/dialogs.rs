@@ -1,5 +1,6 @@
 //! Commands and dialogs for tab and application lifecycle.
 use super::*;
+use crate::client::control::CommandOutput;
 
 /// Build a dialog whose "confirm" response is destructive and whose default is to cancel.
 pub(crate) fn destructive_dialog(heading: &str, body: &str, action: &str) -> adw::AlertDialog {
@@ -147,20 +148,38 @@ fn enter_early_input(focus: &gtk::Widget, input: &EarlyInput) {
     }
 }
 
+/// What a close action stops.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Closing {
+    Pane(PaneRef),
+    Tab(TabRef),
+    Quit,
+}
+impl Closing {
+    fn dialog(self) -> adw::AlertDialog {
+        let (label, body) = match self {
+            Self::Pane(_) => (
+                "Close Pane",
+                "Closing this pane will stop its running processes",
+            ),
+            Self::Tab(_) => (
+                "Close Tab",
+                "Closing this tab will stop the processes in all its panes",
+            ),
+            Self::Quit => (
+                "Quit Gmux",
+                "The local daemon and all of its terminals will stop, including terminals used by other clients. Remote terminals will keep running",
+            ),
+        };
+        destructive_dialog(&format!("{label}?"), body, label)
+    }
+}
+
 impl Ui {
     pub(super) fn request_close(self: &Rc<Self>, id: PaneRef) {
-        let focus = self.focus_serial();
-        self.confirm_if_busy(
-            vec![id],
-            "Close Pane",
-            "Closing this pane will stop its running processes",
-            move |ui| {
-                ui.run_command_since(focus, Command::Tab(TabCommand::Close { pane: Some(id) }))
-            },
-        );
+        self.confirm_if_busy(Closing::Pane(id), vec![id]);
     }
     pub(super) fn request_close_tab(self: &Rc<Self>, id: TabRef) {
-        let focus = self.focus_serial();
         let panes: Vec<_> = self
             .tabs
             .borrow()
@@ -168,15 +187,9 @@ impl Ui {
             .find(|t| t.id == id)
             .map(|t| t.panes.keys().copied().collect())
             .unwrap_or_default();
-        if panes.is_empty() {
-            return;
+        if !panes.is_empty() {
+            self.confirm_if_busy(Closing::Tab(id), panes);
         }
-        self.confirm_if_busy(
-            panes,
-            "Close Tab",
-            "Closing this tab will stop the processes in all its panes",
-            move |ui| ui.run_command_since(focus, Command::Tab(TabCommand::CloseTab { tab: id })),
-        );
     }
     pub(super) fn request_quit(self: &Rc<Self>) {
         if !self.sessions.borrow().local_connected() {
@@ -191,50 +204,89 @@ impl Ui {
             .filter(|t| self.sessions.borrow().is_local(t.id))
             .flat_map(|t| t.panes.keys().copied())
             .collect();
-        self.confirm_if_busy(
-            panes,
-            "Quit Gmux",
-            "The local daemon and all of its terminals will stop, including terminals used by other clients. Remote terminals will keep running",
-            Self::stop_daemon,
-        );
+        self.confirm_if_busy(Closing::Quit, panes);
     }
 
-    fn confirm_if_busy(
-        self: &Rc<Self>,
-        panes: Vec<PaneRef>,
-        label: &'static str,
-        body: &'static str,
-        proceed: impl Fn(&Rc<Self>) + 'static,
-    ) {
+    /// Close a target, or ask first if it is busy.
+    ///
+    /// The daemon answers the first check at once, but may finish saving before it closes
+    /// anything. It checks again then, since a job can have started, including in panes
+    /// that this window does not show yet.
+    fn confirm_if_busy(self: &Rc<Self>, closing: Closing, panes: Vec<PaneRef>) {
+        // A repeated shortcut must not ask twice.
+        if self.closing.borrow().contains(&closing) {
+            return;
+        }
+        self.closing.borrow_mut().push(closing);
+        let focus = self.focus_serial();
         if panes.is_empty() {
-            return proceed(self);
+            return self.close_if_idle(closing, focus);
         }
         self.request_busy(InternalRequest::Busy { panes }, move |ui, result| {
-            match result {
-                Err(error) => return ui.message(&error.to_string()),
-                Ok(false) => return proceed(ui),
-                Ok(true) => {}
+            if let Ok(false) = result {
+                ui.close_if_idle(closing, focus);
+            } else {
+                ui.finish_closing(closing, focus, result.map(|busy| !busy));
             }
-            let dialog = destructive_dialog(&format!("{label}?"), body, label);
-            let weak = Rc::downgrade(ui);
-            dialog.connect_response(Some("confirm"), move |_, _| {
-                if let Some(ui) = weak.upgrade() {
-                    proceed(&ui);
-                }
-            });
-            present_destructive(&dialog, &ui.window);
         });
     }
-    pub(super) fn stop_daemon(self: &Rc<Self>) {
-        self.save_session();
-        self.request_stop(None, |ui, result| match result {
-            Ok(reply) => {
-                if let Some(warning) = reply.warning {
-                    eprintln!("{warning}");
-                }
-                ui.app.quit();
+    fn close_if_idle(self: &Rc<Self>, closing: Closing, focus: u64) {
+        self.close(closing, true, move |ui, result| {
+            ui.finish_closing(closing, focus, result);
+        });
+    }
+    /// Ask whether to close a target that was left open because it is busy.
+    fn finish_closing(self: &Rc<Self>, closing: Closing, focus: u64, closed: anyhow::Result<bool>) {
+        self.closing.borrow_mut().retain(|other| *other != closing);
+        match closed {
+            Ok(true) if self.focus_serial() == focus => self.return_to_terminal(),
+            Ok(true) => {}
+            Ok(false) => {
+                let dialog = closing.dialog();
+                let weak = Rc::downgrade(self);
+                dialog.connect_response(Some("confirm"), move |_, _| {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.close(closing, false, move |ui, result| {
+                            ui.finish_closing(closing, focus, result);
+                        });
+                    }
+                });
+                present_destructive(&dialog, &self.window);
             }
-            Err(error) => ui.message(&error.to_string()),
+            Err(error) => self.message(&error.to_string()),
+        }
+    }
+    /// Report whether the target closed. Only an `if_idle` request can leave it open.
+    fn close(
+        self: &Rc<Self>,
+        closing: Closing,
+        if_idle: bool,
+        callback: impl FnOnce(&Rc<Self>, anyhow::Result<bool>) + 'static,
+    ) {
+        let command = match closing {
+            Closing::Pane(id) => TabCommand::Close {
+                pane: Some(id),
+                if_idle,
+            },
+            Closing::Tab(tab) => TabCommand::CloseTab { tab, if_idle },
+            Closing::Quit => {
+                self.save_session();
+                return self.request_stop(None, if_idle, move |ui, result| match result {
+                    Ok(reply) if reply.ok => {
+                        if let Some(warning) = reply.warning {
+                            eprintln!("{warning}");
+                        }
+                        ui.app.quit();
+                    }
+                    result => callback(ui, result.map(|reply| reply.ok)),
+                });
+            }
+        };
+        self.command(Command::Tab(command), move |ui, result| {
+            callback(
+                ui,
+                result.map(|result| !matches!(result.output, CommandOutput::Done { ok: false })),
+            );
         });
     }
 

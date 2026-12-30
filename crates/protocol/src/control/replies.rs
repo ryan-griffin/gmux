@@ -140,7 +140,7 @@ impl ExecutionRequest {
             Self::List => Reply::List(serde_json::from_slice(bytes)?),
             Self::Status => Reply::Status(crate::json::parse(bytes)?),
             Self::Scrollback { .. } => Reply::Scrollback(serde_json::from_slice(bytes)?),
-            Self::Stop => Reply::Stopped(serde_json::from_slice(bytes)?),
+            Self::Stop { .. } => Reply::Stopped(serde_json::from_slice(bytes)?),
             Self::Send { .. } | Self::Notify { .. } => Reply::Done(serde_json::from_slice(bytes)?),
             Self::Busy { .. } => Reply::Busy(serde_json::from_slice(bytes)?),
             Self::Metadata { .. } => Reply::Metadata(serde_json::from_slice(bytes)?),

@@ -450,7 +450,10 @@ fn routing_rejects_removed_connections_while_views_retain_references() {
     f.hub.origins.remove(&remote);
     // Presentation and pending callbacks can keep these references past removal.
     for command in [
-        Command::Tab(TabCommand::CloseTab { tab }),
+        Command::Tab(TabCommand::CloseTab {
+            tab,
+            if_idle: false,
+        }),
         Command::New {
             directory_base: None,
             directory: None,
@@ -616,7 +619,13 @@ fn prepared_remote_commands_keep_their_identity_when_names_are_reassigned() {
     };
     let route = f
         .hub
-        .route_command(Command::Tab(TabCommand::CloseTab { tab }), Some(original))
+        .route_command(
+            Command::Tab(TabCommand::CloseTab {
+                tab,
+                if_idle: false,
+            }),
+            Some(original),
+        )
         .unwrap();
     f.hub.origins.get_mut(&original).unwrap().machine.name = "renamed".into();
     f.hub.origins.get_mut(&f.ids[2]).unwrap().machine.name = "host-1".into();
@@ -1095,14 +1104,19 @@ fn socket_selectors_qualify_by_kind_and_connection_before_routing() {
         daemon: remote,
         id: 2,
     };
-    let raw = || Command::Tab(execution::TabCommand::Close { pane: Some(2) });
+    let raw = || {
+        Command::Tab(execution::TabCommand::Close {
+            pane: Some(2),
+            if_idle: false,
+        })
+    };
     let (command, destination) = f
         .hub
         .incoming_command(raw(), Some("host-1"), Some(local_pane), None)
         .unwrap();
     assert_eq!(destination, Some(remote));
     assert!(
-        matches!(command, Command::Tab(TabCommand::Close { pane: Some(pane) }) if pane == remote_pane)
+        matches!(command, Command::Tab(TabCommand::Close { pane: Some(pane), .. }) if pane == remote_pane)
     );
     let RoutedRequest::Execution {
         target, request, ..
@@ -1115,7 +1129,10 @@ fn socket_selectors_qualify_by_kind_and_connection_before_routing() {
         serde_json::to_value(request).unwrap(),
         json!({"method":"_command","command":{"method":"close","pane":2}})
     );
-    let implicit = Command::Tab(execution::TabCommand::Close { pane: None });
+    let implicit = Command::Tab(execution::TabCommand::Close {
+        pane: None,
+        if_idle: false,
+    });
     assert!(
         f.hub
             .incoming_command(implicit, Some("host-1"), Some(local_pane), None)

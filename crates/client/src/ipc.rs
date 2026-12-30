@@ -461,7 +461,7 @@ impl Endpoint {
             }
             Self::Tcp { .. } => self
                 .execute_async(
-                    &gmux_protocol::control::ExecutionRequest::Stop,
+                    &gmux_protocol::control::ExecutionRequest::Stop { if_idle: false },
                     &RequestContext::from_cancellation(cancellation),
                 )
                 .await?

@@ -101,10 +101,10 @@ port. Omitting the port uses `network::DEFAULT_PORT`, which is `7331`. Use
 
 TCP listening is opt-in. The connection begins with one newline-terminated JSON
 handshake. The request limit is 4 KiB and the reply limit is 32 KiB, including
-the newline. The current protocol version is 58.
+the newline. The current protocol version is 59.
 
 ```json
-{"version":58,"channel":"control","token":"shared-token","daemon":"expected-identity"}
+{"version":59,"channel":"control","token":"shared-token","daemon":"expected-identity"}
 ```
 
 Choose `control` or `stream` for `channel`. Omit `token` for a listener configured
@@ -158,7 +158,9 @@ Local and TCP control connections support these methods:
 - `new` creates a tab. Optional `directory` and `name` fields choose its working
   directory and shared name. Omitted directories use the daemon's home directory.
 - `split` creates a pane beside `pane`. Set `down` to true for a vertical split.
-- `close` terminates `pane`; `close-tab` terminates every pane in `tab`.
+- `close` terminates `pane`; `close-tab` terminates every pane in `tab`. Set
+  `if_idle` to true to keep them all if any is busy when the daemon performs the
+  request. The reply then has `ok` set to false.
 - `rename` sets `tab`'s shared `name`; `reset-name` restores its automatic name.
 - `send` writes `text` to `pane`. Set `paste` for terminal paste handling and
   `enter` to append a carriage return and submit the text as a command.
@@ -171,7 +173,9 @@ Local and TCP control connections support these methods:
 - `notify` delivers `message` with an optional `title` to clients viewing `pane`
   and records an unread alert.
 - `stop` checkpoints history, stops the addressed daemon, and terminates all of
-  its terminal processes. `quit` belongs to the GTK app API.
+  its terminal processes. `quit` belongs to the GTK app API. The `stop` method of
+  the `_execution` request accepts `if_idle`, which keeps the daemon running and
+  sets `ok` to false in the reply if any of its panes is busy.
 
 Both transports also expose `state`, `busy`, `metadata`, and `copy` for execution
 clients. `state` returns the execution snapshot in `execution`, together with
@@ -264,13 +268,14 @@ helpers `local-daemon-start` and `local-daemon-stop` start or attach to the loca
 daemon and wait for its shutdown, respectively. They are handled by the client
 library and cannot be sent directly to a daemon. `local-daemon-stop` also succeeds
 when no daemon is running, so local execution can be disabled after a failed start.
+With `if_idle`, it replies `ok: false` and leaves the daemon running if a pane is busy.
 
 ## Terminal streams
 
 Send this after the TCP stream handshake, or alongside it:
 
 ```json
-{"method":"attach","version":58,"daemon":"returned-identity"}
+{"method":"attach","version":59,"daemon":"returned-identity"}
 {"method":"subscribe","panes":[2]}
 {"method":"resize","pane":2,"cols":80,"rows":24}
 ```
@@ -681,7 +686,7 @@ start as zeros in each record.
 Length zero represents an empty cell. Lengths above 260, malformed UTF-8,
 embedded NUL, unknown kinds, empty runs, and runs beyond the record's cell count
 are rejected, as are truncated and trailing cell data. This is stream protocol
-version 58. Clients must match the daemon's version.
+version 59. Clients must match the daemon's version.
 
 Flag bits 0-5 mean bold, italic, faint, blink, strike, and invisible.
 Bits 6 and 7 mark wide-character spacer tails and heads. These native layout

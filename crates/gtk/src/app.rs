@@ -148,6 +148,7 @@ pub struct Ui {
     pending: RefCell<HashMap<u64, BackendCallback>>,
     controller: RefCell<crate::client::window::Controller>,
     command_callbacks: RefCell<HashMap<crate::client::window::CommandId, CommandCallback>>,
+    closing: RefCell<Vec<dialogs::Closing>>,
     presenting: Cell<bool>,
     keyboard: Rc<RefCell<crate::terminal::KeyboardState>>,
     update_source: RefCell<Option<glib::SourceId>>,

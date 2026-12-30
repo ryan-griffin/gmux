@@ -89,7 +89,11 @@ pub enum ExecutionRequest<P = u64, T = u64> {
         )]
         max_lines: Option<crate::retention::Limit>,
     },
-    Stop,
+    Stop {
+        /// Keep running, and reply with `ok` false, if any pane is busy.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        if_idle: bool,
+    },
     New {
         #[serde(default, with = "crate::directory::optional")]
         directory: Option<PathBuf>,
@@ -102,9 +106,15 @@ pub enum ExecutionRequest<P = u64, T = u64> {
     },
     Close {
         pane: P,
+        /// Keep the pane, and reply with `ok` false, if it is busy.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        if_idle: bool,
     },
     CloseTab {
         tab: T,
+        /// Keep the tab, and reply with `ok` false, if any of its panes is busy.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        if_idle: bool,
     },
     Rename {
         tab: T,
@@ -162,7 +172,7 @@ impl ExecutionRequest {
         self.changes_layout()
             || matches!(
                 self,
-                Self::Stop
+                Self::Stop { .. }
                     | Self::Scrollback {
                         max_bytes: Some(_),
                         ..
@@ -209,9 +219,13 @@ pub enum TabCommand<P = u64, T = u64> {
     },
     Close {
         pane: Option<P>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        if_idle: bool,
     },
     CloseTab {
         tab: T,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        if_idle: bool,
     },
     Rename {
         tab: T,
@@ -353,7 +367,7 @@ impl Request {
                 }
                 match &mut request {
                     ExecutionRequest::Split { pane: id, .. }
-                    | ExecutionRequest::Close { pane: id }
+                    | ExecutionRequest::Close { pane: id, .. }
                     | ExecutionRequest::Read { pane: id, .. }
                     | ExecutionRequest::Links { pane: id }
                     | ExecutionRequest::Send { pane: id, .. }
@@ -390,7 +404,7 @@ impl Request {
                 anyhow::bail!("Hello is part of connection setup")
             }
             Self::Public(PublicRequest::Status) => (ExecutionRequest::Status, false),
-            Self::Public(PublicRequest::Stop) => (ExecutionRequest::Stop, false),
+            Self::Public(PublicRequest::Stop) => (ExecutionRequest::Stop { if_idle: false }, false),
             Self::Public(PublicRequest::List) => (ExecutionRequest::List, false),
             Self::Public(PublicRequest::Pane(request)) => {
                 (request.into_execution(resolve_pane)?, false)
@@ -490,10 +504,11 @@ impl TabCommand {
                 pane: resolve_pane(pane)?,
                 down,
             },
-            Self::Close { pane } => ExecutionRequest::Close {
+            Self::Close { pane, if_idle } => ExecutionRequest::Close {
                 pane: resolve_pane(pane)?,
+                if_idle,
             },
-            Self::CloseTab { tab } => ExecutionRequest::CloseTab { tab },
+            Self::CloseTab { tab, if_idle } => ExecutionRequest::CloseTab { tab, if_idle },
             Self::Rename { tab, name } => ExecutionRequest::Rename { tab, name },
             Self::ResetName { tab } => ExecutionRequest::ResetName { tab },
         })

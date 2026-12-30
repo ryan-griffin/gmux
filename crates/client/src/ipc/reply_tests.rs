@@ -180,7 +180,7 @@ fn sync_async_and_queued_execution_preserve_payloads_and_errors_on_both_transpor
             endpoint.stop(None)
         } else {
             endpoint
-                .execute(&ExecutionRequest::Stop, None)
+                .execute(&ExecutionRequest::Stop { if_idle: false }, None)
                 .unwrap()
                 .into_stopped()
         }
