@@ -847,7 +847,7 @@ impl Connections {
                     | C::RemoteAccessSet { .. }
                     | C::ConnectionAdd { .. }
                     | C::LocalDaemonStart
-                    | C::LocalDaemonStop => (),
+                    | C::LocalDaemonStop { .. } => (),
                 }
                 RoutedRequest::Configuration(request)
             }
@@ -929,7 +929,7 @@ impl Connections {
             },
         )?;
         match &mut command {
-            Command::Tab(TabCommand::Split { pane, .. } | TabCommand::Close { pane })
+            Command::Tab(TabCommand::Split { pane, .. } | TabCommand::Close { pane, .. })
                 if pane.is_none() =>
             {
                 let active = active_pane.context("No active pane")?;
@@ -982,10 +982,10 @@ impl Connections {
                 assigned = workspace;
             }
             Command::Tab(TabCommand::Split { pane: Some(id), .. })
-            | Command::Tab(TabCommand::Close { pane: Some(id) }) => {
+            | Command::Tab(TabCommand::Close { pane: Some(id), .. }) => {
                 daemon = Some(id.daemon);
             }
-            Command::Tab(TabCommand::CloseTab { tab })
+            Command::Tab(TabCommand::CloseTab { tab, .. })
             | Command::Tab(TabCommand::Rename { tab, .. })
             | Command::Tab(TabCommand::ResetName { tab }) => {
                 daemon = Some(tab.daemon);

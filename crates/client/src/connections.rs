@@ -128,7 +128,11 @@ pub enum ConfigurationRequest {
         daemon: Option<DaemonId>,
     },
     LocalDaemonStart,
-    LocalDaemonStop,
+    LocalDaemonStop {
+        /// Keep the daemon running, and reply with `ok` false, if any pane is busy.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        if_idle: bool,
+    },
 }
 
 // JSON forwarding exists only at the CLI/RPC boundary, never in typed work queues.
@@ -272,10 +276,13 @@ pub async fn request_async(
             }
             Ok(Reply::Configuration(state))
         }
-        ConfigurationRequest::LocalDaemonStop => {
-            let stopped =
-                crate::local::stop_if_running(&gmux_platform::unix::ipc::socket_path(), &context)
-                    .await?;
+        ConfigurationRequest::LocalDaemonStop { if_idle } => {
+            let stopped = crate::local::stop_if_running(
+                &gmux_platform::unix::ipc::socket_path(),
+                if_idle,
+                &context,
+            )
+            .await?;
             Ok(Reply::Execution(match stopped {
                 Some(reply) => gmux_protocol::control::ExecutionReply::Stopped(reply),
                 None => gmux_protocol::control::ExecutionReply::Done(
@@ -362,7 +369,7 @@ fn configure(
             set_remote_access(&remote_access, cancellation)?;
             json!({"remote_access":remote_access})
         }
-        ConfigurationRequest::LocalDaemonStart | ConfigurationRequest::LocalDaemonStop => {
+        ConfigurationRequest::LocalDaemonStart | ConfigurationRequest::LocalDaemonStop { .. } => {
             unreachable!("Local lifecycle requests are routed asynchronously")
         }
         ConfigurationRequest::ConnectionAdd {

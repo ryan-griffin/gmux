@@ -129,7 +129,9 @@ terminal sequence and rejects the alternate screen used by full-screen apps. Use
 Automatic Tab Name restores the active pane's automatic title.
 
 Closing a window detaches it. Close Pane, Close Tab, and Quit ask for
-confirmation when their affected panes have busy processes.
+confirmation when their affected panes have busy processes. The daemon checks
+again as it closes them, so Quit covers every local pane, including those the
+window does not show yet.
 
 ## Dialogs and accessibility
 

@@ -78,7 +78,7 @@ impl Controller {
                     TabFilter::Workspace(id) => Some(id),
                 });
             }
-            Command::Tab(TabCommand::Split { pane, .. } | TabCommand::Close { pane })
+            Command::Tab(TabCommand::Split { pane, .. } | TabCommand::Close { pane, .. })
                 if pane.is_none() =>
             {
                 *pane = Some(active_pane.context("No active terminal")?);

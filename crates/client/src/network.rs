@@ -396,7 +396,7 @@ impl Client {
                 }
             };
             let reply = request.decode_reply_from(&bytes, Some(self.daemon))?;
-            if matches!(request, ExecutionRequest::Stop) {
+            if matches!(&reply, ExecutionReply::Stopped(reply) if reply.ok) {
                 let mut trailing = [0; 1];
                 anyhow::ensure!(
                     self.reader.read(&mut trailing).await? == 0,

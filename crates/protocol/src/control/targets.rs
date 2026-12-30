@@ -18,16 +18,20 @@ impl<P, T> ExecutionRequest<P, T> {
                 max_bytes,
                 max_lines,
             },
-            Self::Stop => ExecutionRequest::Stop,
+            Self::Stop { if_idle } => ExecutionRequest::Stop { if_idle },
             Self::New { directory, name } => ExecutionRequest::New { directory, name },
             Self::Split { pane, down } => ExecutionRequest::Split {
                 pane: map_pane(pane)?,
                 down,
             },
-            Self::Close { pane } => ExecutionRequest::Close {
+            Self::Close { pane, if_idle } => ExecutionRequest::Close {
                 pane: map_pane(pane)?,
+                if_idle,
             },
-            Self::CloseTab { tab } => ExecutionRequest::CloseTab { tab: map_tab(tab)? },
+            Self::CloseTab { tab, if_idle } => ExecutionRequest::CloseTab {
+                tab: map_tab(tab)?,
+                if_idle,
+            },
             Self::Rename { tab, name } => ExecutionRequest::Rename {
                 tab: map_tab(tab)?,
                 name,
@@ -117,10 +121,14 @@ impl<P, T> TabCommand<P, T> {
                 pane: pane.map(&mut *map_pane).transpose()?,
                 down,
             },
-            Self::Close { pane } => TabCommand::Close {
+            Self::Close { pane, if_idle } => TabCommand::Close {
                 pane: pane.map(&mut *map_pane).transpose()?,
+                if_idle,
             },
-            Self::CloseTab { tab } => TabCommand::CloseTab { tab: map_tab(tab)? },
+            Self::CloseTab { tab, if_idle } => TabCommand::CloseTab {
+                tab: map_tab(tab)?,
+                if_idle,
+            },
             Self::Rename { tab, name } => TabCommand::Rename {
                 tab: map_tab(tab)?,
                 name,
