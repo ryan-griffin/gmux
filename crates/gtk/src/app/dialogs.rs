@@ -1,6 +1,7 @@
 //! Commands and dialogs for tab and application lifecycle.
 use super::*;
 use crate::client::control::CommandOutput;
+use crate::terminal::HeldKey;
 
 /// Build a dialog whose "confirm" response is destructive and whose default is to cancel.
 pub(crate) fn destructive_dialog(heading: &str, body: &str, action: &str) -> adw::AlertDialog {
@@ -26,6 +27,38 @@ struct EarlyInput {
     move_focus: Option<gtk::DirectionType>,
     /// Enter and Tab end the input: later keys would act on the outcome or another widget.
     ended: bool,
+    /// Keys were dropped after that. Holds whether they were an unfinished line.
+    dropped: Rc<Cell<Option<bool>>>,
+}
+impl EarlyInput {
+    /// Record a key. Returns false for one that does not act on the dialog.
+    fn press(&mut self, key: gdk::Key, shift: bool, is_button: bool) -> bool {
+        let enter = matches!(key, gdk::Key::Return | gdk::Key::KP_Enter);
+        match key {
+            _ if self.ended => self.dropped.set(Some(!enter)),
+            gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
+                self.move_focus = Some(if shift {
+                    gtk::DirectionType::TabBackward
+                } else {
+                    gtk::DirectionType::TabForward
+                });
+                self.ended = true;
+            }
+            _ if enter && !shift => {
+                self.activate = true;
+                self.ended = true;
+            }
+            gdk::Key::space | gdk::Key::KP_Space if is_button && !shift => {
+                self.activate = true;
+                self.ended = true;
+            }
+            _ => match key.to_unicode().filter(|c| !c.is_control()) {
+                Some(character) => self.text.push(character),
+                None => return false,
+            },
+        }
+        true
+    }
 }
 
 /// Present a dialog, focus a widget in it, and keep the keys pressed meanwhile for it.
@@ -38,11 +71,35 @@ pub(super) fn present(
     parent: &impl IsA<gtk::Widget>,
     focus: &impl IsA<gtk::Widget>,
 ) {
+    present_with(dialog, parent, focus, &[], Default::default());
+}
+
+/// Present a dialog as [`present`] does, for a user who has already typed `held`.
+fn present_with(
+    dialog: &impl IsA<adw::Dialog>,
+    parent: &impl IsA<gtk::Widget>,
+    focus: &impl IsA<gtk::Widget>,
+    held: &[HeldKey],
+    dropped: Rc<Cell<Option<bool>>>,
+) {
     let dialog = dialog.as_ref();
-    let input = Rc::new(RefCell::new(EarlyInput::default()));
+    let is_button = focus.is::<gtk::Button>();
+    let mut input = EarlyInput {
+        dropped,
+        ..Default::default()
+    };
+    let mut dismissed = false;
+    for (key, shift) in held.iter().filter_map(HeldKey::plain) {
+        if key == gdk::Key::Escape && !shift && !input.ended {
+            dismissed = true;
+            input.ended = true;
+        } else {
+            input.press(key, shift, is_button);
+        }
+    }
+    let input = Rc::new(RefCell::new(input));
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let is_button = focus.is::<gtk::Button>();
     let opening = dialog.downgrade();
     let recorded = input.clone();
     keys.connect_key_pressed(move |_, key, _, modifiers| {
@@ -60,31 +117,7 @@ pub(super) fn present(
             }
             return glib::Propagation::Stop;
         }
-        let mut input = recorded.borrow_mut();
-        match key {
-            _ if input.ended => {}
-            gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
-                input.move_focus = Some(if shift {
-                    gtk::DirectionType::TabBackward
-                } else {
-                    gtk::DirectionType::TabForward
-                });
-                input.ended = true;
-            }
-            gdk::Key::Return | gdk::Key::KP_Enter if !shift => {
-                input.activate = true;
-                input.ended = true;
-            }
-            gdk::Key::space | gdk::Key::KP_Space if is_button && !shift => {
-                input.activate = true;
-                input.ended = true;
-            }
-            _ => match key.to_unicode().filter(|c| !c.is_control()) {
-                Some(character) => input.text.push(character),
-                None => return glib::Propagation::Proceed,
-            },
-        }
-        glib::Propagation::Stop
+        recorded.borrow_mut().press(key, shift, is_button).into()
     });
     let remove = |keys: &gtk::EventControllerKey| {
         if let Some(widget) = keys.widget() {
@@ -120,6 +153,9 @@ pub(super) fn present(
             .and_then(|focus| focus.ancestor(adw::Dialog::static_type()))
             .unwrap_or_else(|| window.upcast())
             .add_controller(keys);
+    }
+    if dismissed {
+        dialog.close();
     }
 }
 
@@ -213,54 +249,68 @@ impl Ui {
     /// anything. It checks again then, since a job can have started, including in panes
     /// that this window does not show yet.
     fn confirm_if_busy(self: &Rc<Self>, closing: Closing, panes: Vec<PaneRef>) {
-        // A repeated shortcut must not ask twice.
-        if self.closing.borrow().contains(&closing) {
-            return;
-        }
-        self.closing.borrow_mut().push(closing);
         let focus = self.focus_serial();
+        // A repeated shortcut must not ask twice.
+        let Some(action) = self.begin_action(Some(closing)) else {
+            return;
+        };
         if panes.is_empty() {
-            return self.close_if_idle(closing, focus);
+            return self.close_if_idle(closing, action, focus);
         }
         self.request_busy(InternalRequest::Busy { panes }, move |ui, result| {
             if let Ok(false) = result {
-                ui.close_if_idle(closing, focus);
+                ui.close_if_idle(closing, action, focus);
             } else {
-                ui.finish_closing(closing, focus, result.map(|busy| !busy));
+                ui.finish_closing(closing, action, focus, result.map(|busy| !busy));
             }
         });
     }
-    fn close_if_idle(self: &Rc<Self>, closing: Closing, focus: u64) {
+    fn close_if_idle(self: &Rc<Self>, closing: Closing, action: u64, focus: u64) {
         self.close(closing, true, move |ui, result| {
-            ui.finish_closing(closing, focus, result);
+            ui.finish_closing(closing, action, focus, result);
         });
     }
     /// Ask whether to close a target that was left open because it is busy.
-    fn finish_closing(self: &Rc<Self>, closing: Closing, focus: u64, closed: anyhow::Result<bool>) {
+    fn finish_closing(
+        self: &Rc<Self>,
+        closing: Closing,
+        action: u64,
+        focus: u64,
+        closed: anyhow::Result<bool>,
+    ) {
         if let Ok(false) = closed {
             let dialog = closing.dialog();
+            let dropped = Rc::new(Cell::new(None));
             let weak = Rc::downgrade(self);
+            let unanswered = dropped.clone();
             dialog.connect_response(None, move |_, response| {
                 let Some(ui) = weak.upgrade() else { return };
                 if response == "confirm" {
                     ui.close(closing, false, move |ui, result| {
-                        ui.finish_closing(closing, focus, result);
+                        ui.finish_closing(closing, action, focus, result);
                     });
                 } else {
-                    ui.forget_closing(closing);
+                    ui.finish_action(action, None);
+                    if let Some(unfinished) = unanswered.get() {
+                        ui.discard_line(unfinished);
+                    }
                 }
             });
-            return present_destructive(&dialog, &self.window);
+            let cancel = dialog.default_widget().unwrap();
+            return present_with(
+                &dialog,
+                &self.window,
+                &cancel,
+                &self.take_held(action),
+                dropped,
+            );
         }
-        self.forget_closing(closing);
+        self.finish_action(action, closed.is_ok().then_some(None));
         match closed {
             Ok(_) if self.unmoved_since(focus) => self.return_to_terminal(),
             Ok(_) => {}
             Err(error) => self.message(&error.to_string()),
         }
-    }
-    fn forget_closing(&self, closing: Closing) {
-        self.closing.borrow_mut().retain(|other| *other != closing);
     }
     /// Report whether the target closed. Only an `if_idle` request can leave it open.
     fn close(
@@ -307,6 +357,7 @@ impl Ui {
     pub(super) fn close_window(&self) {
         self.controller.borrow_mut().close();
         self.pending.borrow_mut().clear();
+        self.held.take();
         self.command_callbacks.borrow_mut().clear();
         if let Some(source) = self.update_source.borrow_mut().take() {
             source.remove();
