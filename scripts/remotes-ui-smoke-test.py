@@ -761,6 +761,44 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         local.rpc("connection-edit", connection="build-box", name="server", address=address)
         wait_for(lambda: any(t["connection"] == "server" for t in local.rpc("list")["tabs"]))
 
+    with scenario("saving an editor keeps newer values of the fields it did not change"):
+        changed_address = "localhost:" + address.rsplit(":", 1)[1]
+        def saved_remote():
+            return next(r for r in local.rpc("connection-list")["remotes"] if r["address"] in {address, changed_address})
+        open_manager()
+        click("server", "list item")
+        fill("Name", "build-box")
+        local.rpc("connection-edit", connection="server", address=changed_address)
+        click("Save", "button")
+        wait_accessible(lambda: not find("Edit Connection", "dialog"))
+        assert (saved_remote()["name"], saved_remote()["address"]) == ("build-box", changed_address)
+        click("build-box", "list item")
+        fill("Address", address)
+        local.rpc("connection-edit", connection="build-box", name="server")
+        click("Save", "button")
+        wait_accessible(lambda: not find("Edit Connection", "dialog"))
+        assert (saved_remote()["name"], saved_remote()["address"]) == ("server", address)
+        before = local.rpc("connection-list")["remote_access"]
+        click(hostname, "list item")
+        fill("Name", "desktop")
+        local.rpc("connection-edit", connection="local", remote_access=dict(
+            listen_address="127.0.0.1:34129", authentication=dict(mode="token", file=str(token))))
+        click("Save", "button")
+        wait_accessible(lambda: not find("Local Connection", "dialog"))
+        listing = local.rpc("connection-list")
+        assert listing["local"]["name"] == "desktop"
+        assert listing["remote_access"] == dict(before, listen_address="127.0.0.1:34129",
+                                                authentication=dict(mode="token", file=str(token)))
+        click("desktop", "list item")
+        fill("Listening Address", before["listen_address"])
+        local.rpc("connection-edit", connection="local", name=None)
+        click("Save", "button")
+        wait_accessible(lambda: not find("Local Connection", "dialog"))
+        local.rpc("connection-edit", connection="local", remote_access=dict(authentication=before["authentication"]))
+        listing = local.rpc("connection-list")
+        assert (listing["local"]["name"], listing["remote_access"]) == (hostname, before)
+        close_dialog("Connections")
+
     with scenario("token settings are prefilled and edited credentials are checked before saving"):
         open_manager()
         click("secured", "list item")

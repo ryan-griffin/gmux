@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import secrets
 import shlex
+import signal
 import socket
 import subprocess
+import time
 
 from cargo_test_support import cargo_binary
 from stream_test_support import clipboard_value, Client, PROTOCOL_VERSION
@@ -216,9 +218,16 @@ with (artifacts / "remote-smoke.log").open("w") as log, \
                      ("connection", "edit", hostname, "--name", "wrong"), ("connection", "remove", hostname)):
             error = command(renamed, *args, check=False)
             assert "matches both" in error and "--connection local" in error, error
+        edit = dict(method="connection-edit", connection=hostname, name="pinned")
+        assert "matches both" in command(renamed, "rpc", json.dumps(edit), check=False)
         assert path.read_bytes() == saved
         assert process.poll() is None and renamed.rpc("list")["tabs"] == []
         assert command(renamed, "--connection", "local", "status")["pid"] == process.pid
+        # An editor's daemon identity still selects the remote.
+        assert command(renamed, "rpc", json.dumps(dict(edit, daemon=identity)))["daemon"] == identity
+        edited = json.loads(path.read_text())
+        assert "local_name" not in edited and [r["name"] for r in edited["remotes"]] == ["pinned"]
+        path.write_bytes(saved)
         # The rename suggested by the error makes the remote reachable again.
         command(renamed, "connection", "edit", "local", "--name", "desktop")
         assert command(renamed, "--connection", hostname, "status")["daemon"] == identity
@@ -380,6 +389,23 @@ Path(output).write_bytes(data)
                 stale["name"] = "stale-editor"
             assert "identity changed" in command(client, "rpc", json.dumps(stale), check=False)
             assert catalog_path.read_bytes() == saved
+        # A rename made while a new address is being checked survives.
+        moved = "localhost:" + other_address.rsplit(":", 1)[1]
+        edit = dict(method="connection-edit", connection="renamed", daemon=other_identity, address=moved)
+        os.kill(other_process.pid, signal.SIGSTOP)
+        try:
+            checking = subprocess.Popen([str(binary), "rpc", json.dumps(edit)], env=client.env,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            time.sleep(.3)
+            command(client, "connection", "edit", "renamed", "--name", "moved")
+            assert checking.poll() is None
+        finally:
+            os.kill(other_process.pid, signal.SIGCONT)
+        _, error = checking.communicate(timeout=15)
+        assert checking.returncode == 0, error
+        remote, = command(client, "connection", "list")["remotes"]
+        assert (remote["name"], remote["address"]) == ("moved", moved)
+        command(client, "connection", "edit", "moved", "--name", "renamed")
         assert server.rpc("list")["tabs"][0]["id"] == own["tab"]
         assert other.rpc("list")["tabs"] == []
         no_local_daemon(client)
