@@ -203,7 +203,8 @@ fn resolve_directory(request: &mut serde_json::Value) -> anyhow::Result<()> {
     let Ok(Directory(path)) = Directory::deserialize(&request["directory"]) else {
         return Ok(());
     };
-    if model::is_machine_directory(&path) {
+    // An empty path stays invalid. Joining it to a base would open the base itself.
+    if model::is_machine_directory(&path) || path.as_os_str().is_empty() {
         return Ok(());
     }
     if workspace {

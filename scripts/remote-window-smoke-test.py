@@ -571,6 +571,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
             assert result.returncode and "working directory" in result.stderr, result
         for request in new(target):
             assert opened(run(in_deleted_directory(deleted, *request))) == str(target)
+        assert "empty path" in command(a, "rpc", '{"method":"new","directory":""}', cwd=a.path, check=False)
 
     check_caller_directories()
     with scenario("requests for a window fail instead of reaching the local daemon when GTK is closed"):
