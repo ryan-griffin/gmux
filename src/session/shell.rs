@@ -1,6 +1,6 @@
 //! Recognize when the pane's shell is replaced, and find its jobs.
 
-use std::{cell::Cell, path::PathBuf, time::Duration};
+use std::{cell::Cell, collections::VecDeque, path::PathBuf, time::Duration};
 
 /// Identify the executed program image by the address of its random seed. Every exec
 /// places it anew, so running the same executable again gives another address. It is
@@ -94,6 +94,10 @@ impl Stat {
         let (_, fields) = self.0.rsplit_once(')')?;
         fields.split_ascii_whitespace().nth(number - 3)
     }
+
+    fn group(&self) -> Option<u32> {
+        self.field(5)?.parse().ok()
+    }
 }
 
 fn ignores(pid: u32, signal: libc::c_int) -> bool {
@@ -113,28 +117,45 @@ fn ignores(pid: u32, signal: libc::c_int) -> bool {
 /// Processes that ignore the hangup, such as those of `nohup`, outlive the pane. The
 /// kernel does not know about `disown`, so a disowned child still counts.
 pub(super) fn has_jobs(pid: u32) -> bool {
-    let Ok(threads) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
-        return false;
-    };
-    threads
+    children(pid).any(|child| is_job(child, pid))
+}
+
+fn children(pid: u32) -> impl Iterator<Item = u32> {
+    std::fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten()
         .flatten()
         .filter_map(|thread| std::fs::read_to_string(thread.path().join("children")).ok())
-        .any(|children| {
+        .flat_map(|children| {
             children
                 .split_ascii_whitespace()
                 .filter_map(|child| child.parse().ok())
-                .any(|child| is_job(child, pid))
+                .collect::<Vec<_>>()
         })
+}
+
+/// The members of a process group among the shell's descendants, nearest first. The
+/// group can belong to a shell started inside this one.
+pub(super) fn group_members(shell: u32, group: u32) -> impl Iterator<Item = u32> {
+    let mut parents = VecDeque::from([shell]);
+    std::iter::from_fn(move || {
+        parents.pop_front().map(|parent| {
+            let children: Vec<_> = children(parent).collect();
+            parents.extend(&children);
+            children
+        })
+    })
+    .flatten()
+    .filter(move |pid| Stat::read(*pid).and_then(|stat| stat.group()) == Some(group))
 }
 
 fn is_job(child: u32, shell: u32) -> bool {
     let Some(stat) = Stat::read(child) else {
         return false;
     };
-    let number = |field| stat.field(field).and_then(|value| value.parse().ok());
     !matches!(stat.field(3), Some("Z" | "X"))
-        && number(5).is_some_and(|group: u32| group != shell)
-        && number(6) == Some(shell)
+        && stat.group().is_some_and(|group| group != shell)
+        && stat.field(6).and_then(|session| session.parse().ok()) == Some(shell)
         && !ignores(child, libc::SIGHUP)
 }
 
