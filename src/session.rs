@@ -331,21 +331,19 @@ impl TerminalSession {
     pub(crate) fn progress_deadline(&self) -> Option<Instant> {
         self.engine.progress_deadline()
     }
-    fn pty_local_flags(&self) -> Option<libc::tcflag_t> {
+    fn pty_flags(&self) -> Option<libc::termios> {
         let fd = self.pty.as_ref()?.master.as_raw_fd();
         let mut termios = std::mem::MaybeUninit::<libc::termios>::zeroed();
         // tcgetattr initializes termios on success.
-        unsafe {
-            (libc::tcgetattr(fd, termios.as_mut_ptr()) == 0).then(|| termios.assume_init().c_lflag)
-        }
+        unsafe { (libc::tcgetattr(fd, termios.as_mut_ptr()) == 0).then(|| termios.assume_init()) }
     }
 
     fn pty_password_input(&self) -> bool {
         // Canonical input with echo disabled is commonly used for passwords.
         !self.exited
             && self
-                .pty_local_flags()
-                .is_some_and(|flags| flags & (libc::ICANON | libc::ECHO) == libc::ICANON)
+                .pty_flags()
+                .is_some_and(|flags| flags.c_lflag & (libc::ICANON | libc::ECHO) == libc::ICANON)
     }
     pub(crate) fn refresh_password_input(&mut self) -> bool {
         self.engine
@@ -951,10 +949,8 @@ impl TerminalSession {
         {
             update.errors.push(error.to_string());
         }
-        if self.engine.take_prompt()
-            && let Some(pid) = self.pid
-        {
-            self.shell.prompt(pid);
+        if self.engine.take_prompt() {
+            self.refresh_shell();
         }
         if self.engine.take_directory_update() {
             let previous = self.directory.clone();
@@ -1058,21 +1054,27 @@ impl TerminalSession {
         let foreground = self.foreground_pid() == Some(pid);
         if self.shell.replaced()
             && foreground
-            && shell::shows_prompt(pid, self.line_editing())
+            && shell::shows_prompt(pid, || self.line_editor())
             // The previous shell's last markers can still wait to be read. Check this
             // after the prompt, which follows them.
             && self.output_read()
-            && self.shell.accept()
         {
+            self.shell.accept();
+            // This belongs to the previous shell or to startup files.
             self.engine.clear_running_command();
         }
         // A foreground command makes the pane busy without its jobs.
         self.jobs = foreground && shell::has_jobs(pid);
     }
 
-    fn line_editing(&self) -> bool {
-        self.pty_local_flags()
-            .is_some_and(|flags| flags & libc::ICANON == 0)
+    /// Whether the terminal is set up for a line editor, which reads single keys and
+    /// tells Enter from Ctrl+J. Zsh swaps the two characters, others keep both as they
+    /// are. Builtins that only wait for a key still read Enter as a newline.
+    fn line_editor(&self) -> bool {
+        self.pty_flags().is_some_and(|flags| {
+            flags.c_lflag & libc::ICANON == 0
+                && flags.c_iflag & (libc::ICRNL | libc::INLCR) != libc::ICRNL
+        })
     }
 
     /// Whether the engine has seen everything written to the terminal so far.

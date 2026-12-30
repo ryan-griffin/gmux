@@ -28,8 +28,6 @@ impl Image {
 pub(super) struct ShellTracker {
     image: Option<Image>,
     replaced: bool,
-    /// Whether a prompt marker arrived since the replacement.
-    prompted: bool,
     used: Cell<bool>,
 }
 
@@ -38,7 +36,6 @@ impl ShellTracker {
         Self {
             image: pid.and_then(Image::read),
             replaced: false,
-            prompted: false,
             used: Cell::new(false),
         }
     }
@@ -65,22 +62,12 @@ impl ShellTracker {
         if current.is_some() && self.image.is_some() && current != self.image {
             self.image = current;
             self.replaced = true;
-            self.prompted = false;
         }
     }
 
-    /// Handle a prompt marker in the output.
-    pub(super) fn prompt(&mut self, pid: u32) {
-        self.observe(pid);
-        self.prompted = self.replaced;
-    }
-
     /// Accept the replacement as the pane's shell, now that it shows its prompt.
-    /// Return whether a command that still seems to run belongs to its predecessor
-    /// or startup files. A shell that marks its prompts reports its own commands.
-    pub(super) fn accept(&mut self) -> bool {
+    pub(super) fn accept(&mut self) {
         self.replaced = false;
-        !std::mem::take(&mut self.prompted)
     }
 }
 
@@ -144,10 +131,10 @@ fn is_job(child: u32, shell: u32) -> bool {
         && !ignores(child, libc::SIGHUP)
 }
 
-/// Whether an interactive shell runs here and shows its prompt. `editing` tells
-/// whether the terminal passes on each key, as line editors require. Anything
-/// unfamiliar, such as a script, a command, or an unknown option, does not count.
-pub(super) fn shows_prompt(pid: u32, editing: bool) -> bool {
+/// Whether an interactive shell runs here and shows its prompt. `line_editor` tells
+/// whether the terminal is set up for one. Anything unfamiliar, such as a script, a
+/// command, or an unknown option, does not count.
+pub(super) fn shows_prompt(pid: u32, line_editor: impl FnOnce() -> bool) -> bool {
     let proc = PathBuf::from(format!("/proc/{pid}"));
     let Ok(executable) = std::fs::read_link(proc.join("exe")) else {
         return false;
@@ -156,26 +143,28 @@ pub(super) fn shows_prompt(pid: u32, editing: bool) -> bool {
         .file_name()
         .and_then(|name| name.to_str())
         .map(|name| name.strip_suffix(" (deleted)").unwrap_or(name));
-    let expected = match name {
-        Some("bash" | "zsh" | "ksh" | "fish" | "nu" | "tcsh") => editing,
-        // These can prompt without a line editor.
-        Some("sh" | "dash") => true,
-        _ => false,
-    };
-    expected
+    // These can prompt without a line editor.
+    let basic = matches!(name, Some("sh" | "dash"));
+    (basic || matches!(name, Some("bash" | "zsh" | "ksh" | "fish" | "nu" | "tcsh")))
         && reads_terminal(&proc)
         && plain_command_line(&proc)
         // Job control makes interactive shells ignore this. Scripts do not, even when
         // they arrive on standard input and take the terminal back later.
         && ignores(pid, libc::SIGTSTP)
         && !waits_for_command(&proc)
+        // Check this last. A command that has just ended may have set up the terminal.
+        && (basic || line_editor())
 }
 
-/// Whether the shell sleeps until a child changes. Startup files can run full-screen
-/// programs, which read keys directly and can share the shell's process group.
+/// Whether the shell sleeps until a child changes or writes to a pipe. Startup files
+/// can run full-screen programs, which set up the terminal like a line editor and can
+/// share the shell's process group.
 fn waits_for_command(proc: &Path) -> bool {
-    std::fs::read_to_string(proc.join("wchan"))
-        .is_ok_and(|function| function == "do_wait" || function.starts_with("sigsuspend"))
+    std::fs::read_to_string(proc.join("wchan")).is_ok_and(|function| {
+        ["do_wait", "sigsuspend", "pipe_read"]
+            .iter()
+            .any(|wait| function.contains(wait))
+    })
 }
 
 fn reads_terminal(proc: &Path) -> bool {
