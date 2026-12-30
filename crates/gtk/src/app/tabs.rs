@@ -597,6 +597,8 @@ impl Ui {
             .map(|w| w.id)
             .with_context(|| format!("Pane {id} does not exist"))?;
         let focused = self.focus_widget();
+        // Its terminal cannot notice the focus leaving while it is being removed.
+        self.pane(Some(id))?.discard_composition();
         self.sessions.borrow_mut().close(id);
         let was_active = self.active.get() == Some(tab);
         let remaining = {

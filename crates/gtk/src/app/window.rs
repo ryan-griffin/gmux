@@ -937,7 +937,12 @@ impl Ui {
             directory,
             directory_base,
             workspace: self.selected_workspace(),
-            requested: self.controller.borrow_mut().request_reveal(),
+            // As in `command_on`
+            requested: if self.awaits_pane() {
+                0
+            } else {
+                self.controller.borrow_mut().request_reveal()
+            },
         });
         drop(launches);
         self.open_ready_directories();

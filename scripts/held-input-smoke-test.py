@@ -13,12 +13,22 @@ from cargo_test_support import cargo_binary
 from test_support import AppFixture, create_tab_when_connected, delayed_saves, scenario, wait_for
 from wayland_test_support import WaylandInput, ensure_wayland_session
 
+artifacts = Path(__file__).resolve().parent.parent / "artifacts"
+# A US layout whose grave key is a dead acute accent
+layouts = artifacts / "held-input-xkb"
+(layouts / "symbols").mkdir(parents=True, exist_ok=True)
+(layouts / "symbols/us").write_text("""default partial alphanumeric_keys xkb_symbols "basic" {
+    include "%S/us(basic)"
+    key <TLDE> { [ dead_acute, asciitilde ] };
+};
+""")
+os.environ["XKB_CONFIG_EXTRA_PATH"] = str(layouts)
 ensure_wayland_session()
 RETURN, ESCAPE, TAB, RIGHT, CONTROL, SHIFT = 0xff0d, 0xff1b, 0xff09, 0xff53, 0xffe3, 0xffe1
-artifacts = Path(__file__).resolve().parent.parent / "artifacts"
-artifacts.mkdir(exist_ok=True)
+DEAD_ACUTE = 0xfe51
 
-with AppFixture(dict(desktop_notifications=False), prefix="gmux-held-", env={"GTK_A11Y": "none"}) as fixture, \
+with AppFixture(dict(desktop_notifications=False, show_pane_titles=True), prefix="gmux-held-",
+                env={"GTK_A11Y": "none", "GTK_IM_MODULE": "gtk-im-context-simple"}) as fixture, \
         AppFixture(prefix="gmux-held-remote-") as remote, (artifacts / "held-input-smoke.log").open("w") as log, \
         WaylandInput() as native:
     remote_address = remote.start_server(cargo_binary("gmux"), stdout=log, stderr=log)
@@ -73,7 +83,7 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-held-", env={"GT
 
     def type_text(text):
         for char in text:
-            native.tap(RETURN if char == "\n" else ord(char))
+            native.tap({"\n": RETURN, "´": DEAD_ACUTE}.get(char) or ord(char))
 
     def created_since(before, count=1):
         return sorted(wait_for(lambda: len(panes() - before) == count and panes() - before,
@@ -150,21 +160,23 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-held-", env={"GT
         select(main.pane)
 
     with scenario("another program's tab does not take the place of the user's"):
-        before = panes()
-        with delayed_saves(fixture):
-            shortcut("t")
-            type_text("touch ")
-            # This waits for the save as well, so leave its reply for later.
-            fixture.start(cargo_binary("gmux"), "new", "--name", "Other", stdout=log, stderr=log)
-            time.sleep(.5)
-            type_text("sha")
-        created = created_since(before, 2)
-        wait_for(lambda: created[1] in shown())
-        type_text("red\n")
-        expect_file("shared", "The new tab received only part of its input")
-        assert focused(created[0]), "Another program's tab took the focus"
-        close(*created)
-        select(main.pane)
+        for name, *command in (("shared", "gmux", "new", "--name", "Other"),
+                               ("launched", "gmux-gtk", "--directory", str(fixture.path))):
+            before = panes()
+            with delayed_saves(fixture):
+                shortcut("t")
+                type_text("touch ")
+                # This waits for the save as well, so leave its reply for later.
+                fixture.start(cargo_binary(command[0]), *command[1:], stdout=log, stderr=log)
+                time.sleep(.8)
+                type_text(name[:3])
+            created = created_since(before, 2)
+            wait_for(lambda: created[1] in shown())
+            type_text(name[3:] + "\n")
+            expect_file(name, "The new tab received only part of its input")
+            assert focused(created[0]), "Another program's tab took the focus"
+            close(*created)
+            select(main.pane)
 
     with scenario("early keys answer the confirmation instead of reaching the running program"):
         for start in (lambda: shortcut("w"), lambda: fixture.rpc("action", name="close-active-tab"),
@@ -204,6 +216,19 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-held-", env={"GT
         wait_for(lambda: focused(main.pane))
         type_text(" more\nlast\n")
         main.expect("back\nnext\nlast\n", "The program received the rest of a line typed in the confirmation")
+        # Neither must an accent that was typed before it.
+        with stopped(daemon):
+            shortcut("w")
+            time.sleep(.2)
+            type_text("´")
+            time.sleep(.2)
+        wait_for(lambda: not focused(main.pane))
+        time.sleep(.6)
+        native.tap(ESCAPE)
+        wait_for(lambda: focused(main.pane))
+        time.sleep(1.2)
+        type_text("end\n")
+        main.expect("back\nnext\nlast\nend\n", "A discarded accent changed later input")
 
     with scenario("input typed while a pane closes reaches the pane that takes over once, in order"):
         for confirm in (False, True):
@@ -229,6 +254,67 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-held-", env={"GT
             main.expect(expected, "The next pane did not receive the input")
             assert closing not in panes() and focused(main.pane)
             assert program is None or program.text() == "", "The closing program received input"
+
+    with scenario("closing from outside the terminal also keeps a line whole"):
+        shell = new_tab("Shell")
+
+        def close_from_row():
+            fixture.rpc("action", name="search-tabs")
+            wait_for(lambda: not focused(closing))
+            time.sleep(.3)
+            native.tap(TAB)
+            time.sleep(.2)
+            shortcut("w")
+
+        def close_from_button():
+            native.move(1175, 180)
+            time.sleep(.2)
+            native.button(True)
+            native.button(False)
+
+        for name, create, start in (("row", lambda: new_tab("Row"), close_from_row),
+                                    ("button", lambda: split(shell), close_from_button)):
+            closing = create()
+            with delayed_saves(fixture):
+                start()
+                time.sleep(.1)
+                type_text(f"touch {name}´e")
+                time.sleep(.3)
+                assert closing in panes()
+            wait_for(lambda: closing not in shown(), message=f"{name}: The pane did not close")
+            type_text("1\n")
+            expect_file(f"{name}é1", f"{name}: The next pane received only part of a command")
+
+        close(shell)
+        select(main.pane)
+
+    with scenario("a line whose accent is lost with its pane is discarded whole"):
+        shell = new_tab("Shell")
+        for name, create in (("pane", lambda: split(shell)), ("tab", lambda: new_tab("Accent"))):
+            closing = create()
+            with delayed_saves(fixture):
+                shortcut("w")
+                type_text(f"touch {name}´")
+                time.sleep(.3)
+                assert closing in panes()
+            wait_for(lambda: closing not in shown())
+            type_text(f"e; touch {name}2\ntouch {name}-next\n")
+            expect_file(f"{name}-next", f"{name}: Input stayed blocked")
+            left = {p.name for p in fixture.home.glob(f"{name}*")}
+            assert left == {f"{name}-next"}, f"{name}: Part of a command ran: {left}"
+        # An accent typed just before New Tab must not change the command for the new pane.
+        before = panes()
+        type_text("´")
+        with delayed_saves(fixture):
+            shortcut("t")
+            type_text("touch new1; touch new2\ntouch new-next\n")
+            time.sleep(.2)
+        pane, = created_since(before)
+        expect_file("new-next", "Input stayed blocked")
+        assert not list(fixture.home.glob("new?")), "Part of a command ran"
+        close(pane)
+        close(shell)
+        select(main.pane)
 
     with scenario("a line is discarded whole if its place becomes unclear"):
         @contextmanager

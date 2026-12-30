@@ -443,10 +443,7 @@ impl Terminal {
         let weak = Rc::downgrade(self);
         focus.connect_leave(move |_| {
             if let Some(t) = weak.upgrade() {
-                if !t.im.preedit_string().0.is_empty() {
-                    // Text that is being composed is lost.
-                    (t.hold)(t.id, None);
-                }
+                t.discard_composition();
                 t.im.focus_out();
                 if t.session.borrow().mode(1004) {
                     let _ = t.session.borrow().report_focus(false);
