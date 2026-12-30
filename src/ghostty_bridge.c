@@ -157,6 +157,7 @@ struct GmuxEngine {
     bool status_reported;
     bool history_pruned;
     bool history_erased;
+    bool has_checkpoint;
     uint8_t erase_tail[3];
     uint64_t restored_history;
     GhosttyTrackedGridRef checkpoint_row;
@@ -1131,6 +1132,8 @@ static bool primary_history_rows(GhosttyTerminal terminal, size_t *rows) {
 // Eviction clamps a discarded reference to the first cell. Track the second cell
 // so that losing even the first row is detectable, however it has rewrapped.
 static void track_checkpoint(GmuxEngine *e) {
+    // Clears count even when a full-screen program leaves no row to track.
+    e->has_checkpoint = true;
     ghostty_tracked_grid_ref_free(e->checkpoint_row);
     e->checkpoint_row = NULL;
     GhosttyPoint point = {.tag=GHOSTTY_POINT_TAG_SCREEN, .value.coordinate={1, 0}};
@@ -1155,7 +1158,7 @@ bool gmux_engine_checkpoint_stale(GmuxEngine *e) {
 // Whether the tracked history was cleared, rather than evicted by later output.
 bool gmux_engine_checkpoint_cleared(GmuxEngine *e) { return e->history_erased; }
 
-static bool tracks_erase(GmuxEngine *e) { return e->checkpoint_row && !e->history_erased; }
+static bool tracks_erase(GmuxEngine *e) { return e->has_checkpoint && !e->history_erased; }
 
 // Clearing a screen without history discards no rows, so its tracked reference
 // survives. Find the CSI 3 J that ends a clear, or a full reset, even when reads
@@ -1555,7 +1558,7 @@ int gmux_engine_clear_screen(GmuxEngine *e) {
     const char clear[] = "\x1b[2J\x1b[3J\x1b[H";
     e->text_generation++;
     e->history_reset++;
-    e->history_erased = e->checkpoint_row != NULL;
+    e->history_erased = e->has_checkpoint;
     shell_clear(e);
     ghostty_terminal_vt_write(e->terminal, (const uint8_t *)clear, sizeof(clear) - 1);
     gmux_engine_clear_selection(e);
