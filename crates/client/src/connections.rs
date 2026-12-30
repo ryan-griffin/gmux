@@ -155,6 +155,11 @@ fn configuration_request(body: Value) -> anyhow::Result<ConfigurationRequest> {
         body["method"].as_str(),
         Some("connection-edit" | "connection-remove")
     ) {
+        anyhow::ensure!(
+            body.get("connection").is_none(),
+            "{} manages this computer's own configuration; omit connection",
+            body["method"].as_str().unwrap_or("This request")
+        );
         gmux_protocol::control::reject_destination(&body)?;
     }
     Ok(serde_json::from_value(body)?)
