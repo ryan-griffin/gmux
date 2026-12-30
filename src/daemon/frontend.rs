@@ -2722,7 +2722,7 @@ mod tests {
     }
 
     #[test]
-    fn alternate_scroll_follows_the_active_screen_and_mode_only_updates() {
+    fn metadata_follows_the_active_screen_and_mode_only_updates() {
         let mut daemon = Daemon::empty_for_test();
         daemon.sessions.insert(1, session(1));
         let (mut frontend, peer) = client((80, 24, 8, 16, 640, 384));
@@ -2742,6 +2742,20 @@ mod tests {
             update(&mut daemon, &mut frontend, false);
             let pane = read_pane(&mut peer);
             assert_eq!(pane.header.meta.modes[2], alternate, "{output:?}");
+        }
+        for (output, shift_capture) in [
+            ("\x1b[>1s", true),
+            ("\x1b[>0s", false),
+            ("\x1b[>1s", true),
+            ("\x1b[>s", false),
+            ("\x1b[>1s", true),
+            ("\x1bc", false),
+        ] {
+            let (changed, _) = daemon.sessions.get_mut(&1).unwrap().feed(output.as_bytes());
+            frontend.panes.get_mut(&1).unwrap().terminal_changed = changed;
+            update(&mut daemon, &mut frontend, false);
+            let pane = read_pane(&mut peer);
+            assert_eq!(pane.header.meta.modes[3], shift_capture, "{output:?}");
         }
     }
 

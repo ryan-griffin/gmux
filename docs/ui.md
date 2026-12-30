@@ -68,6 +68,12 @@ fixed until release, so releasing Ctrl during a drag does not change the selecti
 Ctrl+click on a link still opens it; Ctrl+Shift+drag can start a rectangle there.
 Keyboard Shortcuts describes the rectangle gesture under Copy Selection.
 
+A program that captures mouse input can also ask for it while Shift is held, with
+XTSHIFTESCAPE (`CSI > 1 s`). Shift+click, drag, right-click, and scroll then go to
+the program, including Ctrl+Shift+drag. The Menu key, Shift+F10, Ctrl+Shift+A, and
+Ctrl+click on a link keep working in Gmux. Shift returns to Gmux when the program
+turns this off, stops capturing the mouse, or exits, or when the terminal is reset.
+
 Ctrl+Shift+A selects the active screen’s text, including retained history.
 On the alternate screen, the primary screen’s history stays separate.
 With a selection, hold Shift and use Left or Right to move the free end by
@@ -94,7 +100,8 @@ the viewport map stores targets, not OSC 8 logical link IDs. Ctrl+primary-click
 opens it with the platform URI launcher. Other modifiers keep terminal input and
 selection behavior. Copy Link Address appears in the context menu for a link;
 the Menu key or Shift+F10 targets the displayed terminal cursor. Shift+secondary-click
-still opens Terminal Actions when a program captures mouse input. A menu keeps
+still opens Terminal Actions when a program captures mouse input, unless it also
+captures Shift. A menu keeps
 the address captured when it opened, even if output changes underneath it.
 
 Link actions follow the last painted viewport, including its scroll position,

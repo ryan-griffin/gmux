@@ -18,7 +18,7 @@ fn packet() -> Packet {
                 directory: PathBuf::from("/tmp"),
                 title: "shell".into(),
                 size: (2, 3),
-                modes: [false, true, true],
+                modes: [false, true, true, true],
                 ..Default::default()
             },
             scroll_serial: 42,

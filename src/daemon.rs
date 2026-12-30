@@ -324,6 +324,7 @@ impl Daemon {
                 session.mode(0),
                 session.mode(1004),
                 session.alternate_scroll(),
+                session.mouse_shift_capture(),
             ],
         }
     }

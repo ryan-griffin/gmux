@@ -648,9 +648,13 @@ impl Terminal {
             self.report_error("Could not send mouse input", &error.to_string());
         }
     }
-    /// Whether the program receives mouse input. Shift keeps it in the terminal.
+    /// Whether the program receives mouse input. Shift keeps it in the terminal
+    /// unless a running program asked for it.
     fn reports_mouse(&self, modifiers: gdk::ModifierType) -> bool {
-        !modifiers.contains(gdk::ModifierType::SHIFT_MASK) && self.session.borrow().mode(0)
+        let session = self.session.borrow();
+        session.mode(0)
+            && (!modifiers.contains(gdk::ModifierType::SHIFT_MASK)
+                || session.mouse_shift_capture() && !session.exited())
     }
     /// Returns whether the press was reported. A button that touch or a pointer
     /// already holds is not reported again.

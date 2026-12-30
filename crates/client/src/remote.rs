@@ -1308,6 +1308,10 @@ impl RemoteSession {
     pub fn alternate_scroll(&self) -> bool {
         self.viewport.meta().modes[2]
     }
+    /// Whether the program asked for mouse input with Shift held.
+    pub fn mouse_shift_capture(&self) -> bool {
+        self.viewport.meta().modes[3]
+    }
     pub fn mode(&self, mode: i32) -> bool {
         match mode {
             0 => self.viewport.meta().modes[0],

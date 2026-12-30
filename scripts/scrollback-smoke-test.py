@@ -319,7 +319,7 @@ with AppFixture({"appearance": "dark"}, prefix="gmux-scrollback-") as fixture, (
         frame = header["frame"]
         assert (frame["cols"], frame["rows"], frame["cursor_style"], frame["cursor_blink"]) == (42, 12, 1, 0), frame
         assert frame["cursor_visible"]
-        assert header["meta"]["modes"] == [False, False, False]
+        assert header["meta"]["modes"] == [False, False, False, False]
         assert probe.cell_values[1, 5][0:2] == ("P", bytes([12, 34, 56]))
         assert probe.cell_values[7, 5][0] == "B"
         reply = fixture.rpc("links", pane=pane)
