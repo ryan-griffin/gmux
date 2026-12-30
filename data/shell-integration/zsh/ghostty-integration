@@ -304,7 +304,10 @@ _ghostty_deferred_init() {
     (( $+functions[_ghostty_zle_line_init] )) || _ghostty_zle_line_init() { builtin true; }
     functions[_ghostty_zle_line_init]="
         if [[ \$PS1 != *$'%{\\e]133;A'* ]]; then
-            builtin print -nu \$_ghostty_fd '\\e]133;P;k=i\\a\\e]133;B\\a'
+            # Gmux: a PS2 line continues the prompt, so it must not start a new one.
+            builtin local kind=i
+            [[ \$CONTEXT == cont ]] && kind=s
+            builtin print -nu \$_ghostty_fd '\\e]133;P;k='\$kind'\\a\\e]133;B\\a'
         fi
     "${functions[_ghostty_zle_line_init]}
 

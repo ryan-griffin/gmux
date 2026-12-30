@@ -498,6 +498,28 @@ for args in [
 ]:
     prompt_text_is_not_output(*args)
 
+with scenario("Zsh Clear Screen keeps earlier input lines when a theme replaces the marked prompt"):
+    with AppFixture(prefix="gmux-zsh-theme-") as f:
+        f.env.update(SHELL=shutil.which("zsh"), ZDOTDIR=str(f.home), GMUX_RESOURCES_DIR=str(root / "data"))
+        (f.home / ".zshrc").write_text("PS2='continued> '\ntheme() { PS1='THEME> ' }\nzle -N zle-line-init theme\n")
+        f.start_server(binary, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        pane = f.rpc("new", directory=str(f.home))["pane"]
+        client = Client(f, pane)
+        text = lambda: f.rpc("read", pane=pane)["text"]
+        try:
+            wait_for(lambda: f.rpc("metadata", pane=pane)["meta"]["command"]["phase"] == "input")
+            f.rpc("send", pane=pane, text=":", enter=True)
+            wait_for(lambda: "THEME>" in text())
+            f.rpc("send", pane=pane, text="touch marker; for i in 1 2", enter=True)
+            wait_for(lambda: "continued>" in text())
+            f.rpc("send", pane=pane, text="do echo $i")
+            wait_for(lambda: "do echo $i" in text())
+            client.send("clear-screen")
+            client.barrier("cleared")
+            assert "touch marker" in text() and "do echo $i" in text(), text()
+        finally:
+            client.close()
+
 with AppFixture(prefix="gmux-semantic-") as f:
     address = f.start_server(binary, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pane = f.rpc("new", directory=str(f.path))["pane"]
