@@ -251,7 +251,9 @@ def busy_state(shell, integration):
         with scenario(f"{label} a restarted shell is idle at its prompt"):
             key = "read -rsk1 answer" if shell == "zsh" else "read -rsn1 answer"
             menu = "answer=$(sh -c 'stty raw; echo >/dev/tty; echo STARTING >/dev/tty; head -c1; stty sane')"
-            for restart, question in ((shell, f"echo STARTING; {key}"), (f"{shell} -l", menu)):
+            # Without a line editor, as in dash, the terminal looks the same while a file runs.
+            plain = (f"env ENV={startup} sh", "echo STARTING; read -r answer")
+            for restart, question in ((shell, f"echo STARTING; {key}"), (f"{shell} -l", menu), plain):
                 startup.write_text(f"{question}\n{prompt}")
                 send("clear")
                 wait_for(lambda: at_prompt() and not shows("STARTING"))
