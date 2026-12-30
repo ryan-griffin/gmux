@@ -1,6 +1,6 @@
 Drive Kitty animations for visible images and report changed frames.
 
-Upstream base: 0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec (vt-1.0.0)
+Upstream base: 58deb5fb92503433c9da25047f9e7932b0ef1a2c (vt-1.1.0)
 
 --- a/src/terminal/kitty/graphics_storage.zig
 +++ b/src/terminal/kitty/graphics_storage.zig

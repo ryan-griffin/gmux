@@ -1,0 +1,45 @@
+Keep a prompt in scrollback when its command clears the screen before printing.
+
+Upstream base: 58deb5fb92503433c9da25047f9e7932b0ef1a2c (vt-1.1.0)
+
+--- a/src/terminal/Terminal.zig
++++ b/src/terminal/Terminal.zig
+@@ -4504,13 +4504,8 @@
+ /// received OSC 133 prompt or input marks has no prompt rows, so the
+ /// erase is a plain clear. See #905.
+ ///
+-/// The erase is also a plain clear while a command is running, that is,
+-/// after OSC 133;C marks the start of its output. Then the erase comes
+-/// from the command, not from Ctrl+L at a prompt. For example, macOS
+-/// `clear` sends `CSI 3 J CSI H CSI 2 J`: it erases the scrollback and
+-/// then the screen. The prompt it was typed at is the last non-blank
+-/// row, so without this check the screen would be scrolled into the
+-/// scrollback that was just erased.
++/// The erase also scrolls when a command clears the screen before it
++/// prints anything, because its prompt is then the last non-blank row.
+ ///
+ /// For example, with a shell that marks its prompts:
+ ///
+@@ -4553,9 +4548,9 @@
+         },
+
+         .complete => {
+-            // Scroll first if the last non-blank row is a prompt and no
+-            // command is running. See "Clearing at a prompt" in the doc
+-            // comment.
++            // Scroll first if the last non-blank row is a prompt, even while
++            // a command is running. The host finds that command's output by
++            // its prompt, which a plain clear would erase.
+             //
+             // The `seen` check matters for speed. Without it, every erase
+             // walks up from the bottom row and reads each cell of each
+@@ -4563,8 +4558,7 @@
+             // the screen often would pay that cost on every frame, even
+             // though no row can be a prompt.
+             if (self.screens.active_key == .primary and
+-                self.screens.active.semantic_prompt.seen and
+-                self.screens.active.cursor.semantic_content != .output)
++                self.screens.active.semantic_prompt.seen)
+             at_prompt: {
+                 // Go from the bottom of the active up and see if we're
+                 // at a prompt.

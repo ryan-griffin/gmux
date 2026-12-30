@@ -20,11 +20,11 @@ ROOT = Path(__file__).resolve().parent.parent
 DEPS = ROOT / ".deps"
 PREFIX = DEPS / "ghostty"
 CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "gmux/libghostty"
-VERSION = "1.0.0"
-# Peeled vt-1.0.0 tag. Checkpoints require this exact source revision.
-REVISION = "0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec"
-SOURCE_SHA256 = "4a6ef758be721923e1969e7b81b443dcc92d8dd3fb5a39600c03a8817a753676"
-DEPS_SHA256 = "4d5ea5e448e4c7ea8fb55ccbaa8668f2a97d44f438cee831e2b7ecd162d85c29"
+VERSION = "1.1.0"
+# Peeled vt-1.1.0 tag. Checkpoints require this exact source revision.
+REVISION = "58deb5fb92503433c9da25047f9e7932b0ef1a2c"
+SOURCE_SHA256 = "e6bc7f1299b57c74c61fbf8d8a05cc102974d0a848731dae568bb7a362eee570"
+DEPS_SHA256 = "a4165a3ad16193a0740eb77d1b1379d43cfd90f42d42a89bf74ce21794eb5ac8"
 # Wuffs package in the release dependency archive.
 WUFFS_PACKAGE = "N-V-__8AAP5JWgCGP_AD0teWpa4krRvE9VPZzvviGdbmN4jI"
 # Must match the source's build.zig.zon and src/build/zig.zig requirement.
@@ -46,7 +46,8 @@ PATCHES = [ROOT / "scripts/patches/ghostty-media-keys.patch",
            ROOT / "scripts/patches/ghostty-zero-width-dirty.patch",
            ROOT / "scripts/patches/ghostty-default-colors-dirty.patch",
            ROOT / "scripts/patches/ghostty-column-mode.patch",
-           ROOT / "scripts/patches/ghostty-erase-above.patch"]
+           ROOT / "scripts/patches/ghostty-erase-above.patch",
+           ROOT / "scripts/patches/ghostty-command-clear.patch"]
 
 
 def download(url, destination, checksum):

@@ -67,7 +67,9 @@ along with up to 4,096 images, 4,096 placements, and
 limit, unused images are evicted first. The daemon shares a 256 MiB retained
 pixel budget across all screens and makes room within the requesting screen.
 Each transfer can buffer or inflate up
-to 34 MiB. Each viewport draws up to 4,096 regions, giving fixed and
+to 34 MiB, and a chunked transfer fails once its chunks exceed the 32 MiB screen
+limit. An image being replaced stays visible until its replacement finishes or
+fails. Each viewport draws up to 4,096 regions, giving fixed and
 relative placements priority over Unicode placeholder runs. A frontend receives
 pixel data only when a visible image generation is absent from its previous
 viewport. The GTK renderer reuses textures for retained generations and draws

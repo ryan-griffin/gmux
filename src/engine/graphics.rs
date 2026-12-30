@@ -142,7 +142,7 @@ fn oversized_apc_releases_transfer_credit_before_its_terminator() {
 
 #[cfg(test)]
 #[test]
-fn failed_final_chunks_release_storage_and_allow_new_uploads() {
+fn oversized_chunked_uploads_release_storage_and_allow_new_uploads() {
     use super::Engine;
 
     let budget = Rc::new(GraphicsBudget::default());
@@ -163,10 +163,68 @@ fn failed_final_chunks_release_storage_and_allow_new_uploads() {
         assert_eq!(unsafe { (*budget.0.get()).transfer_bytes }, 0);
         assert_eq!(
             engine.take_events().0,
-            b"\x1b_Gi=1;EINVAL: invalid data\x1b\\"
+            b"\x1b_Gi=1;ENOMEM: out of memory\x1b\\"
         );
         engine.write(image);
         assert_eq!(engine.take_events().0, b"\x1b_Gi=1;OK\x1b\\");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn replaced_images_stay_until_their_transmission_ends() {
+    use super::{Engine, kitty_media::Completion};
+
+    let budget = Rc::new(GraphicsBudget::new(128, 32, 0));
+    let mut engine = Engine::new().unwrap();
+    engine.attach_graphics_budget(budget.clone());
+    engine
+        .enable_local_graphics_transfers(&std::env::temp_dir())
+        .unwrap();
+    let bytes = |engine: &Engine| engine.memory_usage().unwrap().image_bytes;
+    let image = b"\x1b_Ga=t,i=1,f=32,s=1,v=1,q=1;/wAA/w==\x1b\\";
+    let chunk = b"\x1b_Ga=t,i=1,f=32,s=1,v=2,m=1;/wAA/w==\x1b\\";
+    // The first 8 bytes of Cargo.toml, relative to the package root.
+    let file = b"\x1b_Ga=t,i=1,f=32,s=1,v=2,t=f,S=8;Q2FyZ28udG9tbA==\x1b\\";
+
+    engine.write(image);
+    engine.write(chunk);
+    assert_eq!(bytes(&engine), 4);
+    engine.write(b"\x1b_Gm=0;/wAA/w==\x1b\\");
+    assert_eq!(engine.take_events().0, b"\x1b_Gi=1;OK\x1b\\");
+    assert_eq!(bytes(&engine), 8);
+
+    // A truncated replacement removes the old image and releases its chunks.
+    engine.write(image);
+    engine.write(chunk);
+    engine.write(b"\x1b_Gm=0;/w==\x1b\\");
+    assert_eq!(
+        engine.take_events().0,
+        b"\x1b_Gi=1;EINVAL: invalid data\x1b\\"
+    );
+    assert_eq!(bytes(&engine), 0);
+    assert_eq!(unsafe { (*budget.0.get()).transfer_bytes }, 0);
+
+    for (read, response, size) in [
+        (true, b"\x1b_Gi=1;OK\x1b\\".as_slice(), 8),
+        (
+            false,
+            b"\x1b_Gi=1;ETIMEDOUT: image media read timed out\x1b\\",
+            0,
+        ),
+    ] {
+        engine.write(image);
+        engine.feed(file);
+        let request = engine.take_kitty_media().unwrap();
+        assert_eq!(bytes(&engine), 4);
+        let result = if read {
+            Completion::Read(request.read())
+        } else {
+            Completion::TimedOut
+        };
+        engine.finish_kitty_media(&request, result);
+        assert_eq!(engine.take_events().0, response);
+        assert_eq!(bytes(&engine), size);
     }
 }
 

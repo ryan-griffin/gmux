@@ -1,5 +1,5 @@
 Allow asynchronous clipboard reads without blocking unrelated terminals.
-Upstream base: 0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec (vt-1.0.0)
+Upstream base: 58deb5fb92503433c9da25047f9e7932b0ef1a2c (vt-1.1.0)
 
 --- a/include/ghostty/vt/terminal.h
 +++ b/include/ghostty/vt/terminal.h

@@ -418,6 +418,22 @@ fn captured_output_rejects_cells_erased_inside_the_next_command() {
 }
 
 #[test]
+fn output_after_a_command_clears_the_screen_belongs_to_that_command() {
+    let mut e = terminal();
+    e.resize(20, 8, 0, 0).unwrap();
+    for i in 0..8 {
+        command(&mut e, &format!("old{i}"));
+    }
+    command(&mut e, "\x1b[H\x1b[2Jnew");
+    e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+    e.select_output(None).unwrap();
+    assert_eq!(e.copy().unwrap(), "new");
+    // Eight commands of two rows and the ninth prompt are in scrollback.
+    e.select_output(Some((0, 17))).unwrap();
+    assert_eq!(e.copy().unwrap(), "new");
+}
+
+#[test]
 fn screen_clear_preserves_captured_output_moved_into_native_history() {
     // Filled screens and partially filled prompt screens both scroll-clear.
     for (rows, commands) in [(3, 8), (10, 2)] {

@@ -1,14 +1,14 @@
 # Native terminal library
 
-Gmux builds [libghostty-vt 1.0.0](https://lib.ghostty.org/vt/1.0.0/) from its
+Gmux builds [libghostty-vt 1.1.0](https://lib.ghostty.org/vt/1.1.0/) from its
 official source and dependency tarballs. The release corresponds to commit
-`0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec`, the peeled `vt-1.0.0` tag.
-Both archives come from `https://release.files.ghostty.org/libghostty-vt/1.0.0/`:
+`58deb5fb92503433c9da25047f9e7932b0ef1a2c`, the peeled `vt-1.1.0` tag.
+Both archives come from `https://release.files.ghostty.org/libghostty-vt/1.1.0/`:
 
 | Archive | SHA-256 |
 | --- | --- |
-| `libghostty-vt-1.0.0.tar.gz` | `4a6ef758be721923e1969e7b81b443dcc92d8dd3fb5a39600c03a8817a753676` |
-| `libghostty-vt-1.0.0-deps.tar.gz` | `4d5ea5e448e4c7ea8fb55ccbaa8668f2a97d44f438cee831e2b7ecd162d85c29` |
+| `libghostty-vt-1.1.0.tar.gz` | `e6bc7f1299b57c74c61fbf8d8a05cc102974d0a848731dae568bb7a362eee570` |
+| `libghostty-vt-1.1.0-deps.tar.gz` | `a4165a3ad16193a0740eb77d1b1379d43cfd90f42d42a89bf74ce21794eb5ac8` |
 
 The bootstrap pins Zig 0.17.0 and its Linux x86-64 and AArch64 archive checksums.
 
@@ -65,7 +65,10 @@ when the default colors or reverse video change. The [column-mode
 patch](../scripts/patches/ghostty-column-mode.patch) keeps the pane's width when
 a program sets DECCOLM, since the size owner controls the grid. The [erase-above
 patch](../scripts/patches/ghostty-erase-above.patch) lets Clear Screen keep the rows
-that hold unfinished input. An external
+that hold unfinished input. The [command-clear
+patch](../scripts/patches/ghostty-command-clear.patch) moves the screen into
+scrollback when a command clears it before printing, so the command's output can
+still be found from its prompt. An external
 `GHOSTTY_PREFIX` must provide this exact revision with the integration patches.
 Ghostty implementation types stay inside the C bridge; Rust and frontend clients
 use Gmux's declarations.

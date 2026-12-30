@@ -78,6 +78,6 @@ rule used by CLI and socket status. Progress arrives through pane metadata;
 progress alone does not change client viewport or text revisions.
 
 The implementation uses the pinned
-[callback API](https://github.com/ghostty-org/ghostty/blob/0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec/include/ghostty/vt/terminal.h),
-[reset effect](https://github.com/ghostty-org/ghostty/blob/0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec/src/terminal/stream_terminal.zig),
-and [15-second timeout](https://github.com/ghostty-org/ghostty/blob/0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec/src/apprt/gtk/class/surface.zig).
+[callback API](https://github.com/ghostty-org/ghostty/blob/58deb5fb92503433c9da25047f9e7932b0ef1a2c/include/ghostty/vt/terminal.h),
+[reset effect](https://github.com/ghostty-org/ghostty/blob/58deb5fb92503433c9da25047f9e7932b0ef1a2c/src/terminal/stream_terminal.zig),
+and [15-second timeout](https://github.com/ghostty-org/ghostty/blob/58deb5fb92503433c9da25047f9e7932b0ef1a2c/src/apprt/gtk/class/surface.zig).

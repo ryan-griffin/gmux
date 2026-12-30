@@ -1,6 +1,6 @@
 Defer Kitty filesystem transfers to the embedding application.
 
-Upstream base: 0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec (vt-1.0.0)
+Upstream base: 58deb5fb92503433c9da25047f9e7932b0ef1a2c (vt-1.1.0)
 
 --- a/src/terminal/kitty/graphics_command.zig
 +++ b/src/terminal/kitty/graphics_command.zig
@@ -310,17 +310,27 @@ Upstream base: 0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec (vt-1.0.0)
      fn validatedFilePath(io: std.Io, file: std.Io.File, buf: []u8) ![]const u8 {
 --- a/src/terminal/kitty/graphics_exec.zig
 +++ b/src/terminal/kitty/graphics_exec.zig
-@@ -1057,7 +1057,8 @@
+@@ -1165,12 +1165,14 @@
      } else loading: {
-         // Reusing a specific image ID deletes the old image and all of its
-         // placements when the new transmission begins, not when it completes.
--        if (t.image_id > 0) {
-+        const resumed = if (cmd.media) |media| media == .result else false;
-+        if (t.image_id > 0 and !resumed) {
-             storage.delete(io, alloc, terminal, .{ .id = .{
-                 .image_id = t.image_id,
-                 .delete = true,
-@@ -1113,11 +1114,15 @@
+         // If the transmission can't start, the image it would replace is
+         // deleted. There is no LoadingImage to pass to replacedImageId
+-        // yet, but a nonzero i= is always an explicit ID.
+-        errdefer if (t.image_id > 0) {
+-            deleteReplacedImage(io, alloc, terminal, t.image_id);
++        // yet, but a nonzero i= is always an explicit ID. A deferred read
++        // hasn't failed: the image stays until its result arrives.
++        break :loading LoadingImage.init(io, alloc, cmd, storage.image_limits) catch |err| {
++            if (t.image_id > 0 and err != error.MediaPending) {
++                deleteReplacedImage(io, alloc, terminal, t.image_id);
++            }
++            return err;
+         };
+-
+-        break :loading try .init(io, alloc, cmd, storage.image_limits);
+     };
+
+     // We only want to deinit on error. If we're chunking, then we don't
+@@ -1230,11 +1232,15 @@
      return .{ .image = img, .display = display_ };
  }
 
@@ -346,9 +356,9 @@ Upstream base: 0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec (vt-1.0.0)
 +const kitty_command = @import("kitty/graphics_command.zig");
 +const kitty_image = @import("kitty/graphics_image.zig");
  const paste_pkg = @import("paste.zig");
+ const dnd = @import("dnd.zig");
  const kitty_dnd = @import("kitty/dnd.zig");
- const lib = @import("lib.zig");
-@@ -58,6 +60,8 @@
+@@ -59,6 +61,8 @@
      semantic_failure: bool = false,
      pending_read: ?*PendingRead = null,
      cell_subpixels: [2]u32 = .{ 0, 0 },
@@ -357,7 +367,7 @@ Upstream base: 0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec (vt-1.0.0)
 
      /// Callbacks for certain effects that handlers may have. These
      /// may or may not fully replace internal handling of certain effects,
-@@ -710,6 +714,7 @@
+@@ -728,6 +732,7 @@
 
      pub fn deinit(self: *Handler) void {
          if (self.pending_read) |p| self.freePendingRead(p);
@@ -365,7 +375,7 @@ Upstream base: 0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec (vt-1.0.0)
 
          self.kittyClipboardAbort();
          self.kitty_clipboard_grants.deinit(self.terminal.gpa());
-@@ -2118,6 +2123,18 @@
+@@ -2209,6 +2214,18 @@
          self.writePty(buf[0..writer.end :0]);
      }
 
@@ -384,7 +394,7 @@ Upstream base: 0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec (vt-1.0.0)
      fn windowTitle(self: *Handler, title_raw: []const u8) !void {
          // Prevent DoS attacks by limiting title length.
          const max_title_len = 1024;
-@@ -2526,23 +2543,8 @@
+@@ -2627,23 +2644,8 @@
                  } });
              },
              .kitty => |*kitty_cmd| if (comptime build_options.kitty_graphics) {
@@ -443,7 +453,7 @@ Upstream base: 0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec (vt-1.0.0)
  /// Attach the persistent C stream and I/O owner to a heap-stable terminal.
  /// The caller retains ownership of both inputs if wrapper allocation fails.
  fn wrap(
-@@ -2005,6 +2005,53 @@
+@@ -2006,6 +2006,53 @@
      return .success;
  }
 
@@ -499,7 +509,7 @@ Upstream base: 0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec (vt-1.0.0)
      budget: *@import("../kitty/graphics_storage.zig").ImageStorage.SharedBudget,
 --- a/src/terminal/c/main.zig
 +++ b/src/terminal/c/main.zig
-@@ -202,6 +202,13 @@
+@@ -204,6 +204,13 @@
  pub const terminal_reset = terminal.reset;
  pub const terminal_gmux_set_image_budget = terminal.gmux_set_image_budget;
  pub const terminal_resize = terminal.resize;

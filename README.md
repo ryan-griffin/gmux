@@ -22,7 +22,7 @@ development compiler with rustup.
 ./scripts/run.sh --directory ~/Projects/my-app
 ```
 
-The first run downloads Zig 0.17.0 and builds libghostty-vt 1.0.0
+The first run downloads Zig 0.17.0 and builds libghostty-vt 1.1.0
 in `.deps/`. Later checkouts reuse that build. See [native library](docs/native-library.md) for the source pin,
 local build caches, and saved-history behavior on dependency updates.
 Add `--isolated` as the first argument to keep a [development build](docs/testing.md#run-a-development-build)
