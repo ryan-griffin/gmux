@@ -501,6 +501,79 @@ app.run()
         wait_for(lambda: len(panes()) == 2, message="The opening palette lost its first keys")
         fixture.rpc("close", window=first, pane=next(p["id"] for p in panes() if p["id"] != pane))
 
+    with scenario("a palette command does not run on the pane that replaced its target"), WaylandInput() as native:
+        def tab_ids():
+            return [t["id"] for t in state(first)["tabs"]]
+        def replace_target(query):
+            """Choose a palette command, then end the shell of the pane it was opened on."""
+            chosen = fixture.rpc("new", window=first, name="Chosen")
+            wait_for(lambda: focused(chosen["pane"]) and fixture.rpc("renderer-info", window=first)["window_active"])
+            fixture.rpc("action", window=first, name="palette")
+            type_text(query)
+            fixture.rpc("send", client=False, pane=chosen["pane"], text="exit", enter=True)
+            wait_for(lambda: chosen["tab"] not in tab_ids())
+            assert state(first)["active_tab"] == kept["tab"]
+            native.tap(Gdk.KEY_Return)
+        kept = fixture.rpc("new", window=first, name="Kept")
+        for query in ("close pane", "close tab"):
+            replace_target(query)
+            wait_for(lambda: kept["tab"] not in tab_ids() or focused(kept["pane"]), message="Enter did not close the palette")
+            assert_stays(lambda: kept["tab"] in tab_ids(), .5, message=f"{query!r} closed the replacement pane")
+        before = tab_ids()
+        replace_target("new tab")
+        added = wait_for(lambda: next((t for t in state(first)["tabs"] if t["id"] not in before), None),
+                         message="A command without a pane did not run")
+        for closing in (added["id"], kept["tab"]):
+            fixture.rpc("close-tab", window=first, tab=closing)
+        fixture.rpc("focus", window=first, pane=pane)
+
+    with scenario("pane shortcuts leave a hidden terminal alone while a search has focus"), WaylandInput() as native:
+        def press(key):
+            for modifier in (Gdk.KEY_Control_L, Gdk.KEY_Shift_L):
+                native.key(modifier, True)
+            native.tap(key)
+            for modifier in (Gdk.KEY_Shift_L, Gdk.KEY_Control_L):
+                native.key(modifier, False)
+        def resize_to(width):
+            fixture.rpc("resize", window=first, width=width, height=740)
+            wait_for(lambda: state(first)["sidebar_collapsed"] == (width == 500))
+            time.sleep(.3)  # Crossing the breakpoint hides the content for a frame
+        def search_for(action):
+            fixture.rpc("action", window=first, name=action)
+            wait_for(lambda: not focused(hidden["pane"]) and fixture.rpc("renderer-info", window=first)["window_active"])
+            time.sleep(.3)
+        def pasted():
+            return "clip" in fixture.rpc("read", pane=hidden["pane"])["text"]
+        hidden = fixture.rpc("new", window=first, name="Invisible")
+        wait_for(lambda: focused(hidden["pane"]))
+        for width in (1120, 500):
+            resize_to(width)
+            search_for("search-tabs")
+            type_text("clip")
+            press(Gdk.KEY_a)
+            press(Gdk.KEY_c)
+            fixture.rpc("search-tabs", window=first, query="")
+            press(Gdk.KEY_v)
+            wait_for(lambda: state(first)["tab_search"] == "clip", message="The tab search did not copy and paste its text")
+            assert not pasted(), "A paste in the tab search reached the terminal"
+            fixture.rpc("search-tabs", window=first, query="Project")
+            press(Gdk.KEY_w)
+            assert_stays(lambda: hidden["tab"] in tab_ids(), .5, message="A shortcut closed a pane that the tab search hides")
+            fixture.rpc("search-tabs", window=first, query="")
+        # An open sidebar still covers the pane when the search is empty.
+        press(Gdk.KEY_w)
+        assert_stays(lambda: hidden["tab"] in tab_ids(), .5, message="A shortcut closed a pane behind the sidebar")
+        resize_to(1120)
+        fixture.rpc("focus", window=first, pane=hidden["pane"])
+        wait_for(lambda: focused(hidden["pane"]))
+        search_for("find")
+        press(Gdk.KEY_v)
+        assert_stays(lambda: not pasted(), .5, message="A paste in Find reached the terminal")
+        press(Gdk.KEY_w)
+        wait_for(lambda: hidden["tab"] not in tab_ids(), message="Find kept the shortcut from closing the visible pane")
+        fixture.rpc("action", window=first, name="find")
+        fixture.rpc("focus", window=first, pane=pane)
+
     with scenario("keys pressed while editors and confirmations open reach them"), WaylandInput() as native:
         wait_for(lambda: focused(pane) and fixture.rpc("renderer-info", window=first)["window_active"])
         received = fixture.path / "early-keys"
