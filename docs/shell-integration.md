@@ -14,7 +14,7 @@ separate entry to an array.
 
 Text that these hooks print is not part of the preceding command's output. To
 report the end of a command before they run, Gmux forks a subshell for each prompt
-with a string value, which takes about 1 ms. An array in Bash 5.1 or later, and
+with a string value, which takes about 1 ms and also runs a `CHLD` trap. An array in Bash 5.1 or later, and
 bash-preexec's `precmd_functions`, get a first entry instead, without a fork. Text
 from a hook that is added in front of Gmux's afterwards is still included.
 
@@ -34,7 +34,8 @@ output, together with Zsh's mark for a missing final newline. While a command
 runs, `PROMPT_EOL_MARK` holds an extra marker that Zsh prints before it runs any
 hook. This needs the `prompt_sp` and `prompt_cr` options, which are set by
 default, and a `PROMPT_EOL_MARK` that is not read-only. Otherwise the text is
-included.
+included. It is also included for a command that sets `PROMPT_EOL_MARK` itself,
+such as sourcing `~/.zshrc`.
 
 ## Cursor style
 
