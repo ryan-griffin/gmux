@@ -9,11 +9,11 @@ import socket
 import time
 
 from cargo_test_support import cargo_binary
-from test_support import AppFixture, create_tab_when_connected, scenario, wait_for
+from test_support import AppFixture, assert_stays, create_tab_when_connected, scenario, wait_for
 from wayland_test_support import WaylandInput, ensure_wayland_session
 
 ensure_wayland_session()
-RETURN = 0xff0d
+RETURN, TAB = 0xff0d, 0xff09
 artifacts = Path(__file__).resolve().parent.parent / "artifacts"
 artifacts.mkdir(exist_ok=True)
 
@@ -162,6 +162,23 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-closing-", env={
         fixture.rpc("action", name="quit")
         assert app.wait(timeout=8) == 0
         wait_for(lambda: not os.path.exists(fixture.env["GMUX_SOCKET"]))
+
+    with scenario("repeating a confirmed quit does not ask again"):
+        app = fixture.start_app(gtk, stdout=log, stderr=log)
+        pane = create_tab_when_connected(fixture.env["GMUX_SOCKET"], name="Busy", directory=str(fixture.path))["pane"]
+        wait_for(lambda: focused(pane))
+        run(pane, "sleep 120")
+        with delayed_saves(fixture):
+            fixture.rpc("action", name="quit")
+            wait_for(lambda: confirming(pane))
+            # Keys after an early Tab are dropped until the dialog has opened.
+            time.sleep(.6)
+            native.tap(TAB)
+            native.tap(RETURN)
+            wait_for(lambda: focused(pane), message="The dialog did not confirm quitting")
+            fixture.rpc("action", name="quit")
+            assert_stays(lambda: focused(pane), .5, message="Repeating a confirmed quit asked again")
+        assert app.wait(timeout=8) == 0
     native.close()
 
 print("PASS: closing and quitting confirm busy panes")

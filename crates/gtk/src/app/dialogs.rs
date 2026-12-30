@@ -237,24 +237,30 @@ impl Ui {
     }
     /// Ask whether to close a target that was left open because it is busy.
     fn finish_closing(self: &Rc<Self>, closing: Closing, focus: u64, closed: anyhow::Result<bool>) {
-        self.closing.borrow_mut().retain(|other| *other != closing);
+        if let Ok(false) = closed {
+            let dialog = closing.dialog();
+            let weak = Rc::downgrade(self);
+            dialog.connect_response(None, move |_, response| {
+                let Some(ui) = weak.upgrade() else { return };
+                if response == "confirm" {
+                    ui.close(closing, false, move |ui, result| {
+                        ui.finish_closing(closing, focus, result);
+                    });
+                } else {
+                    ui.forget_closing(closing);
+                }
+            });
+            return present_destructive(&dialog, &self.window);
+        }
+        self.forget_closing(closing);
         match closed {
-            Ok(true) if self.focus_serial() == focus => self.return_to_terminal(),
-            Ok(true) => {}
-            Ok(false) => {
-                let dialog = closing.dialog();
-                let weak = Rc::downgrade(self);
-                dialog.connect_response(Some("confirm"), move |_, _| {
-                    if let Some(ui) = weak.upgrade() {
-                        ui.close(closing, false, move |ui, result| {
-                            ui.finish_closing(closing, focus, result);
-                        });
-                    }
-                });
-                present_destructive(&dialog, &self.window);
-            }
+            Ok(_) if self.focus_serial() == focus => self.return_to_terminal(),
+            Ok(_) => {}
             Err(error) => self.message(&error.to_string()),
         }
+    }
+    fn forget_closing(&self, closing: Closing) {
+        self.closing.borrow_mut().retain(|other| *other != closing);
     }
     /// Report whether the target closed. Only an `if_idle` request can leave it open.
     fn close(
