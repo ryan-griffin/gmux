@@ -192,6 +192,9 @@ with (artifacts / "remote-smoke.log").open("w") as log, \
         assert process.poll() is None and local.rpc("_state")["execution"] == before
         assert "DO_NOT_SEND" not in local.rpc("read", pane=tab["pane"])["text"]
         assert command(local, "--connection", "server", "rpc", '{"method":"status"}')["daemon"] == identity
+        for method in ("connection-edit", "connection-remove"):
+            request = json.dumps(dict(method=method, connection="server"))
+            assert "omit --connection" in command(local, "--connection", "server", "rpc", request, check=False)
         forwarded = dict(method="_connection-call", connection="server", request=dict(method="status"))
         assert command(local, "rpc", json.dumps(forwarded))["daemon"] == identity
 
