@@ -117,6 +117,12 @@ auto-repeat keeps its normal bytes. Each window tracks keys independently and
 resets tracking when focus changes. Composed and asynchronous input-method text
 commits carry no physical key action from an earlier event.
 
+While Search Tabs or Find has focus, Select All, Copy, and Paste shortcuts act on that
+field instead of the terminal. Other pane shortcuts still act on the visible pane, so
+Close Pane works from Find. While a narrow window's open sidebar covers the pane, only
+the split shortcuts work, and they reveal the new pane. Close Pane also does nothing
+while the sidebar has focus and its search or filter hides the active tab.
+
 Clear Screen erases the primary screen and scrollback for all views of a pane,
 clears selections, and restarts each view's Find query. It waits for a complete
 terminal sequence and rejects the alternate screen used by full-screen apps. Use
@@ -211,6 +217,8 @@ The command palette ranks labels, related terms, and small spelling mistakes.
 The search field keeps keyboard focus while the selected row scrolls into view.
 Disabled commands remain visible but keyboard navigation skips them. Accessible
 relations and announcements expose the current selection and empty results.
+A pane or tab command runs only if the pane or tab that was active when the palette
+opened still is. Otherwise a toast reports that the command did not run.
 
 Find combines a text field, match count, and clear button. Preferences apply
 font, cursor, color scheme, and pane-title changes to existing panes. Each window keeps

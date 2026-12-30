@@ -3,6 +3,10 @@ use super::*;
 
 impl Ui {
     pub(super) fn install_actions(self: &Rc<Self>) {
+        // Menus and the command palette share these actions, so only this controller can
+        // tell that a shortcut was pressed. GTK runs it before the older application one.
+        let pane_shortcuts = gtk::ShortcutController::new();
+        pane_shortcuts.set_propagation_phase(gtk::PropagationPhase::Capture);
         for (name, shortcuts) in [
             ("new-window", &["<Control><Shift>n"][..]),
             ("new", &["<Control><Shift>t"][..]),
@@ -90,7 +94,22 @@ impl Ui {
             self.window.add_action(&action);
             self.app
                 .set_accels_for_action(&format!("win.{name}"), shortcuts);
+            if !acts_on_pane(name) {
+                continue;
+            }
+            for shortcut in shortcuts {
+                let weak = Rc::downgrade(self);
+                pane_shortcuts.add_shortcut(gtk::Shortcut::new(
+                    gtk::ShortcutTrigger::parse_string(shortcut),
+                    Some(gtk::CallbackAction::new(move |_, _| {
+                        weak.upgrade().map_or(glib::Propagation::Proceed, |ui| {
+                            ui.redirect_pane_shortcut(name)
+                        })
+                    })),
+                ));
+            }
         }
+        self.window.add_controller(pane_shortcuts);
         let empty_shortcuts = gtk::ShortcutController::new();
         empty_shortcuts.set_scope(gtk::ShortcutScope::Global);
         // The pane action is disabled on the empty page. Attach its fallback
@@ -153,6 +172,70 @@ impl Ui {
             }
         });
         self.window.add_action(&action);
+    }
+
+    /// Keep a shortcut from reaching a pane that the user is not looking at. A focused
+    /// search field handles the editing shortcuts itself.
+    fn redirect_pane_shortcut(&self, name: &str) -> glib::Propagation {
+        let focus = self.focus_widget();
+        let edit = match name {
+            "select-all" => Some("selection.select-all"),
+            "copy" => Some("clipboard.copy"),
+            "paste" => Some("clipboard.paste"),
+            _ => None,
+        };
+        if let Some(edit) = edit
+            && let Some(field) = focus.and_downcast_ref::<gtk::Text>()
+        {
+            // This fails when the field has nothing to copy.
+            let _ = field.activate_action(edit, None);
+            return glib::Propagation::Stop;
+        }
+        let Some(active) = self.active.get() else {
+            return glib::Propagation::Proceed;
+        };
+        // Splitting reveals the new pane, so it also works behind the sidebar.
+        let covered = !matches!(name, "split-right" | "split-down")
+            && self.split.is_collapsed()
+            && self.split.shows_sidebar();
+        // Beside a wide sidebar the pane is still in view, but closing it from a list
+        // without its row would be a surprise.
+        let filtered_out = name == "close"
+            && focus
+                .zip(self.split.sidebar())
+                .is_some_and(|(focus, sidebar)| focus.is_ancestor(&sidebar))
+            && self
+                .tabs
+                .borrow()
+                .iter()
+                .any(|tab| tab.id == active && !self.tab_is_visible(tab));
+        if covered || filtered_out {
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    }
+
+    pub(super) fn action_target(&self) -> ActionTarget {
+        ActionTarget {
+            tab: self.active.get(),
+            pane: self.active_pane().map(|pane| pane.id),
+        }
+    }
+
+    /// Run an action chosen while `target` was active, unless it would now act on another
+    /// tab or pane.
+    pub(super) fn action_on(self: &Rc<Self>, name: &str, target: ActionTarget) {
+        let current = self.action_target();
+        let unchanged = match name {
+            "close-active-tab" | "rename" | "reset-active-tab-name" => current.tab == target.tab,
+            _ => !acts_on_pane(name) || current.pane == target.pane,
+        };
+        if unchanged {
+            self.action(name);
+        } else {
+            self.message("Command not run because the active pane changed");
+        }
     }
 
     pub(super) fn action(self: &Rc<Self>, name: &str) {
@@ -278,6 +361,18 @@ impl Ui {
         }
         self.run_command(Command::Tab(TabCommand::ResetName { tab: id }));
     }
+}
+
+/// The tab and pane that were active when the user began choosing an action.
+#[derive(Clone, Copy)]
+pub(super) struct ActionTarget {
+    tab: Option<TabRef>,
+    pane: Option<PaneRef>,
+}
+
+/// Whether an action applies to the active pane or its tab. Switching tabs does not.
+fn acts_on_pane(name: &str) -> bool {
+    TAB_ACTIONS.contains(&name) && !matches!(name, "next-tab" | "previous-tab")
 }
 
 const CLOSE_SHORTCUT: &str = "<Control><Shift>w";

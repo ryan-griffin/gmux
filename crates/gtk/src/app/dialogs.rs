@@ -476,12 +476,14 @@ impl Ui {
         dialog.set_child(Some(&view));
         let weak = Rc::downgrade(self);
         let d = dialog.downgrade();
+        // The active pane can close or change while the palette is open.
+        let target = self.action_target();
         list.connect_row_activated(move |_, row| {
             if let Some(dialog) = d.upgrade() {
                 dialog.close();
             }
             if let Some(ui) = weak.upgrade() {
-                ui.action(&row.widget_name());
+                ui.action_on(&row.widget_name(), target);
             }
         });
         let filter_list = list.clone();
