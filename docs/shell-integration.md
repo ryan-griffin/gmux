@@ -71,10 +71,11 @@ reported status.
   are idle again once they show their prompt. Other shells, scripts, and commands stay
   busy.
 
-After `exec`, a script or startup file can look like a prompt if it runs in an
-interactive shell and uses the line editor (`read -e`, `vared`, or Fish's `read`) or
-sets the terminal to raw mode. Without the hooks, Gmux does not notice builtins that
-wait in the shell itself, or `exec` of a set-user-ID program such as `sudo`.
+After `exec`, a script or startup file can look like a prompt if it asks for input with
+the shell's line editor (such as `read -e`, `vared`, Zsh's `select`, or Fish's `read`)
+or sets the terminal to raw mode. The same goes for a Zsh script started from Nushell
+while it runs a full-screen program. Without the hooks, Gmux does not notice builtins
+that wait in the shell itself, or `exec` of a set-user-ID program such as `sudo`.
 
 `gmux list` includes command state and busy status for each pane.
 `command-output` prints output without changing another frontend's selection.
