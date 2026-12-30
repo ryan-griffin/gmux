@@ -9,7 +9,7 @@ import subprocess
 
 from cargo_test_support import cargo_binary
 from stream_test_support import Client
-from test_support import AppFixture, directory_value, scenario, wait_for
+from test_support import AppFixture, directory_value, in_deleted_directory, scenario, wait_for
 
 gmux = cargo_binary("gmux")
 artifacts = Path(__file__).resolve().parent.parent / "artifacts"
@@ -57,6 +57,32 @@ with (artifacts / "directories-smoke.log").open("w") as log, AppFixture() as ser
             assert cli("rpc", '{"method":"_hello"}', local=local)["home_directory"] == home_value
         pane = cli("new", "--directory", server.path, local=True)["pane"]
         other = cli("new", "--directory", sibling)["pane"]
+
+    with scenario("local CLI and RPC directories resolve from the caller, which needs its own only for relative paths"):
+        def new(directory):
+            yield [gmux, "new", "--directory", directory]
+            yield [gmux, "rpc", json.dumps(dict(method="new", directory=directory_value(directory)))]
+
+        def opened(command, **options):
+            created = json.loads(subprocess.check_output(command, env=server.env, timeout=10, **options))
+            meta = cli("metadata", "--pane", str(created["pane"]), local=True)["meta"]
+            cli("close-tab", "--tab", str(created["tab"]), local=True)
+            return meta["directory"]
+
+        for command in new(Path(raw.name)):
+            assert opened(command, cwd=server.path) == raw_value
+        deleted = server.path / "deleted"
+        for path, expected in ((raw, raw_value), (Path("~"), home_value)):
+            for command in new(path):
+                assert opened(in_deleted_directory(deleted, *command)) == expected
+        for command in new(Path(raw.name)):
+            result = subprocess.run(in_deleted_directory(deleted, *command), env=server.env, capture_output=True, timeout=10)
+            assert result.returncode and b"working directory" in result.stderr, result
+        # A remote destination never uses the caller's directory.
+        request = json.dumps(dict(method="new", directory=sibling.name))
+        result = subprocess.run([gmux, "--connection", "owner", "rpc", request], env=remote.env, cwd=server.path,
+                                capture_output=True, timeout=10)
+        assert result.returncode and b"absolute" in result.stderr, result
 
     with scenario("a shell changes directory while unrelated panes and Git stay live"), \
             closing(Client(server, pane)) as stream, closing(Client(remote, other, connection="owner")) as peer:

@@ -15,7 +15,7 @@ import subprocess
 import time
 
 from cargo_test_support import cargo_binary
-from test_support import AppFixture, create_tab_when_connected, directory_value, rpc, scenario, wait_for
+from test_support import AppFixture, create_tab_when_connected, directory_value, in_deleted_directory, rpc, scenario, wait_for
 from wayland_test_support import ensure_wayland_session, WaylandInput
 
 ensure_wayland_session()
@@ -543,9 +543,36 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
     own = [f.rpc("new", name=name, directory=str(f.path)) for f, name in zip((a, b, c), ("Local", "Server", "Other"))]
     assert len({t["pane"] for t in own}) == 1
     (a.path / "relative").mkdir()
-    created = command(a, "new", "--directory", "relative", cwd=a.path)
-    assert next(tab for tab in a.rpc("list")["tabs"] if tab["id"] == created["tab"])["panes"][0]["directory"] == str(a.path / "relative")
-    command(a, "close-tab", "--tab", created["tab"])
+
+    def close_opened(tab):
+        """Close a local tab and return the directory it opened in."""
+        opened = next(t for t in a.rpc("list", client=False)["tabs"] if t["id"] == tab)
+        command(a, "close-tab", "--connection", "local", "--tab", tab)
+        return opened["panes"][0]["directory"]
+
+    def check_caller_directories():
+        """CLI and RPC paths resolve from the caller, which needs its own directory only for relative ones."""
+        def new(directory):
+            yield [cli, "new", "--directory", directory]
+            yield [cli, "rpc", json.dumps(dict(method="new", directory=str(directory)))]
+
+        def run(command, **options):
+            return subprocess.run(list(map(str, command)), env=a.env, capture_output=True, text=True, timeout=10, **options)
+
+        def opened(result):
+            assert result.returncode == 0, result
+            created = json.loads(result.stdout)
+            return close_opened(created["tab"])
+
+        target, deleted = a.path / "relative", a.path / "deleted"
+        for request in new("relative"):
+            assert opened(run(request, cwd=a.path)) == str(target)
+            result = run(in_deleted_directory(deleted, *request))
+            assert result.returncode and "working directory" in result.stderr, result
+        for request in new(target):
+            assert opened(run(in_deleted_directory(deleted, *request))) == str(target)
+
+    check_caller_directories()
     with scenario("requests for a window fail instead of reaching the local daemon when GTK is closed"):
         before = a.rpc("_state")["execution"]
         target = dict(window=1, pane=own[0]["pane"])
@@ -558,6 +585,31 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         assert command(a, "rpc", '{"method":"list"}')["tabs"]
     app = a.start_app(cli, stdout=log, stderr=log)
     first = a.rpc("windows")["windows"][0]["id"]
+
+    with scenario("a running app opens and saves directories relative to the calling shell"):
+        check_caller_directories()
+        previous = {tab["id"] for tab in a.rpc("list", client=False)["tabs"]}
+        target = a.path / "relative"
+        for start_launch in (
+            lambda: a.start(*in_deleted_directory(a.path / "deleted", cli, "--directory", target), stdout=log, stderr=log),
+            lambda: a.start(cli, "rpc", json.dumps(dict(method="launch", directory=target.name)), cwd=a.path, stdout=log, stderr=log),
+        ):
+            assert start_launch().wait(timeout=10) == 0
+            opened = wait_for(lambda: next((t for t in a.rpc("list", client=False)["tabs"] if t["id"] not in previous), None))
+            assert close_opened(opened["id"]) == str(target)
+        result = subprocess.run(in_deleted_directory(a.path / "deleted", cli, "--directory", target.name), env=a.env,
+                                capture_output=True, text=True, timeout=10)
+        assert result.returncode and "working directory" in result.stderr, result
+        workspace = command(a, "rpc", json.dumps(dict(method="workspace-add", name="Relative", directory=target.name)),
+                            cwd=a.path)["workspace"]
+        created = command(a, "new", "--workspace", workspace)
+        assert close_opened(created["tab"]) == str(target)
+        nested = target / "nested"
+        nested.mkdir()
+        command(a, "rpc", json.dumps(dict(method="workspace-edit", workspace=workspace, directory=nested.name)), cwd=target)
+        created = command(a, "new", "--workspace", workspace)
+        assert close_opened(created["tab"]) == str(nested)
+        command(a, "workspace", "remove", workspace)
 
     with scenario("malformed or unsupported destinations fail in a running app"):
         for selector in (22, True, {}, ["local"], None):

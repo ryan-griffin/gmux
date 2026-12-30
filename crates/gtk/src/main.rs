@@ -24,7 +24,8 @@ use gmux_client::{
     cli::{TerminalCommand, print_response},
     ipc,
 };
-use gmux_protocol::{control::pane_method, theme};
+use gmux_protocol::{control::pane_method, directory::Directory, theme};
+use serde::Deserialize as _;
 use std::{
     ffi::{OsStr, OsString},
     os::unix::ffi::OsStrExt,
@@ -191,22 +192,45 @@ fn workspace_directories(
 }
 use crate::client::ipc::call;
 
+/// Resolve a request's relative directory against the caller's working directory, not the app's.
+fn resolve_directory(request: &mut serde_json::Value) -> anyhow::Result<()> {
+    let method = request["method"].as_str().unwrap_or("");
+    let workspace = LayoutCommand::workspace_method(method);
+    if !workspace && !matches!(method, "new" | "launch") {
+        return Ok(());
+    }
+    // Decoding the whole request later reports an invalid directory.
+    let Ok(Directory(path)) = Directory::deserialize(&request["directory"]) else {
+        return Ok(());
+    };
+    if model::is_machine_directory(&path) {
+        return Ok(());
+    }
+    if workspace {
+        let path = gmux_platform::unix::paths::absolute(&path)?;
+        request["directory"] = serde_json::to_value(Directory(path))?;
+    } else if request["directory_base"].is_null() {
+        // The app may choose a remote destination, which must reject the path.
+        let base = gmux_platform::unix::paths::working_directory()?;
+        request["directory_base"] = serde_json::to_value(Directory(base))?;
+    }
+    Ok(())
+}
+
 fn launch_in_running_app(cli: &Cli) -> anyhow::Result<bool> {
     if !cli.new_window && cli.connection.is_none() && cli.directory.is_none() {
         return Ok(false);
     }
+    let mut request = serde_json::to_value(PublicRequest::Launch {
+        connection: cli.connection.clone(),
+        directory: cli.directory.clone(),
+        directory_base: None,
+        new_window: cli.new_window,
+    })?;
+    resolve_directory(&mut request)?;
     Ok(gmux_platform::unix::ipc::call_if_running(
         &gmux_platform::unix::ipc::companion_path(".ui"),
-        PublicRequest::Launch {
-            connection: cli.connection.clone(),
-            directory: cli.directory.clone(),
-            directory_base: cli
-                .directory
-                .as_ref()
-                .map(|_| std::env::current_dir())
-                .transpose()?,
-            new_window: cli.new_window,
-        },
+        request,
         None,
     )?
     .is_some())
@@ -250,10 +274,7 @@ fn main() -> anyhow::Result<()> {
                 directory,
                 workspace,
             } => serde_json::to_value(LayoutCommand::New {
-                directory_base: directory
-                    .as_ref()
-                    .map(|_| std::env::current_dir())
-                    .transpose()?,
+                directory_base: None,
                 name,
                 directory,
                 workspace: workspace.map(Some),
@@ -265,9 +286,7 @@ fn main() -> anyhow::Result<()> {
                     connection_directory,
                 } => serde_json::to_value(LayoutCommand::WorkspaceAdd {
                     name,
-                    directory: directory
-                        .map(|path| gmux_platform::unix::paths::absolute(&path))
-                        .transpose()?,
+                    directory,
                     directories: workspace_directories(&connection_directory)?,
                     tab: None,
                 })?,
@@ -279,9 +298,7 @@ fn main() -> anyhow::Result<()> {
                 } => serde_json::to_value(LayoutCommand::WorkspaceEdit {
                     workspace: id,
                     name,
-                    directory: directory
-                        .map(|path| gmux_platform::unix::paths::absolute(&path))
-                        .transpose()?,
+                    directory,
                     directories: None,
                     directory_updates: workspace_directories(&connection_directory)?,
                 })?,
@@ -308,6 +325,7 @@ fn main() -> anyhow::Result<()> {
             })?,
             Command::Rpc { request } => gmux_protocol::json::parse(request.as_bytes())?,
         };
+        resolve_directory(&mut request)?;
         let response = if inherited && matches!(request["method"].as_str(), Some("read" | "links"))
         {
             crate::client::ipc::inspect_local(request)?
