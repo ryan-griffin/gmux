@@ -275,3 +275,26 @@ fn a_started_session_is_polled_without_an_event() {
     assert!(session.needs_output_poll());
     wait_for(|| session.poll().closed);
 }
+
+#[test]
+fn directory_follows_a_pipeline_whose_leader_exited() {
+    // The pane's own shell stays behind when a nested one changes directory.
+    for launch in ["exec bash --norc -i", "bash --norc -i; exit"] {
+        let directory = TestDirectory::new();
+        let child = directory.0.join("child");
+        std::fs::create_dir(&child).unwrap();
+        let mut session = start(1, &directory.0, launch);
+        session
+            .send_text(
+                r"sleep 5 & cd child && true | (printf '\033]9;running\007'; exec sleep 60)",
+                true,
+            )
+            .unwrap();
+        wait_for(|| notification(&mut session, "running"));
+        let leader = session.foreground_pid().unwrap();
+        wait_for(|| !Path::new(&format!("/proc/{leader}")).exists());
+        session.refresh_directory();
+        assert_eq!(session.directory(), child, "{launch}");
+        assert_eq!(session.foreground_pid(), Some(leader));
+    }
+}

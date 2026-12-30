@@ -1020,7 +1020,7 @@ impl TerminalSession {
             return;
         }
         self.refresh_shell();
-        if let Some(directory) = self.foreground_pid().and_then(process_directory) {
+        if let Some(directory) = self.foreground_directory() {
             self.directory = directory;
         } else {
             // Prefer the live process directory to stale OSC metadata after cd.
@@ -1032,6 +1032,19 @@ impl TerminalSession {
             }
         }
         self.refresh_title(None);
+    }
+
+    fn foreground_directory(&self) -> Option<PathBuf> {
+        let leader = self.foreground_pid()?;
+        match process_directory(leader) {
+            Ok(directory) => Some(directory),
+            // The rest of a pipeline can outlive its first command, the group's leader.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                shell::group_members(self.pid?, leader).find_map(|pid| process_directory(pid).ok())
+            }
+            // Another user's program hides its directory.
+            Err(_) => None,
+        }
     }
 
     pub(crate) fn busy_for_close(&mut self) -> bool {
@@ -1300,12 +1313,12 @@ fn queue_kitty_media(
 
 /// Read a process's working directory, removing the " (deleted)" suffix Linux
 /// adds once it is unlinked. The result may not exist, or may have been recreated.
-fn process_directory(pid: u32) -> Option<PathBuf> {
+fn process_directory(pid: u32) -> std::io::Result<PathBuf> {
     use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
     let cwd = format!("/proc/{pid}/cwd");
-    let path = std::fs::read_link(&cwd).ok()?;
+    let path = std::fs::read_link(&cwd)?;
     let Some(original) = path.as_os_str().as_bytes().strip_suffix(b" (deleted)") else {
-        return Some(path);
+        return Ok(path);
     };
     // The suffix may instead be part of a live directory's name.
     let identity = |path: &Path| {
@@ -1313,9 +1326,9 @@ fn process_directory(pid: u32) -> Option<PathBuf> {
         Some((metadata.dev(), metadata.ino()))
     };
     if identity(Path::new(&cwd)).is_some_and(|cwd| identity(&path) == Some(cwd)) {
-        return Some(path);
+        return Ok(path);
     }
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(original)))
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(original)))
 }
 
 /// Decode OSC 7 file URIs without a desktop-library dependency. Paths may
