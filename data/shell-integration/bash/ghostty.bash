@@ -122,7 +122,8 @@ function __ghostty_precmd() {
   local ret="${1:-$?}" marks=""
   if test "$_ghostty_executing" != "0"; then
     _GHOSTTY_SAVE_PS1="$PS1"
-    _GHOSTTY_SAVE_PS2="$PS2"
+    _GHOSTTY_SAVE_PS2="${PS2/"${_GHOSTTY_MARKED_PS2-}"/"${_GHOSTTY_SAVE_PS2-}"}"
+    PS2="$_GHOSTTY_SAVE_PS2"
 
     # Use 133;P (not 133;A) inside PS1 to avoid fresh-line behavior on
     # readline redraws (e.g., vi mode switches, Ctrl-L). The initial
@@ -187,9 +188,10 @@ function __ghostty_precmd() {
   _ghostty_executing=0
 }
 
+# Gmux: PS2 stays marked. Bash can run the first commands of a paste and then
+# read the rest of the input at PS2, without another primary prompt.
 __ghostty_preexec_hook() {
   PS1="$_GHOSTTY_SAVE_PS1"
-  PS2="$_GHOSTTY_SAVE_PS2"
   _ghostty_executing=1
 }
 

@@ -15,14 +15,15 @@ hook leaves existing `PROMPT_COMMAND` hooks and the statuses they see unchanged,
 and is restored if startup files replace `PROMPT_COMMAND`. Its markers go to the
 terminal even when stdout is redirected, and command tracking does not depend on
 the `promptvars` option. It reports the end of a command before existing prompt
-hooks run. It requires Bash 4.4,
+hooks run. `PS2` keeps its markers while commands run, since Bash can ask for more
+input after running the first commands of a paste. It requires Bash 4.4,
 so Ghostty's bundled bash-preexec for older versions is left out.
 The Zsh integration omits idle command-end markers when its preexec hook did
 not run. Empty input and prompt redraws then preserve the last reported status.
 It reports the end of a command through `PROMPT_EOL_MARK`, before Zsh prints that
 mark or runs `precmd` hooks.
-When a theme replaces the marked prompt, continuation lines are marked as part of
-that prompt instead of as new ones.
+When a theme replaces the marked prompt, continuation lines and lines that start
+with text are marked as part of a prompt instead of as new ones.
 It requires Zsh 5.4, the first version that can autoload a function by absolute
 path. The startup loader and the integration script both check for it and
 silently do nothing in older versions.
