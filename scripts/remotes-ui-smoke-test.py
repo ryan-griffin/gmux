@@ -769,12 +769,14 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         click("server", "list item")
         fill("Name", "build-box")
         local.rpc("connection-edit", connection="server", address=changed_address)
+        save_enabled(True)
         click("Save", "button")
         wait_accessible(lambda: not find("Edit Connection", "dialog"))
         assert (saved_remote()["name"], saved_remote()["address"]) == ("build-box", changed_address)
         click("build-box", "list item")
         fill("Address", address)
         local.rpc("connection-edit", connection="build-box", name="server")
+        save_enabled(True)
         click("Save", "button")
         wait_accessible(lambda: not find("Edit Connection", "dialog"))
         assert (saved_remote()["name"], saved_remote()["address"]) == ("server", address)
@@ -783,6 +785,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         fill("Name", "desktop")
         local.rpc("connection-edit", connection="local", remote_access=dict(
             listen_address="127.0.0.1:34129", authentication=dict(mode="token", file=str(token))))
+        save_enabled(True)
         click("Save", "button")
         wait_accessible(lambda: not find("Local Connection", "dialog"))
         listing = local.rpc("connection-list")
@@ -792,6 +795,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         click("desktop", "list item")
         fill("Listening Address", before["listen_address"])
         local.rpc("connection-edit", connection="local", name=None)
+        save_enabled(True)
         click("Save", "button")
         wait_accessible(lambda: not find("Local Connection", "dialog"))
         local.rpc("connection-edit", connection="local", remote_access=dict(authentication=before["authentication"]))
@@ -804,6 +808,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         def set_access(**changes):
             local.rpc("connection-edit", connection="local", remote_access=changes)
         def refused(message):
+            save_enabled(True)
             click("Save", "button")
             wait_accessible(lambda: shown_error("were changed elsewhere") and shown_error(message))
             assert not any(token.read_text().strip() in obj.get_name() for obj in objects())
@@ -824,6 +829,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         refused(str(token))
         assert Atspi.Text.get_text(widget("Token File", "text").get_text_iface(), 0, -1) == str(token)
         assert Atspi.Text.get_text(widget("Listening Address", "text").get_text_iface(), 0, -1) == "127.0.0.2:0"
+        save_enabled(True)
         click("Save", "button")
         wait_accessible(lambda: not find("Local Connection", "dialog"))
         assert local.rpc("connection-list")["remote_access"] == dict(
@@ -832,6 +838,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         click(hostname, "list item")
         click("Allow Remote Connections", "switch")
         set_access(listen_address="127.0.0.1:0")
+        save_enabled(True)
         click("Save", "button")
         wait_accessible(lambda: not find("Local Connection", "dialog"))
         assert local.rpc("connection-list")["remote_access"] == dict(
