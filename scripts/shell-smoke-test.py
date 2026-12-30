@@ -469,7 +469,7 @@ for args in [
      "hook() { " + HOOK + "; }; status() { return $1; }\n"
      "__bp_precmd_invoke_cmd() { local s=$? f; for f in \"${precmd_functions[@]}\"; do status $s; $f; done; status $s; }\n"
      "PROMPT_COMMAND=__bp_precmd_invoke_cmd"),
-    ("zsh", "default mark", f"precmd() {{ {HOOK}; }}", "%"),
+    ("zsh", "default mark", f"precmd() {{ {HOOK}; }}", "%" if os.getuid() else "#"),
     ("zsh", "custom mark", f"h() {{ {HOOK}; }}; precmd_functions+=(h)\nPROMPT_EOL_MARK='<EOL>'", "<EOL>"),
     ("zsh", "empty mark", f"precmd() {{ {HOOK}; }}\nPROMPT_EOL_MARK=''"),
 ]:
