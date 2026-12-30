@@ -7,6 +7,10 @@ use std::collections::{HashMap, HashSet};
 pub struct Selection {
     pub active: Option<TabRef>,
     pub filter: TabFilter,
+    /// Text in the sidebar search limits which tabs are visible.
+    pub searching: bool,
+    /// Tabs visible in the sidebar, in order, and the active tab even if it is hidden.
+    pub rows: Vec<TabRef>,
     pub tabs: HashMap<TabRef, TabSelection>,
 }
 
@@ -83,33 +87,52 @@ pub(super) fn preserve_window_state(
     repair_active_tab(state, current);
 }
 
+/// Choose a tab whenever one matches the filter, unless a sidebar search emptied the view.
 fn repair_active_tab(state: &mut Session, current: &Selection) {
-    let active_matches = state
-        .tabs
-        .iter()
-        .any(|tab| Some(tab.id) == state.active && state.filter.matches(tab.workspace));
-    // A move can populate an empty view or move its selected tab away. Keep
-    // views emptied by sidebar text when the workspace hasn't gained tabs.
-    let workspace_gained_tab = state.active.is_none()
-        && state.tabs.iter().any(|saved| {
-            state.filter.matches(saved.workspace)
+    let filter = state.filter;
+    let matches = |id: TabRef| {
+        state
+            .tabs
+            .iter()
+            .any(|tab| tab.id == id && filter.matches(tab.workspace))
+    };
+    if state.active.is_some_and(matches) {
+        return;
+    }
+    // Typing in the sidebar does not choose a tab. Only a new filter, or a tab that
+    // joins the filtered workspace, fills a view that a search left empty.
+    if state.active.is_none()
+        && current.searching
+        && filter == current.filter
+        && !state.tabs.iter().any(|saved| {
+            filter.matches(saved.workspace)
                 && current
                     .tabs
                     .get(&saved.id)
-                    .is_none_or(|tab| !state.filter.matches(tab.workspace))
-        });
-    if !active_matches && (state.active.is_some() || workspace_gained_tab) {
-        let mut matching = state
-            .tabs
-            .iter()
-            .filter(|tab| state.filter.matches(tab.workspace));
-        let first = matching.next();
-        state.active = first
-            .filter(|tab| Some(tab.id) == current.active)
-            .or_else(|| matching.find(|tab| Some(tab.id) == current.active))
-            .or(first)
-            .map(|tab| tab.id);
+                    .is_none_or(|tab| !filter.matches(tab.workspace))
+        })
+    {
+        return;
     }
+    // A closed tab gives way to the next row, or else the previous one.
+    let neighbor = state
+        .active
+        .filter(|active| state.tabs.iter().all(|tab| tab.id != *active))
+        .and_then(|active| current.rows.iter().position(|row| *row == active))
+        .and_then(|index| {
+            let (before, after) = current.rows.split_at(index);
+            after
+                .iter()
+                .chain(before.iter().rev())
+                .copied()
+                .find(|row| matches(*row))
+        });
+    let first = state
+        .tabs
+        .iter()
+        .find(|tab| filter.matches(tab.workspace))
+        .map(|tab| tab.id);
+    state.active = neighbor.or(first);
 }
 
 #[cfg(test)]
@@ -177,6 +200,8 @@ mod tests {
         let current = Selection {
             active: t(1),
             filter: state.filter,
+            searching: false,
+            rows: Vec::new(),
             tabs: HashMap::new(),
         };
         preserve_window_state(&mut state, &catalog, &current);
@@ -196,6 +221,8 @@ mod tests {
         Selection {
             active: state.active,
             filter: state.filter,
+            searching: false,
+            rows: state.tabs.iter().map(|tab| tab.id).collect(),
             tabs: state
                 .tabs
                 .iter()
@@ -296,41 +323,56 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_search_can_keep_a_view_empty_when_workspace_membership_is_unchanged() {
-        let mut state = session(vec![tab(1, 101, Some(20))], 1, TabFilter::Workspace(20));
-        let mut current = selection(&state);
-        current.active = t(0);
-        reconcile(&mut state, &current);
-        assert_eq!(state.active, t(0));
+    fn only_a_sidebar_search_can_keep_a_view_with_matching_tabs_empty() {
+        // A search keeps it empty until the filter changes, here because its workspace
+        // was deleted.
+        for (searching, filter, expected) in [
+            (true, TabFilter::Workspace(20), 0),
+            (false, TabFilter::Workspace(20), 1),
+            (true, TabFilter::Workspace(30), 1),
+            (false, TabFilter::Workspace(30), 1),
+        ] {
+            let mut state = session(vec![tab(1, 101, Some(20))], 1, filter);
+            let mut current = selection(&state);
+            current.active = t(0);
+            current.searching = searching;
+            reconcile(&mut state, &current);
+            assert_eq!(state.active, t(expected));
+        }
     }
 
     #[test]
-    fn deleted_filters_and_closed_tabs_cannot_preserve_invalid_selections() {
-        for active in [0, 2] {
-            let mut state = session(
-                vec![tab(1, 101, None), tab(2, 201, None)],
-                1,
-                TabFilter::All,
-            );
-            let mut current = selection(&state);
-            current.active = t(active);
-            current.filter = TabFilter::Workspace(30);
-            reconcile(&mut state, &current);
-            // An already empty view stays empty when all memberships are unchanged.
-            assert_eq!(state.active, t(active));
-            assert!(state.filter == TabFilter::All);
-        }
-
+    fn a_deleted_workspace_filter_resets_without_changing_the_active_tab() {
         let mut state = session(
             vec![tab(1, 101, None), tab(2, 201, None)],
             2,
-            TabFilter::All,
+            TabFilter::Workspace(30),
         );
-        let mut current = selection(&state);
-        current.active = t(1);
-        state.tabs.remove(0);
+        let current = selection(&state);
         reconcile(&mut state, &current);
+        assert!(state.filter == TabFilter::All);
         assert_eq!(state.active, t(2));
+    }
+
+    #[test]
+    fn a_closed_tab_is_replaced_by_its_visible_neighbor_or_else_a_new_tab() {
+        // Tab 3 is hidden by a search, and tab 9 is new.
+        for (closed, expected) in [
+            (vec![2], 4),
+            (vec![2, 4], 1),
+            (vec![1, 2, 4], 9),
+            (vec![1, 2, 3, 4], 9),
+        ] {
+            let open = [1, 2, 3, 4].map(|id| tab(id, id * 100, None));
+            let mut current = selection(&session(open.to_vec(), 2, TabFilter::All));
+            current.searching = true;
+            current.rows.remove(2);
+            let mut state = session(open.to_vec(), 0, TabFilter::All);
+            state.tabs.insert(0, tab(9, 900, None));
+            state.tabs.retain(|tab| !closed.contains(&tab.id.id));
+            reconcile(&mut state, &current);
+            assert_eq!(state.active, t(expected));
+        }
     }
 
     #[test]

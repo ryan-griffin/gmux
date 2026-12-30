@@ -361,10 +361,13 @@ every outstanding reply, including panes not yet attached.
 `Connections` remains the execution and organization authority. It rejects stale
 per-daemon execution and metadata before projecting replies. The controller checks
 projected presentation revisions and merges each update with the window's current
-selection. It has no execution cache or saved organization. GTK supplies active
-targets when dispatching commands and captures selection for projected replies
-and snapshots. It applies widget changes and retains private split proportions
-and the adjacent visible selection after removing rows.
+selection. If the active tab is gone or the view is empty, it chooses a tab that
+matches the filter. Only a sidebar search can keep a view with matching tabs empty,
+until the filter changes or a tab joins the view. The controller has no execution
+cache or saved organization. GTK supplies active targets when dispatching commands
+and captures selection for projected replies and snapshots. It applies widget
+changes, retains private split proportions, and selects a neighbor as soon as a
+pane exits, before the daemon's snapshot arrives.
 Viewport updates do not build or clone controller state. Reconciliation and event
 interleaving tests run without constructing widgets.
 

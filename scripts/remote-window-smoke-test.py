@@ -40,6 +40,37 @@ def command(fixture, *args, check=True, cwd=None, env=None):
     return json.loads(result.stdout) if check else result.stderr
 
 
+with scenario("a tab that replaced the only remote tab while disconnected is selected after reconnecting"), \
+        (artifacts / "remote-replacement-window-smoke.log").open("w") as log, \
+        AppFixture(dict(desktop_notifications=False, local_daemon_enabled=False), env={"GTK_A11Y": "none"}) as receiver, \
+        AppFixture() as server:
+    start(server, log)
+    original = server.rpc("new", name="First")
+    address = server.rpc("status")["bound_address"]
+    command(receiver, "connection", "add", address, "--name", "server", "--auth", "none")
+    receiver.start(cli, stdout=log, stderr=log)
+    wait_for(lambda: receiver.rpc("renderer-info")["gtk"])
+    windows = [receiver.rpc("windows")["windows"][0]["id"], receiver.rpc("new-window")["window"]]
+
+    def showing(window, tab, connected=True):
+        view = receiver.rpc("list", window=window)
+        return (view["active_tab"] == tab and [t["id"] for t in view["tabs"] if t["visible"]] == [tab]
+                and view["tabs"][0]["connected"] == connected)
+
+    for window in windows:
+        wait_for(lambda: showing(window, original["tab"]))
+    remote_access = server.rpc("connection-list")["remote_access"]
+    server.rpc("connection-edit", connection="local", remote_access=dict(remote_access, enabled=False))
+    for window in windows:
+        wait_for(lambda: showing(window, original["tab"], connected=False))
+    server.rpc("close-tab", tab=original["tab"])
+    replacement = server.rpc("new", name="Replacement")
+    server.rpc("connection-edit", connection="local", remote_access=dict(remote_access, listen_address=address))
+    for window in windows:
+        wait_for(lambda: [t["id"] for t in receiver.rpc("list", window=window)["tabs"]] == [replacement["tab"]])
+        assert showing(window, replacement["tab"]), receiver.rpc("list", window=window)
+        assert receiver.rpc("renderer-info", window=window)["terminal"] == "gsk"
+
 with scenario("a standalone GTK client aggregates remotes and owns workspaces without local execution"), \
         (artifacts / "remote-only-window-smoke.log").open("w") as log, \
         AppFixture(dict(desktop_notifications=False), env={"GTK_A11Y": "none"}) as receiver, \

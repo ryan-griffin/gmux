@@ -226,6 +226,24 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
         fixture.rpc("filter", window=first, value="all")
         fixture.rpc("focus", window=first, pane=pane)
 
+    with scenario("deleting a selected empty workspace selects a tab in every window"):
+        for query, selected in (("", {tab, other["tab"]}), ("Project", {other["tab"]}), ("no match", {None})):
+            empty = fixture.rpc("workspace-add", window=first, name="Empty")["workspace"]
+            for window in (first, second):
+                wait_for(lambda: len(state(window)["workspaces"]) == 2)
+                fixture.rpc("search-tabs", window=window, query=query)
+                fixture.rpc("filter", window=window, workspace=empty)
+                assert state(window)["active_tab"] is None
+            fixture.rpc("workspace-remove", window=first, workspace=empty)
+            for window in (first, second):
+                view = wait_for(lambda: view if (view := state(window))["filter"] == "all" else None)
+                assert view["active_tab"] in selected, (query, view)
+                shown = fixture.rpc("renderer-info", window=window)["terminal"]
+                assert shown == (None if query == "no match" else "gsk"), (query, shown)
+        for window in (first, second):
+            fixture.rpc("search-tabs", window=window, query="")
+            fixture.rpc("focus", window=window, pane=pane)
+
     def type_text(text):
         for char in text:
             native.key(ord(char), True)
