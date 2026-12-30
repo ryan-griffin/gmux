@@ -1326,10 +1326,12 @@ impl Engine {
             .state(self.frame.scrollback.offset, self.cells.len())
     }
     fn find_advance(&mut self, previous: bool) {
-        if let Some(row) = self.find.advance(previous) {
+        // Matches use the published frame's rows, but scrolling moves the live terminal.
+        let pruned = unsafe { gmux_engine_history_pruned(self.raw.as_ptr()) } as u64;
+        if let Some(row) = self.find.advance(previous, pruned) {
             let offset = self.frame.scrollback.offset;
             if row < offset || row >= offset + self.frame.rows as u64 {
-                self.scroll_to(row);
+                self.scroll_to(row.saturating_sub(pruned));
             }
         }
     }

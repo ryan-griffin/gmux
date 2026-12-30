@@ -198,6 +198,8 @@ pub(crate) struct HistorySearch {
     matches: MatchIndex,
     scanning: MatchIndex,
     current: usize,
+    /// Rows pruned since the scan when the current match was chosen.
+    pruned: u64,
     pub(crate) next: u64,
     pub(crate) rows: u64,
     pub(crate) cols: usize,
@@ -321,7 +323,10 @@ impl HistorySearch {
     }
     pub(crate) fn finish(&mut self) {
         debug_assert!(self.next >= self.rows);
-        let selected = self.matches.get(self.current);
+        let pruned = std::mem::take(&mut self.pruned) as usize * self.cols;
+        let selected = self.matches.get(self.current).and_then(|range| {
+            Some(range.start.checked_sub(pruned)?..range.end.checked_sub(pruned)?)
+        });
         std::mem::swap(&mut self.matches, &mut self.scanning);
         self.current = selected
             .and_then(|r| self.matches.position(&r))
@@ -334,7 +339,8 @@ impl HistorySearch {
         self.matcher = Matcher::default();
         self.storage.release(bytes);
     }
-    pub(crate) fn advance(&mut self, previous: bool) -> Option<u64> {
+    /// Select another match and return its row. `pruned` counts rows pruned since the scan.
+    pub(crate) fn advance(&mut self, previous: bool, pruned: u64) -> Option<u64> {
         let total = self.matches.len();
         if total == 0 {
             return None;
@@ -344,6 +350,7 @@ impl HistorySearch {
         } else {
             (self.current + 1) % total
         };
+        self.pruned = pruned;
         Some((self.matches.get(self.current).unwrap().start / self.cols) as u64)
     }
     fn highlights(&self, base: usize, cells: usize) -> Vec<(usize, usize, u8)> {
@@ -581,7 +588,7 @@ mod tests {
         scan(&mut search, 600, &row(160));
         assert_eq!(search.state(0, 160).total, 96000);
         assert!(search.memory_size() < 256 * 1024);
-        search.advance(true);
+        search.advance(true, 0);
         assert_eq!(search.state(0, 160).current, 96000);
         search.begin(600, 160);
         for _ in 0..599 {
@@ -601,7 +608,7 @@ mod tests {
         cell.set_text("e\u{301}\u{301}").unwrap();
         scan(&mut search, 1, &[cell]);
         assert_eq!(search.state(0, 1).highlights, [(0, 1, 2)]);
-        search.advance(false);
+        search.advance(false, 0);
         assert_eq!(search.state(0, 1).current, 2);
     }
 
@@ -651,7 +658,7 @@ mod tests {
         assert_eq!(state.highlights, [(0, 1, 2), (1, 1000, 1)]);
         assert!(state.highlights.capacity() <= 1000);
         for _ in 0..16000 {
-            search.advance(false);
+            search.advance(false, 0);
         }
         assert_eq!(
             search.state(0, 1000).highlights,
@@ -682,7 +689,7 @@ mod tests {
         search.set_query("aa");
         scan(&mut search, 1, &row(160));
         assert_eq!(search.state(0, 160).total, 80);
-        assert_eq!(search.advance(true), Some(0));
+        assert_eq!(search.advance(true, 0), Some(0));
         assert_eq!(search.state(0, 160).current, 80);
     }
 }

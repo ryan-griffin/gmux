@@ -2128,6 +2128,9 @@ bool gmux_engine_history_readable(GmuxEngine *e) {
     e->hold_pruned_rows = e->hold_history_rows - 1 - point.y;
     return true;
 }
+size_t gmux_engine_history_pruned(GmuxEngine *e) {
+    return e->held && gmux_engine_history_readable(e) ? e->hold_pruned_rows : 0;
+}
 int gmux_engine_history_size(GmuxEngine *e, uint16_t *cols, size_t *rows) {
     if (e->held) {
         uint16_t screen_rows = 0;

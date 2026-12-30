@@ -327,6 +327,8 @@ int gmux_engine_prepare_shell(GmuxEngine *engine, uint32_t cw, uint32_t ch);
 // that history is readable before each batch of rows.
 uint64_t gmux_engine_hold(const GmuxEngine *engine);
 bool gmux_engine_history_readable(GmuxEngine *engine);
+// History rows pruned since the current hold started.
+size_t gmux_engine_history_pruned(GmuxEngine *engine);
 int gmux_engine_history_size(GmuxEngine *engine, uint16_t *cols, size_t *rows);
 int gmux_engine_history_row(GmuxEngine *engine, uint32_t row, GmuxCellFn write, void *userdata,
     size_t cols, bool *wrapped);

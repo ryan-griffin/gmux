@@ -1,4 +1,4 @@
-use crate::engine::{Engine, EngineView};
+use crate::engine::{Engine, EngineView, gmux_engine_history_pruned};
 use gmux_protocol::{
     cells::viewport_text,
     retention::{Limit, LimitMode, ScrollbackLimits},
@@ -199,6 +199,41 @@ fn searches_finish_while_every_frame_prunes_history() {
             .unwrap()
     });
     assert!(finished);
+}
+
+#[test]
+fn navigation_during_a_hold_reaches_the_match_after_history_is_pruned() {
+    let mut engine = screen("", 80, 3);
+    engine
+        .set_scrollback_limits(ScrollbackLimits {
+            max_bytes: Limit::Mode(LimitMode::Unlimited),
+            max_lines: Limit::Count(2000),
+        })
+        .unwrap();
+    for row in 0..4000 {
+        let text = if row % 100 == 0 { "needle" } else { "row" };
+        engine.write(format!("{text} {row}\r\n").as_bytes());
+    }
+    let mut view = engine.new_view().unwrap();
+    engine
+        .with_view(&mut view, |view| view.find("needle"))
+        .unwrap();
+    published_find(&mut engine, &mut view, true);
+    engine.write(b"\x1b[?2026h");
+    while unsafe { gmux_engine_history_pruned(engine.raw.as_ptr()) } == 0 {
+        engine.write(b"held\r\n");
+    }
+    engine
+        .with_view(&mut view, |view| {
+            view.snapshot().unwrap();
+            view.find_advance(true);
+        })
+        .unwrap();
+    engine.write(b"\x1b[?2026l");
+    let (text, find) = published_find(&mut engine, &mut view, true);
+    assert!(text.contains("needle 3900"), "{text}");
+    assert_eq!(find.current, find.total);
+    assert!(find.highlights.iter().any(|range| range.2 == 2));
 }
 
 #[test]

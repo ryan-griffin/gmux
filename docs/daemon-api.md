@@ -348,13 +348,14 @@ Legacy modes encode repeats as ordinary key presses and omit releases.
 `micros` integer from 1,000 to 1,000,000. It defaults to 16,000. GTK updates it
 from the display frame clock; one client's interval does not pace another client.
 
-`find` takes a `query` and an optional increasing `serial`. Search replies repeat the
-latest `serial`, so a client can ignore matches for an earlier query. They also
-include `resource_limited`. When true, the scan stopped without complete results: `pending` is false, counts are zero, and highlights are empty.
+`find` takes a `query` and an optional increasing `serial`. Search replies
+repeat the latest `serial`, so a client can ignore matches for an earlier query.
+They also include `resource_limited`. When true, the scan stopped without
+complete results: `pending` is false, counts are zero, and highlights are empty.
 Highlight ranges are visual decorations and can merge adjacent or overlapping
-matches; use `total` and `current` for result counts and navigation.
-Do not interpret a resource limit as a successful search with no matches.
-Editing or resubmitting the query retries admission. Queries are limited to 4 KiB of UTF-8.
+matches; use `total` and `current` for result counts and navigation. Do not
+interpret a resource limit as a successful search with no matches. Editing or
+resubmitting the query retries admission. Queries are limited to 4 KiB of UTF-8.
 The [view and search allowances](resource-budgets.md#retained-views-and-searches)
 apply across all streams and windows. A refused view or required native snapshot
 disconnects the affected stream; PTYs continue running.
