@@ -844,7 +844,7 @@ impl Ui {
                         if let Err(mut error) = result {
                             if let Some(conflict) = error.downcast_ref::<gmux_protocol::network::RemoteAccessConflict>() {
                                 rebase(&conflict.current);
-                                error = anyhow::anyhow!("{conflict}. Review the settings below, then save again");
+                                error = anyhow::anyhow!("{conflict}. Review the settings below before saving any changes");
                             }
                             return finish(ui, Err(error));
                         }
