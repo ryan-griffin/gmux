@@ -199,9 +199,10 @@ __ghostty_hook() {
     if ! builtin shopt -q promptvars || [[ ! -e /dev/fd/1 ]]; then
       PS0="${PS0//"$preexec"}"
     elif [[ "$PS0" != *"$preexec"* ]]; then
-      # Keep prompts that were changed while the hook was left out.
-      if [[ "$PS1" != "$_GHOSTTY_MARKED_PS1" ]]; then _GHOSTTY_SAVE_PS1="$PS1"; fi
-      if [[ "$PS2" != "$_GHOSTTY_MARKED_PS2" ]]; then _GHOSTTY_SAVE_PS2="$PS2"; fi
+      # Keep prompts that were changed while the hook was left out, without the
+      # markers of a prompt they were built from.
+      _GHOSTTY_SAVE_PS1="${PS1/"$_GHOSTTY_MARKED_PS1"/"$_GHOSTTY_SAVE_PS1"}"
+      _GHOSTTY_SAVE_PS2="${PS2/"$_GHOSTTY_MARKED_PS2"/"$_GHOSTTY_SAVE_PS2"}"
       PS0+="$preexec"
     fi
   fi

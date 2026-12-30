@@ -3,8 +3,8 @@
 import json
 import os
 from pathlib import Path
-import shlex
 import pty
+import shlex
 import shutil
 import subprocess
 
@@ -306,9 +306,8 @@ def bash_prompt_hooks():
                 assert f.rpc("command-output", pane=pane)["text"] == "hello"
             check_tracking(3)
             run("shopt -q promptvars", 1)
-            # The new prompt has no markers until the next command.
-            f.rpc("send", pane=pane, text="PS1='CHANGED> '; shopt -s promptvars", enter=True)
-            run("[[ $PS1 == 'CHANGED> ' ]] && (exit 5)", 5)
+            run("PS1=\"CHANGED> $PS1\"; shopt -s promptvars", 0)
+            run("[[ $PS1 == 'CHANGED> GMUX-PROMPT> ' ]] && (exit 5)", 5)
             check_tracking(4)
             run("shopt -u promptvars", 0)
             check_tracking(6)
