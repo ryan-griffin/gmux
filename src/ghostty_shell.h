@@ -502,8 +502,10 @@ static bool shell_point_before(GhosttyPointCoordinate a, GhosttyPointCoordinate 
     return a.y < b.y || (a.y == b.y && a.x < b.x);
 }
 
-// Whether a prompt was not erased. Unwrapping a long input line clears the kind
-// of its row, but not of its cells.
+// Whether a prompt was not erased. Reflow can lose the kind of its row, but not of
+// its cells, when wrap flags are left over from earlier text. For example, OSC 133;P
+// does not end a wrap onto its row, and clearing the screen does not end a wrap from
+// the last row in history.
 static bool shell_prompt_shown(GhosttyTrackedGridRef anchor) {
     GhosttyGridRef ref = {0};
     return shell_prompt_valid(anchor) ||
