@@ -1022,7 +1022,7 @@ impl Terminal {
             return;
         }
         let result = self.session.borrow().find(query);
-        // Without a query, matches stop painting now, even if the daemon is slow or gone.
+        // Matches for the old query stop painting now. A failed query is sent again later.
         *self.search_query.borrow_mut() = if result.is_ok() { query } else { "" }.to_owned();
         self.area.queue_draw();
         if let Err(error) = result
@@ -1161,12 +1161,7 @@ impl Terminal {
         let e = session.snapshot();
         let bidi = self.bidi_layout(&e);
         let mut search = self.search.borrow_mut();
-        let highlights: &[_] = if self.search_differs("") {
-            &session.find_state().highlights
-        } else {
-            &[]
-        };
-        let matches = search.update(e.cells.len(), highlights);
+        let matches = search.update(e.cells.len(), session.find_highlights());
         let selection = self.selection.borrow().and_then(|selection| {
             selection.viewport(e.frame.scrollback.offset, e.frame.cols, e.cells.len())
         });

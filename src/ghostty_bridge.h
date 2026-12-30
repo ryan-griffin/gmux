@@ -323,7 +323,8 @@ int gmux_engine_restore(const uint8_t *data, size_t len, const GmuxRetentionLimi
     void *userdata, GmuxEventFn callback, GmuxEngine **out, uint16_t *cols, uint16_t *rows);
 int gmux_engine_prepare_shell(GmuxEngine *engine, uint32_t cw, uint32_t ch);
 // The current synchronized-output hold, or 0. Until it ends, history size and rows
-// describe the frame published at its start. Rows can be read only while readable.
+// describe the frame published at its start, with rows pruned since then blank. Check
+// that history is readable before each batch of rows.
 uint64_t gmux_engine_hold(const GmuxEngine *engine);
 bool gmux_engine_history_readable(GmuxEngine *engine);
 int gmux_engine_history_size(GmuxEngine *engine, uint16_t *cols, size_t *rows);

@@ -1280,7 +1280,6 @@ impl Engine {
         }
         if !unsafe { gmux_engine_history_readable(self.raw.as_ptr()) } {
             self.find.pause();
-            self.find_row = Vec::new();
             return false;
         }
         if !self.find.pending {

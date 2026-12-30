@@ -1463,8 +1463,10 @@ impl RemoteSession {
         })
     }
     pub fn find(&self, query: &str) -> anyhow::Result<()> {
+        let serial = self.viewport.start_find();
         self.command(StreamCommand::Find {
             query: query.to_owned(),
+            serial,
         })
     }
     pub fn find_advance(&self, previous: bool) -> anyhow::Result<()> {
@@ -1472,6 +1474,9 @@ impl RemoteSession {
     }
     pub fn find_state(&self) -> &gmux_protocol::search::FindState {
         self.viewport.find_state()
+    }
+    pub fn find_highlights(&self) -> &[(usize, usize, u8)] {
+        self.viewport.find_highlights()
     }
     fn selection_command(&self, command: impl FnOnce(u64) -> StreamCommand) -> anyhow::Result<()> {
         let serial = self.viewport.next_selection_serial();

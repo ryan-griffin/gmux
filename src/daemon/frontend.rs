@@ -221,6 +221,7 @@ struct PanePresentation {
     scroll_serial: u64,
     sent_scroll_serial: Option<u64>,
     selection_serial: u64,
+    find_serial: u64,
 }
 
 impl PanePresentation {
@@ -234,6 +235,7 @@ impl PanePresentation {
             scroll_serial: 0,
             sent_scroll_serial: None,
             selection_serial: 0,
+            find_serial: 0,
         }
     }
 }
@@ -1300,7 +1302,8 @@ impl Daemon {
         let pane = frontend.panes.entry(id).or_default();
         let cell_subpixels = pane.cell_subpixels;
         let presentation = pane.presentation(session, &self.view_resources, frontend.graphics)?;
-        if matches!(command, StreamCommand::Find { .. }) {
+        if let StreamCommand::Find { serial, .. } = command {
+            presentation.find_serial = serial;
             // A new query can finish in one batch with identical counts but
             // different highlights. Its scalar summary cannot detect that.
             presentation.find = None;
@@ -1426,7 +1429,7 @@ impl Daemon {
                         }
                     }
                     StreamCommand::AnchorOutput { point } => active.anchor_output(point)?,
-                    StreamCommand::Find { query } => active.find(&query),
+                    StreamCommand::Find { query, .. } => active.find(&query),
                     StreamCommand::FindAdvance { previous } => active.find_advance(previous),
                     StreamCommand::Select {
                         start,
@@ -2165,7 +2168,7 @@ impl Daemon {
             if newly_visible_images {
                 session.resume_graphics();
             }
-            let (frame, find, selection, selection_origin) = viewport;
+            let (frame, mut find, selection, selection_origin) = viewport;
             pane.waiting_for_graphics = waiting_for_graphics && !frontend.read_closed;
             let uses_ready = graphics
                 .as_ref()
@@ -2180,6 +2183,7 @@ impl Daemon {
             let presentation = pane.presentation.as_mut();
             // Highlights travel with viewport changes and completed rescans.
             // Retain only the scalar summary, not another highlight vector.
+            find.serial = presentation.as_ref().map_or(0, |p| p.find_serial);
             let find_summary = find.status();
             let find_changed = (frame.is_some() && find.total != 0)
                 || presentation.as_ref().map_or(pane.metadata.is_none(), |p| {
@@ -2756,6 +2760,7 @@ mod tests {
                 1,
                 StreamCommand::Find {
                     query: query.into(),
+                    serial: 0,
                 },
             );
             update(&mut daemon, &mut frontend, false);
@@ -2781,6 +2786,7 @@ mod tests {
             StreamCommand::ScrollTo { row: 1, serial: 1 },
             StreamCommand::Find {
                 query: "abc".into(),
+                serial: 0,
             },
         ] {
             send(&mut daemon, 1, &mut frontend, 1, command);
@@ -2825,6 +2831,7 @@ mod tests {
             1,
             StreamCommand::Find {
                 query: "abc".into(),
+                serial: 0,
             },
         );
         update(&mut daemon, &mut frontend, false);
@@ -2855,7 +2862,10 @@ mod tests {
             1,
             &mut frontend,
             1,
-            StreamCommand::Find { query: "a".into() },
+            StreamCommand::Find {
+                query: "a".into(),
+                serial: 0,
+            },
         );
         for _ in 0..10 {
             update(&mut daemon, &mut frontend, false);

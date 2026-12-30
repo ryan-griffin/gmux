@@ -113,10 +113,10 @@ match indexes, storage admission, and per-view and aggregate search limits.
 `EngineView` retains each search, and `ViewResources` shares its admission pool
 across frontend views. During synchronized output, a search reads the frame published
 at the hold's start: its captured screen, and the history above it in the live terminal.
-If the program clears that history or switches screens, the search waits for the hold
-to end. The protocol keeps `FindState`, `FindStatus`, and the query
-size limit. Clients and GTK consume these shared values without depending on
-the search implementation.
+Rows pruned since then have no matches. If the program clears that history or switches
+screens, the search waits for the hold to end. The protocol keeps `FindState`,
+`FindStatus`, and the query size limit. Clients and GTK consume these shared values
+without depending on the search implementation.
 
 `src/ghostty_shell.h` keeps tracked primary prompts and command-output selection
 inside the C boundary. The semantic callback reports bounded command metadata

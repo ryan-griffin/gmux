@@ -268,10 +268,8 @@ impl HistorySearch {
         }
         self.hold = hold;
     }
-    /// Keep the last complete index until the published text can be read again.
+    /// Keep the last complete index and any scan progress until the hold ends.
     pub(crate) fn pause(&mut self) {
-        self.pending = false;
-        self.dirty = true;
         self.paused = true;
     }
     /// Whether a scan can make progress now.
@@ -412,6 +410,7 @@ impl HistorySearch {
             pending: self.pending || self.dirty,
             resource_limited: self.resource_limited,
             highlights: self.highlights(base, cells),
+            serial: 0,
         }
     }
 }

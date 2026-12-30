@@ -1,5 +1,10 @@
 use crate::engine::{Engine, EngineView};
-use gmux_protocol::{cells::viewport_text, search::*, theme::Theme};
+use gmux_protocol::{
+    cells::viewport_text,
+    retention::{Limit, LimitMode, ScrollbackLimits},
+    search::*,
+    theme::Theme,
+};
 
 fn screen(text: &str, cols: u16, rows: u16) -> Engine {
     let mut engine = Engine::new().unwrap();
@@ -163,6 +168,37 @@ fn held_searches_read_history_that_the_next_frame_scrolls() {
     engine.write(b"\x1b[?2026l");
     let (_, find) = published_find(&mut engine, &mut view, true);
     assert_eq!((find.total, find.pending), (8, false));
+}
+
+#[test]
+fn searches_finish_while_every_frame_prunes_history() {
+    let mut engine = screen("", 80, 3);
+    engine
+        .set_scrollback_limits(ScrollbackLimits {
+            max_bytes: Limit::Mode(LimitMode::Unlimited),
+            max_lines: Limit::Count(2000),
+        })
+        .unwrap();
+    let lines = "needle\r\n".repeat(600);
+    for _ in 0..5 {
+        engine.write(lines.as_bytes());
+    }
+    let mut view = engine.new_view().unwrap();
+    engine
+        .with_view(&mut view, |view| view.find("needle"))
+        .unwrap();
+    // One batch per frame, always after the held output has pruned rows.
+    let finished = (0..400).any(|_| {
+        engine.write(format!("\x1b[?2026l\x1b[?2026h{lines}").as_bytes());
+        engine
+            .with_view(&mut view, |view| {
+                view.follow_find(true);
+                view.poll_find();
+                view.find_state().total != 0
+            })
+            .unwrap()
+    });
+    assert!(finished);
 }
 
 #[test]

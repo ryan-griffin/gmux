@@ -2410,3 +2410,34 @@ fn resubscribing_ignores_queued_image_deltas_until_the_full_viewport_arrives() {
     apply(&mut view, true, 1);
     assert_eq!(view.snapshot().graphics.unwrap().placements[0].cell, [1, 0]);
 }
+
+#[test]
+fn a_new_query_hides_matches_until_its_own_reply() {
+    let (connection, _receiver, _peer) = command_queue(4);
+    let (mut manager, sender, session) = manager_with(connection);
+    let mut reply = |serial| {
+        send_pane(
+            &sender,
+            PaneHeader {
+                meta: session.borrow().viewport.meta.clone(),
+                find: Some(gmux_protocol::search::FindState {
+                    total: 1,
+                    highlights: vec![(0, 1, 2)],
+                    serial,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            vec![],
+        );
+        manager.poll();
+        session.borrow().find_highlights().len()
+    };
+    session.borrow().find("apple").unwrap();
+    assert_eq!(reply(1), 1);
+    session.borrow().find("pear").unwrap();
+    assert!(session.borrow().find_highlights().is_empty());
+    // A reply already on its way still describes the previous query.
+    assert_eq!(reply(1), 0);
+    assert_eq!(reply(2), 1);
+}
