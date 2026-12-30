@@ -202,6 +202,61 @@ fn retained_anchors_are_bounded_pruned_and_do_not_restart_idle_compression() {
 }
 
 #[test]
+fn clear_screen_keeps_open_input_and_separates_it_from_the_next_output() {
+    let mut e = terminal();
+    e.resize(12, 6, 0, 0).unwrap();
+    command(&mut e, "old");
+    // The input wraps, then continues at a secondary prompt.
+    e.write(b"\x1b]133;A\x07top\r\n$ \x1b]133;B\x07for a in 1 2 3\r\n");
+    e.write(b"\x1b]133;P;k=s\x07> \x1b]133;B\x07do");
+    let kept = "top\n$ for a in 1\n 2 3\n> do";
+    for _ in 0..2 {
+        e.clear_screen().unwrap();
+        assert_eq!(e.text().unwrap(), kept);
+        assert_eq!(e.memory_usage().unwrap().prompt_anchors, 1);
+        assert!(e.select_output(None).is_err());
+    }
+    e.snapshot().unwrap();
+    assert_eq!(e.frame.scrollback.total, 6);
+    assert_eq!((e.frame.cursor_x, e.frame.cursor_y), (4, 3));
+    e.write(b"ne\r\n\x1b]133;C\x07new\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    e.select_output(None).unwrap();
+    assert_eq!(e.copy().unwrap(), "new");
+}
+
+#[test]
+fn clear_screen_keeps_input_taller_than_the_screen_and_below_the_cursor() {
+    let mut e = terminal();
+    for _ in 0..20 {
+        command(&mut e, "old");
+    }
+    e.write(b"\x1b]133;A\x07$ \x1b]133;B\x071\r\n2\r\n3\r\n4\r\n5\x1b[A");
+    e.clear_screen().unwrap();
+    e.write(b"\rfour");
+    assert_eq!(e.text().unwrap(), "3\nfour\n5");
+    e.snapshot().unwrap();
+    assert_eq!(e.frame.scrollback.total, 5);
+    e.scroll_to(0);
+    assert_eq!(e.text().unwrap(), "$ 1\n2\n3");
+}
+
+#[test]
+fn clear_screen_keeps_only_the_cursor_line_without_an_open_prompt() {
+    let mut e = terminal();
+    e.write(b"old\r\nold\r\nold\r\n$ 1234567890abcdef");
+    e.clear_screen().unwrap();
+    assert_eq!(e.text().unwrap(), "$ 1234567890\nabcdef");
+    // A running command owns the screen, so its prompt and output go.
+    e.write(b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07out\r\nName: ");
+    e.clear_screen().unwrap();
+    assert_eq!(e.text().unwrap(), "Name:");
+    assert_eq!(e.memory_usage().unwrap().prompt_anchors, 0);
+    e.write(b"\r\n");
+    e.clear_screen().unwrap();
+    assert_eq!(e.text().unwrap(), "");
+}
+
+#[test]
 fn restoration_has_text_but_no_old_commands_or_semantic_anchors() {
     let mut e = terminal();
     command(&mut e, "saved output");

@@ -99,6 +99,45 @@ static void shell_clear(GmuxEngine *e) {
     e->auxiliary_prompt = e->output_open = e->prompt_executed = false;
 }
 
+// Find the first screen row of input that the terminal still shows: the open
+// prompt, or without one, the cursor's line as far up as the screen reaches.
+static uint32_t shell_input_row(GmuxEngine *e, bool *prompt) {
+    uint16_t y = 0;
+    size_t history = 0;
+    ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &y);
+    ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS, &history);
+    if (e->prompt_count && !e->prompt_executed) {
+        GhosttyTrackedGridRef anchor = shell_prompt(e, e->prompt_count - 1)->point;
+        GhosttyPointCoordinate start;
+        *prompt = shell_prompt_valid(anchor) &&
+            !ghostty_tracked_grid_ref_point(anchor, GHOSTTY_POINT_TAG_SCREEN, &start) &&
+            start.y <= history + y;
+        if (*prompt) return start.y;
+    }
+    for (; y; y--) {
+        GhosttyPoint point = {.tag = GHOSTTY_POINT_TAG_ACTIVE, .value.coordinate = {0, y}};
+        GhosttyGridRef ref = {0};
+        GhosttyRow row;
+        bool wrapped = false;
+        if (ghostty_terminal_grid_ref(e->terminal, point, &ref) || ghostty_grid_ref_row(&ref, &row) ||
+            ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP_CONTINUATION, &wrapped) || !wrapped) break;
+    }
+    return history + y;
+}
+
+// Forget every command except an open prompt that stays on screen.
+static void shell_clear_above(GmuxEngine *e, bool prompt) {
+    PromptAnchor kept = {0};
+    bool auxiliary = prompt && e->auxiliary_prompt;
+    if (prompt) kept = *shell_prompt(e, --e->prompt_count);
+    shell_clear(e);
+    if (!prompt) return;
+    if (!shell_grow_prompts(e)) { ghostty_tracked_grid_ref_free(kept.point); return; }
+    e->prompts[0] = kept;
+    e->prompt_count = 1;
+    e->auxiliary_prompt = auxiliary;
+}
+
 static void shell_prune(GmuxEngine *e) {
     // Discarded prefixes cost O(discarded anchors), amortized over output.
     // has_value does not extract cells or decompress retained history.

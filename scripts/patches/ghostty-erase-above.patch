@@ -1,0 +1,51 @@
+Let the host erase everything above a row while keeping the rest of the screen.
+
+Upstream base: 0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec (vt-1.0.0)
+
+--- a/src/lib_vt.zig
++++ b/src/lib_vt.zig
+@@ -319,6 +319,7 @@
+         @export(&c.terminal_free, .{ .name = "ghostty_terminal_free" });
+         @export(&c.terminal_reset, .{ .name = "ghostty_terminal_reset" });
+         @export(&c.terminal_gmux_set_image_budget, .{ .name = "ghostty_terminal_gmux_set_image_budget" });
++        @export(&c.terminal_gmux_erase_above, .{ .name = "ghostty_terminal_gmux_erase_above" });
+         @export(&c.terminal_resize, .{ .name = "ghostty_terminal_resize" });
+         @export(&c.terminal_gmux_kitty_media_enable, .{ .name = "ghostty_terminal_gmux_kitty_media_enable" });
+         @export(&c.terminal_gmux_kitty_media_take, .{ .name = "ghostty_terminal_gmux_kitty_media_take" });
+--- a/src/terminal/c/main.zig
++++ b/src/terminal/c/main.zig
+@@ -201,6 +201,7 @@
+ pub const terminal_free = terminal.free;
+ pub const terminal_reset = terminal.reset;
+ pub const terminal_gmux_set_image_budget = terminal.gmux_set_image_budget;
++pub const terminal_gmux_erase_above = terminal.gmux_erase_above;
+ pub const terminal_resize = terminal.resize;
+ pub const terminal_gmux_kitty_media_enable = terminal.gmux_kitty_media_enable;
+ pub const terminal_gmux_kitty_media_take = terminal.gmux_kitty_media_take;
+--- a/src/terminal/c/terminal.zig
++++ b/src/terminal/c/terminal.zig
+@@ -2076,6 +2076,24 @@
+     wrapper.stream.handler.apc_handler.attachKittyBudget(budget);
+ }
+ 
++/// Remove every row above a screen row, along with all visible images. Rows from
++/// there on, the cursor, and all terminal modes and semantic state are kept.
++pub fn gmux_erase_above(terminal_: Terminal, row: u32) callconv(lib.calling_conv) void {
++    const wrapper = terminal_ orelse return;
++    const t: *ZigTerminal = wrapper.terminal;
++    const screen = t.screens.active;
++    const history = screen.pages.total_rows - screen.pages.rows;
++    if (row < history) {
++        if (row > 0) screen.eraseHistory(.{ .history = .{ .y = row - 1 } });
++    } else {
++        screen.eraseHistory(null);
++        const above = @min(row - history, screen.pages.rows);
++        if (above > 0) screen.eraseActive(@intCast(above - 1));
++    }
++    if (comptime lib.feature(.kitty_graphics)) screen.kitty_images.clearScreen(t.io(), screen.alloc, t);
++    t.flags.dirty.clear = true;
++}
++
+ pub fn reset(terminal_: Terminal) callconv(lib.calling_conv) void {
+     const wrapper = terminal_ orelse return;
+     if (wrapper.active_clipboard_read != null) return;

@@ -1545,6 +1545,8 @@ bool gmux_engine_feed(GmuxEngine *e, const uint8_t *data, size_t len, size_t *co
     return changed;
 }
 
+extern void ghostty_terminal_gmux_erase_above(GhosttyTerminal, uint32_t);
+
 int gmux_engine_clear_screen(GmuxEngine *e) {
     e->clear_pending = false;
     GhosttyTerminalScreen screen;
@@ -1561,13 +1563,14 @@ int gmux_engine_clear_screen(GmuxEngine *e) {
     GhosttyTerminalModeConfig hold = {.mode = GHOSTTY_MODE_SYNCHRONIZED_OUTPUT, .value = false};
     ghostty_terminal_set(e->terminal, GHOSTTY_TERMINAL_OPT_MODE, &hold);
     end_render_hold(e);
-    // ED2 can move prompt rows into history, so erase history afterwards.
-    const char clear[] = "\x1b[2J\x1b[3J\x1b[H";
+    // A program still holds input it has not read, so keep showing it.
+    bool prompt = false;
+    uint32_t row = shell_input_row(e, &prompt);
     e->text_generation++;
     e->history_reset++;
     e->history_erased = e->has_checkpoint;
-    shell_clear(e);
-    ghostty_terminal_vt_write(e->terminal, (const uint8_t *)clear, sizeof(clear) - 1);
+    shell_clear_above(e, prompt);
+    ghostty_terminal_gmux_erase_above(e->terminal, row);
     gmux_engine_clear_selection(e);
     shell_output_clear(&e->output_anchor);
     for (GmuxView *v = e->views; v; v = v->next) {

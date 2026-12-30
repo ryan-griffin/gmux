@@ -147,7 +147,7 @@ with scenario("Stalled Kitty file reads preserve PTY order and leave other panes
         path.write_bytes(b"\xff\0\0\xff")
         release = fixture.path / "release-5"
         stack.callback(release.touch)
-        first.write((b"\x1b[HBEFORE_CLEAR" + upload("t", 6, path)).decode())
+        first.write((b"\x1b[H\x1b[2JBEFORE_CLEAR\r\n" + upload("t", 6, path)).decode())
         wait_for((fixture.path / "started-5").exists, timeout=3)
         viewer.output("BEFORE_CLEAR")
         viewer.send("clear-screen")
