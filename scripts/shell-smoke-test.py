@@ -456,6 +456,9 @@ def prompt_text_is_not_output(shell, name, startup, eol_mark=""):
 HOOK = "echo HOOK:$?"
 for args in [
     ("bash", "string", f"PROMPT_COMMAND={shlex.quote(HOOK)}"),
+    # With functrace, the trap also prints in our command substitution.
+    ("bash", "printing DEBUG trap", f"PROMPT_COMMAND={shlex.quote(HOOK)}\n"
+     "set -T; trap 'printf \"\\\\e]0;%s\\\\a\" \"$BASH_COMMAND\"' DEBUG"),
     ("bash", "array", f"PROMPT_COMMAND=({shlex.quote(HOOK)} true)"),
     # The parts of bash-preexec that matter here: it runs these functions first.
     ("bash", "bash-preexec", "bash_preexec_imported=defined; precmd_functions=(hook)\n"
