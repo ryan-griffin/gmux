@@ -57,6 +57,19 @@ pub(crate) struct HeldKey {
     pub text: String,
 }
 impl HeldKey {
+    /// Text that an input method composed.
+    pub(crate) fn from_text(text: &str) -> Self {
+        Self {
+            name: String::new(),
+            layout: KeyLayout::default(),
+            mods: 0,
+            action: KeyAction::Press,
+            text: text.to_owned(),
+        }
+    }
+    pub(crate) fn is_composed(&self) -> bool {
+        self.name.is_empty()
+    }
     pub(crate) fn is_release(&self) -> bool {
         self.action == KeyAction::Release
     }
@@ -430,6 +443,10 @@ impl Terminal {
         let weak = Rc::downgrade(self);
         focus.connect_leave(move |_| {
             if let Some(t) = weak.upgrade() {
+                if !t.im.preedit_string().0.is_empty() {
+                    // Text that is being composed is lost.
+                    (t.hold)(t.id, None);
+                }
                 t.im.focus_out();
                 if t.session.borrow().mode(1004) {
                     let _ = t.session.borrow().report_focus(false);

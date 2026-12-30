@@ -179,7 +179,7 @@ impl Ui {
     fn redirect_pane_shortcut(&self, name: &str) -> glib::Propagation {
         let focus = self.focus_widget();
         let pane = self.active_pane().filter(|pane| pane.area.has_focus());
-        if name == "paste" && self.discard_paste(pane.map(|pane| pane.id)) {
+        if name == "paste" && self.discard_input(pane.map(|pane| pane.id)) {
             return glib::Propagation::Stop;
         }
         let edit = match name {

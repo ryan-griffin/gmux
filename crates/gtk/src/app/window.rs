@@ -372,10 +372,13 @@ impl Ui {
                     .flatten()
                     .filter(|dialog| !dialog.is::<adw::AlertDialog>())
                     .count();
-                let alert = window
-                    .visible_dialog()
-                    .is_some_and(|dialog| dialog.is::<adw::AlertDialog>());
-                ui.controller.borrow_mut().dialog_changed(dialogs, alert);
+                let alert = (window.visible_dialog()).filter(|d| d.is::<adw::AlertDialog>());
+                ui.controller
+                    .borrow_mut()
+                    .dialog_changed(dialogs, alert.is_some());
+                if let Some(alert) = alert {
+                    ui.alert_opened(&alert);
+                }
             }
             // Libadwaita has already returned focus to the widget that had it before the
             // dialog opened. If that widget is gone, focus is still in the closed dialog.
@@ -499,7 +502,6 @@ impl Ui {
             if let Some(ui) = weak.upgrade()
                 && !ui.changing.get()
             {
-                ui.focus_moved();
                 ui.search_changed();
             }
         });
@@ -521,7 +523,6 @@ impl Ui {
         let weak = Rc::downgrade(&ui);
         ui.search_entry.connect_changed(move |_| {
             if let Some(ui) = weak.upgrade() {
-                ui.focus_moved();
                 ui.refresh_search();
             }
         });
