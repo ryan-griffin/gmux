@@ -197,8 +197,9 @@ gmux connection edit local --remote-access false
 ```
 
 Enabling remote access requires an explicit `--auth`. Unspecified settings keep
-their saved values. Use `--listen-address` for the local listener and `--address` for a
-saved remote destination. Authentication applies to incoming clients when editing
+their saved values, including changes another client makes at the same time.
+Use `--listen-address` for the local listener and `--address` for a saved remote
+destination. Authentication applies to incoming clients when editing
 local, and to the destination daemon when editing a remote connection.
 
 Remote access edits persist separately from outgoing connections and work while the

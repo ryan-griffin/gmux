@@ -366,6 +366,27 @@ with AppFixture(env={"DISPLAY": "", "WAYLAND_DISPLAY": ""}) as fixture, AppFixtu
         (artifacts / "remote-access-responsiveness.json").write_text(json.dumps(dict(
             status_and_settings_ms=latencies, viewport_input_ms=viewport_ms), indent=2) + "\n")
 
+    with scenario("concurrent edits of different incoming settings both take effect"):
+        for running in (True, False):
+            incoming(fixture, "--remote-access", "true", "--listen-address", "127.0.0.1:0", "--auth", "none")
+            if not running:
+                stop_daemon(fixture.env["GMUX_SOCKET"])
+            with ThreadPoolExecutor() as pool, (fixture.config / ".remote-access.json.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                edits = [pool.submit(incoming, fixture, *change) for change in (
+                    ("--remote-access", "false"), ("--listen-address", "127.0.0.2:0"))]
+                time.sleep(.3)
+                assert not any(edit.done() for edit in edits)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                for edit in edits:
+                    edit.result()
+            saved = json.loads((fixture.config / "remote-access.json").read_text())
+            assert saved == dict(enabled=False, listen_address="127.0.0.2:0", authentication=dict(mode="none")), saved
+            if running:
+                assert fixture.rpc("status")["bound_address"] is None
+        launch(fixture)
+        pane = fixture.rpc("list")["tabs"][0]["panes"][0]["id"]
+
     with scenario("live listener edits switch between loopback and wildcard addresses on the same port"):
         # A port chosen for loopback alone may be in use on another local address.
         incoming(fixture, "--remote-access", "true", "--listen-address", "0.0.0.0:0", "--auth", "none")

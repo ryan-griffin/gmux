@@ -195,7 +195,8 @@ another window or the CLI changes workspace definitions, connection names,
 incoming connection settings, or saved remote connections. Renames update tab
 captions and filters in all windows.
 Connection editors enable Save when the form has a valid change. Reverting all
-values to their saved settings disables Save again.
+values to their saved settings disables Save again. Saving submits only the edited
+fields, so changes made elsewhere to other fields while the editor was open are kept.
 
 Dialogs use libadwaita widgets. Startup errors use a parentless `AdwAlertDialog`
 registered with the application, since initialization can fail before a window

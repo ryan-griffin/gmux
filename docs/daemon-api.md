@@ -249,9 +249,13 @@ updates, retry after the terminal publishes the new frame.
 
 Remote access configuration uses `remote-access-get` and `remote-access-set` on
 the local control socket. The `remote_access` object contains `enabled`,
-`listen_address`, and `authentication`. These are saved settings that can be
-edited while the daemon is running or stopped. `bound_address` reports the
-actual listener address, or null when no listener is running;
+`listen_address`, and `authentication`. `remote-access-set` accepts any subset of
+these fields. The daemon merges them with its current settings, checks the merged
+result, and returns it as `remote_access`; omitted fields keep their values. If
+two clients set the same field, the last one applies. A listener that cannot bind
+fails the request and leaves the settings and current listener unchanged. These
+are saved settings that can be edited while the daemon is running or stopped.
+`bound_address` reports the actual listener address, or null when no listener is running;
 `remote_access_error` reports a listener startup failure. The configured
 `listen_address` accepts an IP address with an optional port, defaulting to
 `7331`. An explicit port zero requests an available port on each start. Saved

@@ -46,6 +46,12 @@ fn deserialize_listen_address<'de, D: serde::Deserializer<'de>>(
     parse_listen_address(&address).map_err(serde::de::Error::custom)
 }
 
+fn deserialize_listen_address_change<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<SocketAddr>, D::Error> {
+    deserialize_listen_address(deserializer).map(Some)
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Authentication {
@@ -69,6 +75,33 @@ impl Default for RemoteAccess {
             enabled: false,
             listen_address: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
             authentication: Authentication::None,
+        }
+    }
+}
+/// Edited fields only, so whoever saves them keeps newer values of the others.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RemoteAccessChanges {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_listen_address_change"
+    )]
+    pub listen_address: Option<SocketAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<Authentication>,
+}
+impl RemoteAccessChanges {
+    pub fn apply(self, config: &mut RemoteAccess) {
+        if let Some(enabled) = self.enabled {
+            config.enabled = enabled;
+        }
+        if let Some(address) = self.listen_address {
+            config.listen_address = address;
+        }
+        if let Some(authentication) = self.authentication {
+            config.authentication = authentication;
         }
     }
 }

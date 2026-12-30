@@ -268,11 +268,11 @@ fn full_remote_capacity_leaves_room_for_local_daemon_and_configuration() {
         .request(
             RoutedRequest::Configuration(
                 gmux_client::connections::ConfigurationRequest::RemoteAccessSet {
-                    remote_access: gmux_protocol::network::RemoteAccess {
-                        enabled: true,
-                        authentication: gmux_protocol::network::Authentication::Token {
+                    remote_access: gmux_protocol::network::RemoteAccessChanges {
+                        enabled: Some(true),
+                        authentication: Some(gmux_protocol::network::Authentication::Token {
                             file: f.path.join("missing-token"),
-                        },
+                        }),
                         ..Default::default()
                     },
                 },
