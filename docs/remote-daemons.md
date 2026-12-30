@@ -121,6 +121,7 @@ gmux-gtk --connection server
 
 This selects the named remote as the window's default destination and connects to
 other saved remotes. If GTK is already open, it changes the active window's default.
+Selecting `local` in an open app fails while local execution is disabled.
 Add `--new-window` to open another window with that default; otherwise, new windows
 inherit the active window's default. `--directory PATH` opens a tab on that
 connection, resolving local relative paths from the calling shell and remote `~/`

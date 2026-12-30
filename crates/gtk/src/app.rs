@@ -183,7 +183,6 @@ impl Drop for Ui {
 /// App-owned window lifetime and routing. Session data arrives from the daemon.
 struct Windows {
     app: adw::Application,
-    preferred: Option<String>,
     preferences: RefCell<Option<Rc<AppPreferences>>>,
     organization: RefCell<Option<std::sync::Arc<crate::client::Store>>>,
     windows: RefCell<Vec<Rc<Ui>>>,
@@ -230,10 +229,11 @@ impl Windows {
             .max_by_key(|ui| ui.last_active.get())
             .cloned()
     }
+    /// Open a window. Without a connection, it inherits the active window's default.
     fn create(
         self: &Rc<Self>,
         directory: Option<(PathBuf, Option<PathBuf>)>,
-        preferred: Option<String>,
+        connection: Option<String>,
     ) -> anyhow::Result<Rc<Ui>> {
         if self.organization.borrow().is_none() {
             *self.organization.borrow_mut() = Some(crate::client::Store::open()?);
@@ -271,12 +271,10 @@ impl Windows {
         }
         let id = self.next_id.get() + 1;
         self.next_id.set(id);
-        let preferred = preferred
-            .or_else(|| {
-                self.active()
-                    .and_then(|ui| ui.sessions.borrow().preferred_connection())
-            })
-            .or_else(|| self.preferred.clone());
+        let preferred = match (connection, self.active()) {
+            (None, Some(ui)) => ui.sessions.borrow_mut().preferred_connection()?,
+            (connection, _) => connection,
+        };
         let ui = Ui::new(
             &self.app,
             self.preferences.borrow().as_ref().unwrap().settings.clone(),
@@ -292,14 +290,21 @@ impl Windows {
     }
     fn launch(
         self: &Rc<Self>,
-        connection: Option<String>,
+        mut connection: Option<String>,
         directory: Option<PathBuf>,
         directory_base: Option<PathBuf>,
         new_window: bool,
     ) -> anyhow::Result<Rc<Ui>> {
-        if let Some(name) = &connection {
-            // Reject an ambiguous name. An inherited default is already resolved.
-            gmux_client::connections::Catalog::selects_local(name)?;
+        // Reject an ambiguous name. An inherited default is already resolved.
+        if let Some(name) = &mut connection
+            && gmux_client::connections::Catalog::selects_local(name)?
+        {
+            // The first window may still open without a usable default.
+            anyhow::ensure!(
+                self.active().is_none() || self.local_enabled(),
+                "Local execution is not enabled"
+            );
+            *name = "local".into();
         }
         let Some(ui) = self.active().filter(|_| !new_window) else {
             return self.create(directory.map(|path| (path, directory_base)), connection);
@@ -465,7 +470,6 @@ pub fn run(
     glib::set_prgname(Some("gmux-gtk"));
     let owner = Rc::new(Windows {
         app: application.clone(),
-        preferred: connection.clone(),
         preferences: RefCell::new(None),
         organization: RefCell::new(None),
         windows: RefCell::new(Vec::new()),
@@ -524,6 +528,11 @@ pub fn run(
             .flatten();
         let result = command_owner.launch(connection, directory, command.cwd(), new);
         if let Err(error) = result {
+            if command_owner.active().is_some() {
+                // The app is already running, so only its caller has a failure to report.
+                command.printerr_literal(&format!("{error:#}\n"));
+                return glib::ExitCode::FAILURE;
+            }
             *command_error.borrow_mut() = Some(format!("Could not start Gmux: {error:#}"));
             show_startup_error(app, &error);
             glib::ExitCode::FAILURE

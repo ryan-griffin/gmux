@@ -922,10 +922,6 @@ impl Ui {
             "Directory launch queue is full"
         );
         if let Some(name) = connection {
-            anyhow::ensure!(
-                name != "local" || self.settings.borrow().local_daemon_enabled,
-                "Local execution is not enabled"
-            );
             self.sessions.borrow_mut().select_default(name)?;
         }
         launches.push(DirectoryLaunch::new(

@@ -75,7 +75,7 @@ impl Windows {
             ui.refresh_connections_ui();
         }
     }
-    fn local_enabled(&self) -> bool {
+    pub(super) fn local_enabled(&self) -> bool {
         self.preferences
             .borrow()
             .as_ref()

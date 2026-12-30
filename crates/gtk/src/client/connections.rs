@@ -184,15 +184,19 @@ impl Connections {
     pub fn default_daemon(&self) -> Option<DaemonId> {
         self.primary
     }
-    pub fn preferred_connection(&self) -> Option<String> {
-        match self.primary {
+    /// The selector a new window inherits, resolved against the saved connections.
+    pub fn preferred_connection(&mut self) -> anyhow::Result<Option<String>> {
+        self.refresh_definitions()?;
+        self.wake.notify();
+        Ok(match self.primary {
             Some(id) if Some(id) == self.local => Some("local".into()),
             Some(id) => self
                 .origins
                 .get(&id)
                 .map(|origin| origin.machine.name.clone()),
-            None => self.preferred.clone(),
-        }
+            // A remote without an ID was removed. Local may be disabled or still starting.
+            None => self.preferred.clone().filter(|name| name == "local"),
+        })
     }
     pub fn select_default(&mut self, name: String) -> anyhow::Result<()> {
         self.refresh_definitions()?;

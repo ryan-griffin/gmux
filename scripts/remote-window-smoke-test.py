@@ -142,9 +142,11 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
         receiver.rpc("detach", window=inherited)
         wait_for(lambda: len(receiver.rpc("windows")["windows"]) == 1)
         assert "does not exist" in command(receiver, "--new-window", "--connection", "missing", check=False)
-        assert "No connection is selected" in command(receiver, "--new-window", "--connection", "local",
-                                                       "--directory", "/tmp", check=False)
+        # Local execution is disabled, so selecting it must not replace the working default.
+        for selection in ((), ("--directory", "/tmp"), ("--new-window",), ("--new-window", "--directory", "/tmp")):
+            assert "Local execution is not enabled" in command(receiver, *selection, "--connection", "local", check=False)
         assert [w["id"] for w in receiver.rpc("windows")["windows"]] == [first]
+        assert receiver.rpc("list", window=first)["daemon"] == second["daemon"]
         for via_gio in (False, True):
             control = Path(receiver.env["GMUX_SOCKET"] + ".ui")
             pending = control.with_suffix(".ui-starting")
@@ -169,6 +171,14 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
             command(receiver, "close-tab", "--connection", "server", "--tab", created["id"])
             receiver.rpc("detach", window=another)
             wait_for(lambda: len(receiver.rpc("windows")["windows"]) == 1)
+        # A failed activation is reported to its caller. The app's exit status is checked when it closes.
+        control.rename(pending)
+        try:
+            error = command(receiver, "--connection", "missing", check=False)
+        finally:
+            pending.rename(control)
+        assert "Connection missing does not exist" in error and "Could not start" not in error, error
+        assert receiver.rpc("list", window=first)["daemon"] == second["daemon"]
         launcher = receiver.start(standalone, "--connection", "server", stdout=log, stderr=log)
         assert launcher.wait(timeout=8) == 0
     for connection in ("local", "server"):
@@ -266,8 +276,21 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
         wait_for(lambda: len(other.rpc("list")["tabs"]) == 2)
         launched = next(t for t in other.rpc("list")["tabs"] if t["id"] != second["tab"])
         other.rpc("close-tab", tab=launched["id"])
-    receiver.rpc("connection-remove", connection="other")
-    wait_for(lambda: receiver.rpc("list")["tabs"] == [])
+    with scenario("new windows open without connections after the last selected remote is removed"):
+        launcher = receiver.start(standalone, "--connection", "other", stdout=log, stderr=log)
+        assert launcher.wait(timeout=8) == 0
+        first = receiver.rpc("windows")["windows"][0]["id"]
+        # Inheriting the default must not depend on the window having noticed the removal.
+        command(receiver, "connection", "remove", "other")
+        for _ in range(2):
+            launcher = receiver.start(standalone, "--new-window", stdout=log, stderr=log)
+            assert launcher.wait(timeout=8) == 0
+            opened = next(w["id"] for w in receiver.rpc("windows")["windows"] if w["id"] != first)
+            assert receiver.rpc("list", window=opened)["daemon"] is None
+            receiver.rpc("detach", window=opened)
+            wait_for(lambda: receiver.rpc("list", window=first)["tabs"] == [])
+            wait_for(lambda: len(receiver.rpc("windows")["windows"]) == 1)
+        assert "does not exist" in command(receiver, "--new-window", "--connection", "other", check=False)
     assert "No connection is selected" in command(receiver, "--directory", "/tmp", check=False)
     receiver.rpc("workspace-add", name="Offline organization")
     assert len(receiver.rpc("list")["workspaces"]) == 2
