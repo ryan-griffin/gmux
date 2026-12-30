@@ -12,7 +12,7 @@ from clipboard_test_support import check_html
 from cargo_test_support import cargo_binary
 from progress_test_support import ProgressProbe
 from stream_test_support import Client
-from test_support import AppFixture, scenario, wait_for
+from test_support import AppFixture, assert_stays, scenario, wait_for
 
 root = Path(__file__).resolve().parent.parent
 binary = cargo_binary("gmux")
@@ -271,11 +271,15 @@ def busy_state(shell, integration):
             finally:
                 subprocess.run(["kill", *pids], check=True)
         with scenario(f"{label} a restarted shell is idle at its prompt"):
-            for restart in (shell, f"{shell} -l"):
-                startup.write_text(f"echo STARTING; read -r answer\n{prompt}")
-                send(f"clear; exec {restart}")
+            key = "read -rsk1 answer" if shell == "zsh" else "read -rsn1 answer"
+            menu = "answer=$(sh -c 'stty raw; echo >/dev/tty; echo STARTING >/dev/tty; head -c1; stty sane')"
+            for restart, question in ((shell, f"echo STARTING; {key}"), (f"{shell} -l", menu)):
+                startup.write_text(f"{question}\n{prompt}")
+                send("clear")
+                wait_for(lambda: at_prompt() and not shows("STARTING"))
+                send(f"exec {restart}")
                 wait_for(lambda: shows("STARTING"))
-                assert busy(), "Startup files still run"
+                assert_stays(busy, .2, message="A shell was idle while its startup files ran")
                 send("")
                 wait_for(lambda: not busy())
                 send(foreground)

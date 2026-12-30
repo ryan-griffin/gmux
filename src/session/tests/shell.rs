@@ -275,3 +275,26 @@ fn a_started_session_is_polled_without_an_event() {
     assert!(session.needs_output_poll());
     wait_for(|| session.poll().closed);
 }
+
+#[test]
+fn a_restarted_shell_is_idle_when_old_markers_arrive_after_the_exec() {
+    let directory = replacement(r"PS1=$'\033]133;A\007old> ' PS0=$'\033]133;C\007'");
+    let mut session = start(1, &directory.0, "HOME=$PWD exec bash -i");
+    wait_for(|| {
+        session.poll();
+        !session.busy_for_close()
+    });
+    // The markers of both commands stay unread until the new shell shows its prompt.
+    session
+        .send_text("sleep 0.1\rexec bash --norc -i", true)
+        .unwrap();
+    session.poll();
+    let command_line = format!("/proc/{}/cmdline", session.pid.unwrap());
+    wait_for(|| {
+        std::fs::read(&command_line).unwrap() == b"bash\0--norc\0-i\0" && session.line_editor()
+    });
+    wait_for(|| {
+        session.poll();
+        !session.busy_for_close()
+    });
+}
