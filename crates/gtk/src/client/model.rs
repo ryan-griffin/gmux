@@ -34,47 +34,81 @@ impl Layout {
             Self::Split { first, second, .. } => first.contains(target) || second.contains(target),
         }
     }
-    /// Adopt saved ratios for each split that still divides the same panes the same way.
+    /// Adopt the ratio of each saved split that still divides the same panes the
+    /// same way, ignoring panes that have opened or closed since.
     pub fn update_ratios(&mut self, saved: &Self) {
-        fn leaves(layout: &Layout) -> usize {
+        fn any(layout: &Layout, shared: &impl Fn(&PaneRef) -> bool) -> bool {
             match layout {
-                Layout::Pane(_) => 1,
-                Layout::Split { first, second, .. } => leaves(first) + leaves(second),
+                Layout::Pane(id) => shared(id),
+                Layout::Split { first, second, .. } => any(first, shared) || any(second, shared),
+            }
+        }
+        fn count(layout: &Layout, shared: &impl Fn(&PaneRef) -> bool) -> usize {
+            match layout {
+                Layout::Pane(id) => usize::from(shared(id)),
+                Layout::Split { first, second, .. } => count(first, shared) + count(second, shared),
             }
         }
 
-        // Both sides hold the same panes in order, so equal first branches also
-        // mean equal second branches.
-        fn copy(layout: &mut Layout, saved: &Layout) {
-            let (
-                Layout::Split {
-                    vertical,
-                    first,
-                    second,
-                    ratio,
-                },
-                Layout::Split {
-                    vertical: saved_vertical,
-                    first: saved_first,
-                    second: saved_second,
-                    ratio: saved_ratio,
-                },
-            ) = (layout, saved)
+        // Both sides hold the same shared panes in order, so equally many in the
+        // first branches means the same panes in both branches.
+        fn copy(layout: &mut Layout, saved: &Layout, shared: &impl Fn(&PaneRef) -> bool) {
+            let Layout::Split {
+                vertical: saved_vertical,
+                first: saved_first,
+                second: saved_second,
+                ratio: saved_ratio,
+            } = saved
             else {
                 return;
             };
-            if vertical != saved_vertical || leaves(first) != leaves(saved_first) {
+            // Closing every pane in a branch leaves its sibling in the split's place.
+            if !any(saved_first, shared) {
+                return copy(layout, saved_second, shared);
+            }
+            if !any(saved_second, shared) {
+                return copy(layout, saved_first, shared);
+            }
+            let Layout::Split {
+                vertical,
+                first,
+                second,
+                ratio,
+            } = layout
+            else {
+                return;
+            };
+            // A branch of only new panes has a new divider.
+            if !any(first, shared) {
+                return copy(second, saved, shared);
+            }
+            if !any(second, shared) {
+                return copy(first, saved, shared);
+            }
+            if vertical != saved_vertical || count(first, shared) != count(saved_first, shared) {
                 return;
             }
             if saved_ratio.is_finite() {
                 *ratio = saved_ratio.clamp(0.05, 0.95);
             }
-            copy(first, saved_first);
-            copy(second, saved_second);
+            copy(first, saved_first, shared);
+            copy(second, saved_second, shared);
         }
 
-        if matches!(self, Self::Split { .. }) && self.ids() == saved.ids() {
-            copy(self, saved);
+        if !matches!((&*self, saved), (Self::Split { .. }, Self::Split { .. })) {
+            return;
+        }
+        let (mut ids, mut saved_ids) = (self.ids(), saved.ids());
+        // Most updates leave the panes unchanged.
+        if ids == saved_ids {
+            return copy(self, saved, &|_| true);
+        }
+        let open: HashSet<_> = ids.iter().copied().collect();
+        saved_ids.retain(|id| open.contains(id));
+        let shared: HashSet<_> = saved_ids.iter().copied().collect();
+        ids.retain(|id| shared.contains(id));
+        if ids == saved_ids {
+            copy(self, saved, &|id| shared.contains(id));
         }
     }
     pub fn ids(&self) -> Vec<PaneRef> {
@@ -445,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn ratio_updates_require_exact_pane_identity_order_and_branch_boundaries() {
+    fn ratio_updates_require_matching_panes_order_and_branch_boundaries() {
         let current = split(split(pane(1), pane(2), true, 0.4), pane(3), false, 0.3);
         let foreign = |id| {
             Layout::Pane(PaneRef {
@@ -460,15 +494,73 @@ mod tests {
                 false,
                 0.7,
             ),
-            split(split(pane(1), pane(9), true, 0.8), pane(3), false, 0.7),
             split(split(pane(2), pane(1), true, 0.8), pane(3), false, 0.7),
             split(pane(1), split(pane(2), pane(3), true, 0.8), false, 0.7),
             split(split(pane(1), pane(2), true, 0.8), pane(3), true, 0.7),
-            split(split(pane(1), pane(2), true, 0.8), pane(4), false, 0.7),
+            split(split(pane(1), pane(8), true, 0.8), pane(9), false, 0.7),
         ] {
             let mut updated = current.clone();
             updated.update_ratios(&saved);
             assert_eq!(updated, current, "saved: {saved:?}");
+        }
+    }
+
+    #[test]
+    fn splitting_and_closing_panes_keep_surviving_dividers() {
+        fn incoming(layout: &Layout) -> Layout {
+            match layout {
+                Layout::Pane(id) => Layout::Pane(*id),
+                Layout::Split {
+                    vertical,
+                    first,
+                    second,
+                    ..
+                } => split(incoming(first), incoming(second), *vertical, 0.5),
+            }
+        }
+        // Panes 1 and 2 are stacked on the left. 3 is beside the stacked 4 and 5.
+        let left = || split(pane(1), pane(2), true, 0.68);
+        let right = || split(pane(3), split(pane(4), pane(5), true, 0.3), false, 0.4);
+        let saved = split(left(), right(), false, 0.6);
+        let new = |id, vertical| split(pane(id), pane(id + 10), vertical, 0.5);
+        for expected in [
+            // One split, in each direction and at each depth.
+            split(
+                split(new(1, true), pane(2), true, 0.68),
+                right(),
+                false,
+                0.6,
+            ),
+            split(
+                split(pane(1), new(2, false), true, 0.68),
+                right(),
+                false,
+                0.6,
+            ),
+            split(
+                left(),
+                split(pane(3), split(pane(4), new(5, true), true, 0.3), false, 0.4),
+                false,
+                0.6,
+            ),
+            // One close, on each side of a divider.
+            split(pane(2), right(), false, 0.6),
+            split(pane(1), right(), false, 0.6),
+            split(left(), split(pane(4), pane(5), true, 0.3), false, 0.6),
+            split(left(), split(pane(3), pane(5), false, 0.4), false, 0.6),
+            // Several changes seen at once, as after reconnecting.
+            right(),
+            split(pane(2), pane(4), false, 0.6),
+            split(
+                new(2, true),
+                split(new(3, false), new(5, false), false, 0.4),
+                false,
+                0.6,
+            ),
+        ] {
+            let mut updated = incoming(&expected);
+            updated.update_ratios(&saved);
+            assert_eq!(updated, expected);
         }
     }
 
