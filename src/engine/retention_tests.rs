@@ -192,7 +192,7 @@ fn restored_history_obeys_current_limits_and_keeps_fresh_shell_state() {
 fn checkpoints_become_stale_only_when_their_history_is_discarded() {
     // Whether each change makes the checkpoint stale, and whether it is a clear.
     type Change = (&'static str, (bool, bool), fn(&mut Engine));
-    let changes: [Change; 12] = [
+    let changes: [Change; 13] = [
         ("output", (false, false), |e| {
             e.write("more\r\n".repeat(200).as_bytes());
         }),
@@ -208,6 +208,14 @@ fn checkpoints_become_stale_only_when_their_history_is_discarded() {
         }),
         ("clear after a full-screen program", (true, true), |e| {
             e.write(b"\x1b[?1049h\x1b[3J\x1b[?1049l\x1b[H\x1b[2J\x1b[3J\x1b[?1049h");
+        }),
+        ("clear after a full-screen refresh", (true, true), |e| {
+            e.write(b"\x1b[?1049h");
+            e.checkpoint_captured();
+            e.checkpoint_saved();
+            e.write(b"\x1b[?1049l");
+            assert!(!e.checkpoint_cleared());
+            e.write(b"\x1b[H\x1b[2J\x1b[3J");
         }),
         ("program clear", (true, true), |e| {
             e.write(b"\x1b[H\x1b[2J\x1b[3J");
