@@ -196,9 +196,21 @@ impl Ui {
     }
     pub(super) fn command_on(
         self: &Rc<Self>,
+        command: Command,
+        destination: Option<model::DaemonId>,
+        state: Option<gmux_platform::unix::ipc::RequestState>,
+        callback: impl FnOnce(&Rc<Self>, anyhow::Result<CommandResult>) + 'static,
+    ) {
+        self.command_requested(command, destination, state, None, callback);
+    }
+    /// Run a command that may have waited since the user requested it. See
+    /// [`Controller::begin`].
+    pub(super) fn command_requested(
+        self: &Rc<Self>,
         mut command: Command,
         destination: Option<model::DaemonId>,
         state: Option<gmux_platform::unix::ipc::RequestState>,
+        requested: Option<u64>,
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<CommandResult>) + 'static,
     ) {
         let route = (|| {
@@ -210,7 +222,8 @@ impl Ui {
             )?;
             self.sessions.borrow().route_command(command, destination)
         })();
-        let submission = route.and_then(|request| self.controller.borrow_mut().begin(request));
+        let submission =
+            route.and_then(|request| self.controller.borrow_mut().begin(request, requested));
         match submission {
             Ok((id, request)) => {
                 self.save_session();

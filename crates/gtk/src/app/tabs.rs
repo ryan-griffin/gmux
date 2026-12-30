@@ -25,6 +25,12 @@ impl Ui {
             .borrow_mut()
             .attach(id, &Theme::adwaita(adw::StyleManager::default().is_dark()))?;
         let weak = Rc::downgrade(self);
+        let on_input = Rc::new(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.controller.borrow_mut().typed();
+            }
+        });
+        let weak = Rc::downgrade(self);
         Ok(Terminal::new(
             id,
             session,
@@ -35,6 +41,7 @@ impl Ui {
             crate::terminal::InputContext {
                 keyboard: self.keyboard.clone(),
                 clipboard: self.clipboard.clone(),
+                on_input,
                 on_error: Rc::new(move |pane, source, summary, details| {
                     if let Some(ui) = weak.upgrade() {
                         ui.pane_error(pane, source, summary, details);

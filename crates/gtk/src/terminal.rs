@@ -92,6 +92,7 @@ pub struct Terminal {
     pub title: gtk::Label,
     title_bar: gtk::CenterBox,
     progress: crate::progress::PaneProgress,
+    on_input: Rc<dyn Fn()>,
     on_error: ErrorHandler,
     size_label: gtk::Label,
     size_revealer: gtk::Revealer,
@@ -152,6 +153,8 @@ use keyboard::mods;
 pub(crate) struct InputContext {
     pub keyboard: Rc<RefCell<KeyboardState>>,
     pub clipboard: Rc<crate::clipboard::Desktop>,
+    /// Called when the user types, pastes, or clicks in the program.
+    pub on_input: Rc<dyn Fn()>,
     pub on_error: ErrorHandler,
 }
 
@@ -175,6 +178,7 @@ impl Terminal {
         let InputContext {
             keyboard,
             clipboard,
+            on_input,
             on_error,
         } = input;
         clipboard.track(&session);
@@ -307,6 +311,7 @@ impl Terminal {
             title,
             title_bar: toolbar,
             progress,
+            on_input,
             on_error,
             size_label,
             size_revealer,
@@ -654,6 +659,7 @@ impl Terminal {
         if held & 1 << button != 0 {
             return false;
         }
+        (self.on_input)();
         self.mouse_buttons.set(held | 1 << button);
         self.mouse_position.set(position);
         self.area.grab_focus();
@@ -990,6 +996,7 @@ impl Terminal {
         if self.exited() {
             return;
         }
+        (self.on_input)();
         self.stop_selection_drag();
         self.selection.borrow_mut().take();
         let _ = self.session.borrow().clear_selection();

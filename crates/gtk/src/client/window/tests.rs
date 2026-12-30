@@ -77,23 +77,34 @@ fn created(revision: u64, tabs: Vec<TabState>, host: u8, id: u64) -> CommandRepl
     )
 }
 fn begin(c: &mut Controller, host: u8, create: bool) -> CommandId {
-    c.begin(RoutedRequest::Execution {
-        target: Target::Local(daemon(host)),
-        request: execution::Request::Internal(execution::InternalRequest::Command {
-            command: if create {
-                execution::Command::New {
-                    directory: None,
-                    name: None,
-                }
-            } else {
-                execution::Command::Tab(execution::TabCommand::Rename {
-                    tab: 1,
-                    name: "renamed".into(),
-                })
-            },
-        }),
-        workspace: None,
-    })
+    begin_requested(c, host, create, None)
+}
+fn begin_requested(
+    c: &mut Controller,
+    host: u8,
+    create: bool,
+    requested: Option<u64>,
+) -> CommandId {
+    c.begin(
+        RoutedRequest::Execution {
+            target: Target::Local(daemon(host)),
+            request: execution::Request::Internal(execution::InternalRequest::Command {
+                command: if create {
+                    execution::Command::New {
+                        directory: None,
+                        name: None,
+                    }
+                } else {
+                    execution::Command::Tab(execution::TabCommand::Rename {
+                        tab: 1,
+                        name: "renamed".into(),
+                    })
+                },
+            }),
+            workspace: None,
+        },
+        requested,
+    )
     .unwrap()
     .0
 }
@@ -174,6 +185,33 @@ fn navigation_during_creation_cancels_reveal_even_after_navigating_back() {
     let update = complete(&mut c, id, Ok(created(1, tabs, 1, 5)), current());
     assert!(!update.reveal);
     assert_eq!(update.state.unwrap().0.active, Some(tab(1, 1)));
+}
+
+#[test]
+fn delayed_creations_reveal_only_for_the_latest_request_without_navigation() {
+    for navigated in [false, true] {
+        let mut c = Controller::new(0);
+        let local = vec![saved(1, 1)];
+        let current = || selection(&local, Some(tab(1, 1)));
+        let earlier = c.request_reveal();
+        let latest = c.request_reveal();
+        if navigated {
+            c.navigated();
+        }
+        // The latest request can be sent first.
+        let latest = begin_requested(&mut c, 2, true, Some(latest));
+        let earlier = begin_requested(&mut c, 3, true, Some(earlier));
+        let tabs = vec![saved(1, 1), saved(2, 3), saved(3, 3)];
+        let update = complete(
+            &mut c,
+            latest,
+            Ok(created(1, tabs.clone(), 2, 3)),
+            current(),
+        );
+        assert_eq!(update.reveal, !navigated);
+        let update = complete(&mut c, earlier, Ok(created(2, tabs, 3, 3)), current());
+        assert!(!update.reveal);
+    }
 }
 
 #[test]
@@ -273,8 +311,8 @@ fn newer_stream_state_wins_over_delayed_completion_but_retains_the_command_resul
 }
 
 #[test]
-fn cached_selection_restores_after_reconnection_until_the_user_navigates() {
-    for navigated in [false, true] {
+fn cached_selection_restores_after_reconnection_until_the_user_navigates_or_types() {
+    for (navigated, typed) in [(false, false), (true, false), (false, true)] {
         let mut c = Controller::new(0);
         let local = vec![saved(1, 1)];
         let current = || selection(&local, Some(tab(1, 1)));
@@ -285,12 +323,18 @@ fn cached_selection_restores_after_reconnection_until_the_user_navigates() {
         if navigated {
             c.navigated();
         }
+        let serial = c.focus_serial();
+        if typed {
+            c.typed();
+        }
+        // Typing does not stop other replies from changing the view.
+        assert!(c.unmoved_since(serial));
         let update = c
             .shared(done(2, vec![saved(1, 1), saved(2, 1)]), current())
             .unwrap();
         assert_eq!(
             update.state.unwrap().0.active,
-            Some(tab(if navigated { 1 } else { 2 }, 1))
+            Some(tab(if navigated || typed { 1 } else { 2 }, 1))
         );
         assert!(c.restore.is_none());
     }
@@ -355,9 +399,10 @@ fn window_close_discards_commands_and_ignores_late_events() {
     assert!(c.reply(id, Ok(done(2, vec![])), current()).is_none());
     assert!(c.shared(done(3, vec![]), current()).is_none());
     assert!(
-        c.begin(RoutedRequest::Organization(Command::WorkspaceRemove {
-            workspace: 7
-        }))
+        c.begin(
+            RoutedRequest::Organization(Command::WorkspaceRemove { workspace: 7 }),
+            None
+        )
         .is_err()
     );
 }
@@ -391,16 +436,19 @@ fn split_completion_respects_stream_revisions_and_later_pane_navigation() {
         tabs[0].layout.split(pane(1, 2), pane(1, 4), false);
         let current = || selection(&tabs, Some(tab(1, 1)));
         let id = c
-            .begin(RoutedRequest::Execution {
-                target: Target::Local(daemon(1)),
-                request: execution::Request::Internal(execution::InternalRequest::Command {
-                    command: execution::Command::Tab(execution::TabCommand::Split {
-                        pane: Some(2),
-                        down: false,
+            .begin(
+                RoutedRequest::Execution {
+                    target: Target::Local(daemon(1)),
+                    request: execution::Request::Internal(execution::InternalRequest::Command {
+                        command: execution::Command::Tab(execution::TabCommand::Split {
+                            pane: Some(2),
+                            down: false,
+                        }),
                     }),
-                }),
-                workspace: None,
-            })
+                    workspace: None,
+                },
+                None,
+            )
             .unwrap()
             .0;
         let streamed = c.shared(done(3, tabs.clone()), current()).unwrap();

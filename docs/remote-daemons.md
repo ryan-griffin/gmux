@@ -124,7 +124,9 @@ other saved remotes. If GTK is already open, it changes the active window's defa
 Add `--new-window` to open another window with that default; otherwise, new windows
 inherit the active window's default. `--directory PATH` opens a tab on that
 connection, resolving local relative paths from the calling shell and remote `~/`
-paths on the destination. Local execution follows its separate saved preference.
+paths on the destination. If that connection is offline, the tab opens after it
+reconnects, in the workspace selected at launch. It is shown and focused unless you
+have navigated elsewhere since. Local execution follows its separate saved preference.
 The GTK client can use remotes without the `gmux` executable installed.
 
 Saved remotes connect when a window opens and retry automatically after failed
@@ -134,9 +136,11 @@ stay healthy for ten seconds before its retry delay resets. Manage Connections
 shows Reconnecting and lets you retry immediately while waiting. Authentication,
 version, identity, and invalid credential-file errors pause automatic retries;
 correct the settings or retry manually. Removing a connection or closing the
-window cancels its retries. Reconnection restores the current terminal state
-without replaying input or commands. Jobs continue if the remote daemon stayed
-running; a restarted daemon restores fresh shells.
+window cancels its retries. If the last selected tab is unavailable when a window
+opens, another tab is shown until its connection returns. Navigating or typing in
+a terminal before then keeps your current tab. Reconnection restores the current
+terminal state without replaying input or commands. Jobs continue if the remote
+daemon stayed running; a restarted daemon restores fresh shells.
 
 Local and remote terminal streams send a heartbeat every ten seconds. Thirty
 seconds without a reply or terminal output closes the stream and starts recovery,

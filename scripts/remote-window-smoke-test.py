@@ -32,6 +32,12 @@ def start(fixture, log, address="127.0.0.1:0"):
     return process
 
 
+def type_line(native, text):
+    for char in text:
+        native.tap(ord(char))
+    native.tap(0xff0d)  # Return
+
+
 def command(fixture, *args, check=True, cwd=None, env=None):
     binary = daemon if args[0] == "connection" else cli
     result = subprocess.run([str(binary), *map(str, args)], env=env or fixture.env, cwd=cwd,
@@ -301,25 +307,125 @@ with scenario("the saved tab restores when its connection arrives after a startu
     command(receiver, "connection", "add", server.rpc("status")["bound_address"],
             "--name", "server", "--auth", "none")
     app = receiver.start_app(cli, stdout=log, stderr=log)
-    local = create_tab_when_connected(receiver.env["GMUX_SOCKET"], name="Startup fallback")
+    local = create_tab_when_connected(receiver.env["GMUX_SOCKET"], name="Startup fallback",
+                                      directory=str(receiver.home))
     wait_for(lambda: len(receiver.rpc("list")["tabs"]) == 2)
     receiver.rpc("focus", connection="server", pane=remote["pane"])
     expected = dict(daemon=remote["daemon"], id=remote["tab"])
-    receiver.rpc("detach")
-    assert app.wait(timeout=8) == 0
-    saved = json.loads((receiver.config / "clients/gtk/state.json").read_text())
-    assert saved["desktop"]["active"] == expected
-    os.kill(server_process.pid, signal.SIGSTOP)
+    fallback = dict(daemon=local["daemon"], id=local["tab"])
+
+    def restart_disconnected():
+        """Reopen the app while the connection of its saved tab does not respond."""
+        receiver.rpc("detach")
+        assert app.wait(timeout=8) == 0
+        saved = json.loads((receiver.config / "clients/gtk/state.json").read_text())
+        assert saved["desktop"]["active"] == expected
+        os.kill(server_process.pid, signal.SIGSTOP)
+        restarted = receiver.start_app(cli, stdout=log, stderr=log)
+        wait_for(lambda: receiver.rpc("list")["active_reference"] == fallback)
+        return restarted
+
     try:
-        app = receiver.start_app(cli, stdout=log, stderr=log)
-        wait_for(lambda: receiver.rpc("list")["active_reference"]
-                 == dict(daemon=local["daemon"], id=local["tab"]))
+        app = restart_disconnected()
         # Publish another snapshot while the saved connection is still pending.
         receiver.rpc("rename", tab=local["tab"], name="Fallback updated")
     finally:
         os.kill(server_process.pid, signal.SIGCONT)
     wait_for(lambda: receiver.rpc("list")["active_reference"] == expected,
              message="The startup fallback replaced the saved tab selection")
+    with scenario("typing in the startup fallback keeps it selected and focused"), WaylandInput() as native:
+        try:
+            app = restart_disconnected()
+            wait_for(lambda: receiver.rpc("renderer-info")["window_active"])
+            type_line(native, "touch before")
+            wait_for(lambda: (receiver.home / "before").exists())
+        finally:
+            os.kill(server_process.pid, signal.SIGCONT)
+        wait_for(lambda: any(t["reference"] == expected and t["connected"] for t in receiver.rpc("list")["tabs"]))
+        assert receiver.rpc("list")["active_reference"] == fallback
+        type_line(native, "touch after")
+        wait_for(lambda: (receiver.home / "after").exists(), message="The saved tab took keyboard focus")
+    receiver.rpc("detach")
+    assert app.wait(timeout=8) == 0
+
+
+with scenario("queued directory launches open in the workspace they were requested in"), \
+        (artifacts / "queued-launch-smoke.log").open("w") as log, \
+        AppFixture(dict(desktop_notifications=False), env={"GTK_A11Y": "none"}) as receiver, \
+        AppFixture() as server, WaylandInput() as native:
+    start(server, log)
+    address = server.rpc("status")["bound_address"]
+    server.rpc("new", name="Existing")
+    command(receiver, "connection", "add", address, "--name", "server", "--auth", "none")
+    app = receiver.start_app(cli, stdout=log, stderr=log)
+    requested = receiver.rpc("workspace-add", name="Requested")["workspace"]
+    elsewhere = receiver.rpc("workspace-add", name="Elsewhere")["workspace"]
+    staying = create_tab_when_connected(receiver.env["GMUX_SOCKET"], workspace=elsewhere,
+                                        directory=str(receiver.home))
+    first, second = server.path / "first", server.path / "second"
+    first.mkdir()
+    second.mkdir()
+
+    def view():
+        return receiver.rpc("list")
+
+    def set_remote_access(enabled):
+        command(server, "connection", "edit", "local", "--remote-access", str(enabled).lower(),
+                "--listen-address", address, "--auth", "none")
+
+    def connected():
+        return any(t["connected"] for t in view()["tabs"] if t["connection"] == "server")
+
+    def queue_launches(*directories):
+        """Launch directories on the disconnected server from the Requested workspace."""
+        wait_for(connected)
+        set_remote_access(False)
+        wait_for(lambda: not connected())
+        receiver.rpc("filter", workspace=requested)
+        for directory in directories:
+            launcher = receiver.start(cli, "--connection", "server", "--directory", str(directory),
+                                      stdout=log, stderr=log)
+            assert launcher.wait(timeout=8) == 0
+
+    def reconnect(*directories):
+        """Return the launched tabs in order once the window shows them."""
+        set_remote_access(True)
+
+        def opened():
+            tabs = {t["panes"][0]["directory"]: t for t in view()["tabs"] if t["connected"]}
+            return all(str(d) in tabs for d in directories) and [tabs[str(d)] for d in directories]
+        return wait_for(opened)
+
+    def close(*tabs):
+        for tab in tabs:
+            server.rpc("close-tab", tab=tab["id"])
+        wait_for(lambda: len(view()["tabs"]) == 2)
+
+    queue_launches(first)
+    receiver.rpc("filter", workspace=elsewhere)
+    receiver.rpc("focus", connection="local", pane=staying["pane"])
+    launched, = reconnect(first)
+    assert launched.get("workspace") == requested
+    assert view()["active_reference"] == dict(daemon=staying["daemon"], id=staying["tab"])
+    assert view()["filter"] == {"workspace": elsewhere}
+    wait_for(lambda: receiver.rpc("renderer-info")["window_active"])
+    type_line(native, "touch marker")
+    wait_for(lambda: (receiver.home / "marker").exists(), message="A queued launch took keyboard focus")
+    close(launched)
+
+    # Without navigation, the window shows the latest launch.
+    queue_launches(first, second)
+    launched = reconnect(first, second)
+    assert [t.get("workspace") for t in launched] == [requested, requested]
+    wait_for(lambda: view()["active_reference"] == launched[1]["reference"])
+    close(*launched)
+
+    # Removing a workspace keeps its tabs, including those still to open.
+    queue_launches(first)
+    receiver.rpc("workspace-remove", workspace=requested)
+    launched, = reconnect(first)
+    assert launched.get("workspace") is None
+    wait_for(lambda: view()["active_reference"] == launched["reference"])
     receiver.rpc("detach")
     assert app.wait(timeout=8) == 0
 
