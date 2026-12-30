@@ -208,6 +208,7 @@ Dialogs use libadwaita widgets. Startup errors use a parentless `AdwAlertDialog`
 registered with the application, since initialization can fail before a window
 exists. Close has initial focus and handles Enter, Escape, and window dismissal.
 Repeated activation raises the existing error dialog.
+Once a window is open, a failed launch request is reported only to its caller.
 
 Terminal action failures use dismissible `AdwToast` messages in the window's
 `AdwToastOverlay`. Messages identify the tab and, for splits, the pane. Details
