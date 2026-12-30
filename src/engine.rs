@@ -672,6 +672,10 @@ impl Engine {
         unsafe { gmux_engine_checkpoint_stale(self.raw.as_ptr()) }
     }
 
+    pub(crate) fn checkpoint_cleared(&self) -> bool {
+        unsafe { gmux_engine_checkpoint_cleared(self.raw.as_ptr()) }
+    }
+
     pub(crate) fn checkpoint_captured(&mut self) {
         unsafe { gmux_engine_checkpoint_captured(self.raw.as_ptr()) }
     }

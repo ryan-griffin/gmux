@@ -604,6 +604,12 @@ pub fn run() -> anyhow::Result<()> {
             daemon.flush_frontends_budgeted(&mut budget);
         }
         save_exits(&mut daemon, &persistence, exited.drain(..));
+        // The topology is unchanged, so this needs no new revision.
+        if daemon.drop_cleared_checkpoints()
+            && let Err(error) = persistence.submit(daemon.state_save(), SaveMode::Automatic)
+        {
+            eprintln!("Could not save layout after a clear: {error}");
+        }
         daemon.sync_git();
         if daemon.frontends.is_empty() {
             daemon.changed.clear();

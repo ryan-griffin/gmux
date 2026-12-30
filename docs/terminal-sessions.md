@@ -260,6 +260,15 @@ older history. The pane opens empty instead if it has since discarded any of tha
 history, whether by clearing its scrollback, resetting, or reaching a
 [retention limit](scrollback.md). Checkpoints of closed panes are removed.
 
+Clearing a restored pane's history removes its checkpoint without waiting for a
+layout change or shutdown, so a later crash cannot bring the text back. This applies
+to `clear`, `reset`, Clear Screen, and any program that erases scrollback outside
+the alternate screen. The daemon first saves the layout without the checkpoint, then
+deletes the file. The pane has no checkpoint until the next orderly shutdown, so
+clearing it again saves nothing. If the save fails, the daemon logs the error and the
+next layout save or orderly shutdown drops the checkpoint. Reaching a retention limit
+or running a full-screen program keeps the checkpoint for recovery after a crash.
+
 ### Unreadable checkpoints
 
 If a temporary problem such as a permission or I/O error prevents reading a
@@ -271,12 +280,13 @@ one saved checkpoint:
 - Once a line was submitted, the next successful save replaces the checkpoint
   with the pane's new contents. If that save fails, the earlier checkpoint stays.
 
-The checkpoint is discarded if the pane is closed or cleared, if its new output
-reaches a retention limit, or if either [retention limit](scrollback.md) is raised,
-because the earlier history cannot be pruned to the previous limit first. Lowering
-a limit also discards it while a full-screen program runs in the pane. New and
-refreshed checkpoints of other panes take the layout's 64 MiB budget first, so it is
-also discarded if it no longer fits.
+An orderly shutdown also discards the checkpoint of a pane that was cleared. A crash
+does not, because the pane never showed that history. The checkpoint is otherwise
+discarded if the pane is closed, if its new output reaches a retention limit, or if
+either [retention limit](scrollback.md) is raised, because the earlier history cannot
+be pruned to the previous limit first. Lowering a limit also discards it while a
+full-screen program runs in the pane. New and refreshed checkpoints of other panes
+take the layout's 64 MiB budget first, so it is also discarded if it no longer fits.
 
 ## Frontend transport
 

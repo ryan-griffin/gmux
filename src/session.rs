@@ -230,6 +230,11 @@ impl TerminalSession {
         self.engine.checkpoint_stale()
     }
 
+    /// Whether that history was cleared, not just evicted by later output.
+    pub(crate) fn checkpoint_cleared(&self) -> bool {
+        self.engine.checkpoint_cleared()
+    }
+
     /// Treat a checkpoint that could not be read as history above this empty
     /// terminal, so that it becomes stale once that history would be discarded.
     pub(crate) fn track_unread_checkpoint(&mut self) {

@@ -349,6 +349,56 @@ with AppFixture({"appearance": "dark"}, prefix="gmux-scrollback-") as fixture, (
         fixture.rpc("close", pane=pane)
         stop(daemon)
 
+    with scenario("a clear durably drops its checkpoint, unlike eviction or a full-screen program"):
+        daemon = start()
+        cleared, screen, reset, evicted, editor, idle = panes = [
+            fixture.rpc("new", directory=str(root))["pane"] for _ in range(6)]
+        for target in panes:
+            ready(target)
+            send(target, "echo SECRET_$((40 + 2)); seq 200")
+            wait_for(lambda: "\n200" in fixture.rpc("read", pane=target)["text"])
+        stop(daemon)
+        references = json.loads(session_path.read_text())["scrollback"]
+        daemon = start()
+        for target in panes:
+            ready(target)
+            assert "SECRET_42" in history(target)
+        send(evicted, "seq 60000; echo EVICTED_$((40 + 2))")
+        wait_for(lambda: "EVICTED_42" in fixture.rpc("read", pane=evicted)["text"], timeout=30)
+        assert "SECRET_42" not in history(evicted)
+        send(editor, r"printf '\033[?1049h\033[H\033[2J\033[3JEDITOR\n'")
+        wait_for(lambda: "EDITOR" in fixture.rpc("read", pane=editor)["text"])
+        kept = {name: value for name, value in references.items() if int(name) not in (cleared, screen, reset)}
+
+        def dropped(*targets):
+            saved = json.loads(session_path.read_text())["scrollback"]
+            return not any(str(target) in saved for target in targets)
+
+        send(cleared, r"printf '\033[H\033[2J\033[3J'")
+        wait_for(lambda: dropped(cleared))
+        probe = History(fixture, screen)
+        probe.packet(lambda header: header["frame"] is not None)
+        probe.send("clear-screen")
+        wait_for(lambda: dropped(screen))
+        probe.close()
+        send(reset, r"printf '\033c'")
+        wait_for(lambda: dropped(reset))
+        assert json.loads(session_path.read_text())["scrollback"] == kept
+        wait_for(lambda: {path.name for path in snapshot_path.parent.iterdir()} == set(kept.values()))
+        # Every save replaces the file, so further clears must leave it alone.
+        layout = session_path.stat()
+        send(cleared, r"for i in $(seq 200); do printf '\033[H\033[2J\033[3J'; sleep .002; done; echo LOOPED_$((40 + 2))")
+        wait_for(lambda: "LOOPED_42" in fixture.rpc("read", pane=cleared)["text"])
+        assert session_path.stat().st_ino == layout.st_ino and session_path.stat().st_mtime_ns == layout.st_mtime_ns
+        daemon.kill()
+        daemon.wait(timeout=8)
+        daemon = start()
+        for target in panes:
+            ready(target)
+            assert ("SECRET_42" in history(target)) == (str(target) in kept), target
+            fixture.rpc("close", pane=target)
+        stop(daemon)
+
     # Root ignores these permissions. A Rust test covers both failures for any user.
     for name, mode in [("written", 0o500), ("listed", 0o300)] if os.geteuid() else []:
         with scenario(f"earlier checkpoints survive a snapshot directory that cannot be {name}"):
