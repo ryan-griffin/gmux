@@ -99,8 +99,17 @@ fi
 _ghostty_executing=""
 _ghostty_last_reported_cwd=""
 
+# Gmux: write to the terminal even when stdout is redirected. Opening it for each
+# write leaves no descriptor for child processes to inherit, since Bash cannot
+# mark one close-on-exec. Without a controlling terminal, stdout may still be one.
+__ghostty_print() {
+  if ! builtin printf '%s' "$1" >/dev/tty; then
+    if [[ -t 1 ]]; then builtin printf '%s' "$1"; fi
+  fi
+}
+
 function __ghostty_precmd() {
-  local ret="${1:-$?}"
+  local ret="${1:-$?}" marks=""
   if test "$_ghostty_executing" != "0"; then
     _GHOSTTY_SAVE_PS1="$PS1"
     _GHOSTTY_SAVE_PS2="$PS2"
@@ -131,11 +140,13 @@ function __ghostty_precmd() {
       [[ "$PS1" != *"\[\e[${cursor} q\]"* ]] && PS1=$PS1"\[\e[${cursor} q\]"
       [[ "$PS0" != *'\[\e[0 q\]'* ]] && PS0=$PS0'\[\e[0 q\]' # reset
     fi
+    _GHOSTTY_MARKED_PS1="$PS1"
+    _GHOSTTY_MARKED_PS2="$PS2"
   fi
 
   if test "$_ghostty_executing" != ""; then
     # End of current command. Report its status.
-    builtin printf "\e]133;D;%s;aid=%s\a" "$ret" "$BASHPID"
+    marks=$'\e]133;D;'"$ret;aid=$BASHPID"$'\a'
   fi
 
   # Fresh line and start of prompt. When ble.sh is active, emit 133;P instead
@@ -144,9 +155,9 @@ function __ghostty_precmd() {
   # desyncs its position state, causing display artifacts like duplicate
   # prompts. See: https://github.com/akinomyoga/ble.sh/issues/684
   if [[ -n "${BLE_VERSION-}" ]]; then
-    builtin printf "\e]133;P;k=i\a"
+    marks+=$'\e]133;P;k=i\a'
   else
-    builtin printf "\e]133;A;redraw=last;cl=line;aid=%s\a" "$BASHPID"
+    marks+=$'\e]133;A;redraw=last;cl=line;aid='"$BASHPID"$'\a'
   fi
 
   # unfortunately bash provides no hooks to detect cwd changes
@@ -159,33 +170,39 @@ function __ghostty_precmd() {
     # otherwise end our OSC 7 early and start a sequence of its own, such
     # as an OSC 52 clipboard write. Backslashes are safe here because
     # printf only expands escapes in the format string, not in %s values.
-    builtin printf "\e]7;kitty-shell-cwd://%s%s\a" "${HOSTNAME//[[:cntrl:]]/}" "${PWD//[[:cntrl:]]/}"
+    marks+=$'\e]7;kitty-shell-cwd://'"${HOSTNAME//[[:cntrl:]]/}${PWD//[[:cntrl:]]/}"$'\a'
   fi
 
+  __ghostty_print "$marks"
   _ghostty_executing=0
 }
 
 __ghostty_preexec_hook() {
   PS1="$_GHOSTTY_SAVE_PS1"
   PS2="$_GHOSTTY_SAVE_PS2"
-
-  # End of input, start of output.
-  builtin printf "\e]133;C;\a"
   _ghostty_executing=1
 }
 
 __ghostty_hook() {
   __ghostty_precmd "${1:-$?}"
 
-  # Append preexec hook to PS0 if not already present.
-  # Use function substitution in 5.3+, otherwise command substitution.
-  if [[ "$PS0" != *"__ghostty_preexec_hook"* ]]; then
-    if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3) )); then
-      # shellcheck disable=SC2016
-      PS0+='${ __ghostty_preexec_hook; }'
-    else
-      # shellcheck disable=SC2016
-      PS0+='$(__ghostty_preexec_hook >/dev/tty)'
+  # End of input, start of output. Bash writes PS0 to stderr, like the prompt.
+  # Prompt escapes work even when the user has disabled promptvars.
+  if [[ "$PS0" != *'\e]133;C;\a'* ]]; then PS0+='\e]133;C;\a'; fi
+
+  # Only function substitution, from 5.3 on, can change the shell's variables.
+  # Without promptvars, Bash would print it instead of running it. With stdout
+  # closed, it fails and Bash skips the user's command.
+  if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3) )); then
+    # shellcheck disable=SC2016
+    builtin local preexec='${ __ghostty_preexec_hook; }'
+    if ! builtin shopt -q promptvars || [[ ! -e /dev/fd/1 ]]; then
+      PS0="${PS0//"$preexec"}"
+    elif [[ "$PS0" != *"$preexec"* ]]; then
+      # Keep prompts that were changed while the hook was left out.
+      if [[ "$PS1" != "$_GHOSTTY_MARKED_PS1" ]]; then _GHOSTTY_SAVE_PS1="$PS1"; fi
+      if [[ "$PS2" != "$_GHOSTTY_MARKED_PS2" ]]; then _GHOSTTY_SAVE_PS2="$PS2"; fi
+      PS0+="$preexec"
     fi
   fi
 }

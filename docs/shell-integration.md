@@ -12,6 +12,15 @@ Existing `PROMPT_COMMAND` hooks run before Gmux's and see the original `$?` and
 `PIPESTATUS`. Gmux wraps a string value together with its own hook, and adds a
 separate entry to an array.
 
+Gmux writes its markers to the terminal, so they stay out of files that `exec`
+redirects standard output to. Bash writes the prompt itself to standard error,
+so redirecting that also redirects the markers inside the prompt and the one
+that reports a command starting.
+
+Command tracking works with and without the `promptvars` option. While it is
+off, and always before Bash 5.3, `PS1` and `PS2` keep Gmux's markers when a
+command runs, and a new value assigned later is not marked.
+
 ## Cursor style
 
 Bash and Zsh use a bar cursor at the prompt and restore the terminal's default

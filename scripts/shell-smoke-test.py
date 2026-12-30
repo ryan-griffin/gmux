@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import pty
 import shutil
 import subprocess
 
@@ -17,9 +18,27 @@ root = Path(__file__).resolve().parent.parent
 binary = cargo_binary("gmux")
 
 
+def terminal_output(command, directory, env):
+    """Return what the command writes to stdout and its controlling terminal."""
+    primary, terminal = pty.openpty()
+    try:
+        # A session leader without a terminal acquires the first one it opens.
+        command = ["sh", "-c", ': <>"$0"; exec "$@"', os.ttyname(terminal), *command]
+        subprocess.run(command, cwd=directory, env=env, stdin=subprocess.DEVNULL, stdout=terminal,
+                       stderr=subprocess.DEVNULL, start_new_session=True, timeout=10, check=True)
+        os.write(terminal, b"\0")  # marks the end
+        output = b""
+        while not output.endswith(b"\0"):
+            output += os.read(primary, 4096)
+        return output[:-1]
+    finally:
+        os.close(primary)
+        os.close(terminal)
+
+
 def directory_reporting_security():
-    # Each shell has a new session, no controlling TTY, private startup files,
-    # and captured output. Even a regression cannot reach a desktop clipboard.
+    # Each shell has a new session, no terminal but a private one, private startup
+    # files, and captured output. Even a regression cannot reach a desktop clipboard.
     for shell in ("bash", "zsh"):
         executable = shutil.which(shell)
         assert executable, f"Install {shell} to run the shell integration suite"
@@ -47,13 +66,16 @@ def directory_reporting_security():
                         prefix = b""
                     env = dict(f.env, ZDOTDIR=str(home), ENV="",
                                LC_ALL=locale, TERM="dumb", GHOSTTY_SHELL_FEATURES="")
-                    result = subprocess.run([executable, *flags, command], cwd=directory,
-                                            env=env, capture_output=True, start_new_session=True,
-                                            timeout=10, check=True)
+                    command = [executable, *flags, command]
+                    if shell == "bash":
+                        actual = terminal_output(command, directory, env)
+                    else:
+                        actual = subprocess.run(command, cwd=directory, env=env, capture_output=True,
+                                                start_new_session=True, timeout=10, check=True).stdout
                     clean = lambda text: "".join(c for c in text if ord(c) >= 32 and ord(c) != 127)
                     expected = prefix + b"\x1b]7;kitty-shell-cwd://" + (
                         clean(host) + clean(str(directory))).encode() + b"\x07"
-                    assert result.stdout == expected, (shell, locale, repr(result.stdout))
+                    assert actual == expected, (shell, locale, repr(actual))
 
 
 with scenario("Bash/Zsh directory reports preserve backslashes and remove controls"):
@@ -265,6 +287,31 @@ def bash_prompt_hooks():
             f.rpc("send", pane=pane, text="bash", enter=True)
             wait_for(lambda: lines() == ["nested"] * 2)
             run("(exit 5)", 5)
+        with scenario("Bash markers stay out of redirected stdout and statuses are still tracked"):
+            _, _, run = open_pane("")
+            run("exec > out", 0)
+            run("echo hello", 0)
+            run("(exit 3)", 3)
+            assert (f.home / "out").read_text() == "hello\n", (f.home / "out").read_bytes()
+            run("exec >&-", 0)
+            run("(exit 4)", 4)
+        with scenario("Bash commands are tracked without promptvars, which can change during a session"):
+            pane, state, run = open_pane("PS0=\nshopt -u promptvars\n")
+            def check_tracking(code):
+                f.rpc("send", pane=pane, text="echo hello; read -r answer", enter=True)
+                wait_for(lambda: (m := state())["busy"] and m["command"]["phase"] == "running")
+                f.rpc("send", pane=pane, text=f"(exit {code})", enter=True)
+                wait_for(lambda: state()["command"]["phase"] == "input")
+                run(f"echo hello; (exit {code})", code)
+                assert f.rpc("command-output", pane=pane)["text"] == "hello"
+            check_tracking(3)
+            run("shopt -q promptvars", 1)
+            # The new prompt has no markers until the next command.
+            f.rpc("send", pane=pane, text="PS1='CHANGED> '; shopt -s promptvars", enter=True)
+            run("[[ $PS1 == 'CHANGED> ' ]] && (exit 5)", 5)
+            check_tracking(4)
+            run("shopt -u promptvars", 0)
+            check_tracking(6)
         with scenario("Bash prompt hooks are not added again when ~/.bashrc is sourced twice"):
             # The check that direnv's hook uses.
             (f.home / ".bashrc").write_text(
