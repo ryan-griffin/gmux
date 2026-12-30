@@ -65,11 +65,16 @@ reported status.
 
 - The hooks report a running command, or another process group is in the foreground.
 - The shell has a background or suspended job. Processes that ignore the hangup, such
-  as those of `nohup`, do not count. Gmux cannot tell that a job was disowned, so it
-  counts until it ends.
-- Another program replaced the shell with `exec`. An interactive shell started this
-  way is idle once it shows its prompt. Scripts, commands, and shells started with
-  options that Gmux does not recognize stay busy.
+  as those of `nohup`, do not count. Disowned jobs and Zsh's long-lived process
+  substitutions do, because Gmux cannot tell them from other jobs.
+- Another program replaced the shell with `exec`. Bash, Zsh, Fish, Nushell, and tcsh
+  are idle again once they show their prompt. Other shells, scripts, and commands stay
+  busy.
+
+After `exec`, a script or startup file can look like a prompt if it runs in an
+interactive shell and uses the line editor (`read -e`, `vared`, or Fish's `read`) or
+sets the terminal to raw mode. Without the hooks, Gmux does not notice builtins that
+wait in the shell itself, or `exec` of a set-user-ID program such as `sudo`.
 
 `gmux list` includes command state and busy status for each pane.
 `command-output` prints output without changing another frontend's selection.
