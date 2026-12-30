@@ -47,6 +47,31 @@ impl HeldKeys {
     }
 }
 
+/// A key, or text from an input method, for whichever terminal receives it.
+#[derive(Clone)]
+pub(crate) struct HeldKey {
+    pub name: String,
+    pub layout: KeyLayout,
+    pub mods: u16,
+    pub action: KeyAction,
+    pub text: String,
+}
+impl HeldKey {
+    pub(crate) fn is_release(&self) -> bool {
+        self.action == KeyAction::Release
+    }
+    pub(crate) fn ends_line(&self) -> bool {
+        (self.plain()).is_some_and(|(key, _)| matches!(key, gdk::Key::Return | gdk::Key::KP_Enter))
+    }
+    /// The key pressed, and whether Shift was held, unless it is part of a shortcut.
+    pub(crate) fn plain(&self) -> Option<(gdk::Key, bool)> {
+        (!self.is_release() && self.mods & (CONTROL | ALT | SUPER) == 0)
+            .then(|| gdk::Key::from_name(&self.name))
+            .flatten()
+            .map(|key| (key, self.mods & SHIFT != 0))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct KeyboardState {
     native: Option<Rc<keyboard::NativeKeyboard>>,
@@ -194,6 +219,25 @@ impl KeyboardState {
             .and_then(|event| event.downcast::<gdk::KeyEvent>().ok())
             .zip(self.native.as_ref())
             .map_or_else(KeyLayout::default, |(event, native)| native.layout(&event))
+    }
+
+    /// The terminal input for a key event that this window has just tracked, unless the key
+    /// belongs to a shortcut.
+    pub(crate) fn held_key(
+        &self,
+        controller: &gtk::EventControllerKey,
+        key: gdk::Key,
+    ) -> Option<HeldKey> {
+        let text = key
+            .to_unicode()
+            .filter(|c| self.action != KeyAction::Release && !c.is_control());
+        (!self.shortcut_event && !self.ignored_event).then(|| HeldKey {
+            name: key.name().unwrap_or_default().into(),
+            layout: self.layout(controller),
+            mods: self.encoded,
+            action: self.action,
+            text: text.map(String::from).unwrap_or_default(),
+        })
     }
 
     fn links_active(&self) -> bool {

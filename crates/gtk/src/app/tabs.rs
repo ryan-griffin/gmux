@@ -31,6 +31,7 @@ impl Ui {
             }
         });
         let weak = Rc::downgrade(self);
+        let holds = weak.clone();
         Ok(Terminal::new(
             id,
             session,
@@ -42,6 +43,12 @@ impl Ui {
                 keyboard: self.keyboard.clone(),
                 clipboard: self.clipboard.clone(),
                 on_input,
+                hold: Rc::new(move |pane, key| {
+                    holds.upgrade().is_some_and(|ui| match key {
+                        Some(key) => ui.hold_key(Some(pane), key),
+                        None => ui.discard_paste(Some(pane)),
+                    })
+                }),
                 on_error: Rc::new(move |pane, source, summary, details| {
                     if let Some(ui) = weak.upgrade() {
                         ui.pane_error(pane, source, summary, details);
@@ -70,7 +77,7 @@ impl Ui {
         directory: Option<PathBuf>,
         workspace: Option<u64>,
     ) {
-        self.command_on(
+        self.create_pane(
             Command::New {
                 directory_base: None,
                 directory,
@@ -78,12 +85,6 @@ impl Ui {
                 workspace: Some(workspace),
             },
             Some(daemon),
-            None,
-            |ui, result| {
-                if let Err(e) = result {
-                    ui.message(&e.to_string());
-                }
-            },
         );
     }
     pub(super) fn restore_tab(self: &Rc<Self>, saved: TabState) -> anyhow::Result<()> {
@@ -449,6 +450,9 @@ impl Ui {
             };
         } else if let Some(id) = self.active.get() {
             self.show_tab(id, true);
+        } else {
+            // GTK would send keys to a removed widget until the next frame.
+            gtk::prelude::GtkWindowExt::set_focus(&self.window, gtk::Widget::NONE);
         }
     }
     /// Restore focus after crossing the sidebar breakpoint, leaving a hidden sidebar.
@@ -578,10 +582,11 @@ impl Ui {
         }
     }
     pub(super) fn split_pane(self: &Rc<Self>, id: PaneRef, down: bool) {
-        self.run_command(Command::Tab(TabCommand::Split {
+        let split = TabCommand::Split {
             pane: Some(id),
             down,
-        }));
+        };
+        self.create_pane(Command::Tab(split), None);
     }
     pub(super) fn close_pane(self: &Rc<Self>, id: PaneRef) -> anyhow::Result<()> {
         let tab = self

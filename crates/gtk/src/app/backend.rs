@@ -209,7 +209,9 @@ impl Ui {
         state: Option<gmux_platform::unix::ipc::RequestState>,
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<CommandResult>) + 'static,
     ) {
-        self.command_requested(command, destination, state, None, callback);
+        // Another program's pane does not take the place of one the user waits for.
+        let requested = self.awaits_pane().then_some(0);
+        self.command_requested(command, destination, state, requested, callback);
     }
     /// Run a command that may have waited since the user requested it. See
     /// [`Controller::begin`].

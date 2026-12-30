@@ -345,18 +345,25 @@ from those variants; workers carry the request types through dispatch and encode
 execution requests only when writing to a socket. JSON forwarding envelopes belong
 to CLI/RPC boundaries. Configuration replies and status diagnostics remain dynamic.
 
-`client/window.rs` owns window command coordination without GTK dependencies.
-Its event methods accept routed commands, projected replies, shared snapshots,
-navigation, pane exits, selection restoration, and closure. It returns completed
-presentation updates. Pending commands retain their qualified creation destination
-and focus serial, without copying the window's tabs. A reply may change the selected
-tab, the sidebar, or keyboard focus only while `unmoved_since` holds for the serial
-of its request. Choosing another tab, pane, search field, or dialog advances the
-serial, as do dismissing a dialog and newer creations. Reactivating the window, and
-focus returning from a menu or dialog, do not. An alert, which may belong to a
-pending command, holds replies back only while it is open. Per-daemon creation
-counts defer stream-announced rows until the command finishes; observed exits cover
-every outstanding reply, including panes not yet attached.
+`client/window.rs` owns window command coordination without GTK dependencies. Its
+event methods accept routed commands, projected replies, shared snapshots, navigation,
+pane exits, selection restoration, and closure. It returns completed presentation
+updates. Pending commands retain their qualified creation destination and focus
+serial, without copying the window's tabs. A reply may change the selected tab, the
+sidebar, or keyboard focus only while `unmoved_since` holds for the serial of its
+request. Choosing another tab, pane, search field, or dialog advances the serial, as
+do dismissing a dialog, editing a search field, and newer creations. Another program's
+creation does not, nor does it reveal its pane, while the user waits for their own.
+Reactivating the window, and focus returning from a menu or dialog, do not. An alert,
+which may belong to a pending command, holds replies back only while it is open.
+Per-daemon creation counts defer stream-announced rows until the command finishes;
+observed exits cover every outstanding reply, including panes not yet attached.
+
+`app/held_input.rs` holds keys while a creation or close decides where they go. A
+window has one queue, bound to the focus serial it began with. Terminals offer keys
+after input methods have run. The callback that settles the last such action delivers
+the whole queue in one call, so GTK cannot handle a later key in between. Anything
+that makes the destination unclear discards the queue instead of splitting it.
 
 `Connections` remains the execution and organization authority. It rejects stale
 per-daemon execution and metadata before projecting replies. The controller checks

@@ -305,7 +305,7 @@ impl Ui {
             pending: RefCell::new(HashMap::new()),
             controller: RefCell::new(crate::client::window::Controller::new(initial.revision)),
             command_callbacks: RefCell::new(HashMap::new()),
-            closing: Default::default(),
+            held: Default::default(),
             presenting: Cell::new(false),
             keyboard,
             update_source: RefCell::new(None),
@@ -389,6 +389,8 @@ impl Ui {
             }
         });
         ui.track_focus();
+        // GTK runs the controllers added below first. They recognize shortcuts.
+        ui.hold_window_keys();
         ui.install_actions();
         let weak = Rc::downgrade(&ui);
         crate::terminal::KeyboardState::install(&ui.window, ui.keyboard.clone(), move |active| {
@@ -497,6 +499,7 @@ impl Ui {
             if let Some(ui) = weak.upgrade()
                 && !ui.changing.get()
             {
+                ui.focus_moved();
                 ui.search_changed();
             }
         });
@@ -518,6 +521,7 @@ impl Ui {
         let weak = Rc::downgrade(&ui);
         ui.search_entry.connect_changed(move |_| {
             if let Some(ui) = weak.upgrade() {
+                ui.focus_moved();
                 ui.refresh_search();
             }
         });

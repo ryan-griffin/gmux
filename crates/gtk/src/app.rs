@@ -36,6 +36,7 @@ mod connection_menu;
 mod connections_dialog;
 mod dialogs;
 mod feedback;
+mod held_input;
 mod local;
 mod machine;
 mod management;
@@ -152,7 +153,7 @@ pub struct Ui {
     pending: RefCell<HashMap<u64, BackendCallback>>,
     controller: RefCell<crate::client::window::Controller>,
     command_callbacks: RefCell<HashMap<crate::client::window::CommandId, CommandCallback>>,
-    closing: RefCell<Vec<dialogs::Closing>>,
+    held: RefCell<held_input::HeldInput>,
     presenting: Cell<bool>,
     keyboard: Rc<RefCell<crate::terminal::KeyboardState>>,
     update_source: RefCell<Option<glib::SourceId>>,

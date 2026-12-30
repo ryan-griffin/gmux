@@ -2,6 +2,7 @@
 from base64 import b64encode
 import json
 from contextlib import contextmanager
+import fcntl
 import os
 from pathlib import Path
 import platform
@@ -158,6 +159,22 @@ def scenario(name):
         print(f"FAIL: {name}", flush=True)
         raise
     print(f"PASS: {name}", flush=True)
+
+
+@contextmanager
+def delayed_saves(fixture):
+    """Hold the execution lock behind a rename, so that later layout changes wait for its save."""
+    with (fixture.config / ".execution.json.lock").open("a") as lock, socket.socket(socket.AF_UNIX) as connection:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        tab = fixture.rpc("list", client=False)["tabs"][-1]["id"]
+        name = f"Waiting {time.monotonic_ns()}"
+        connection.settimeout(8)
+        connection.connect(fixture.env["GMUX_SOCKET"])
+        connection.sendall((json.dumps(dict(method="rename", tab=tab, name=name)) + "\n").encode())
+        wait_for(lambda: any(t["name"] == name for t in fixture.rpc("list", client=False)["tabs"]))
+        yield
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        assert json.loads(connection.makefile("rb").readline())["ok"]
 
 
 def wait_accessible(predicate, timeout=12, **kwargs):

@@ -93,6 +93,7 @@ pub struct Terminal {
     title_bar: gtk::CenterBox,
     progress: crate::progress::PaneProgress,
     on_input: Rc<dyn Fn()>,
+    hold: HoldInput,
     on_error: ErrorHandler,
     size_label: gtk::Label,
     size_revealer: gtk::Revealer,
@@ -147,7 +148,7 @@ mod cursor;
 mod input;
 mod keyboard;
 mod links;
-pub(crate) use input::KeyboardState;
+pub(crate) use input::{HeldKey, KeyboardState};
 use keyboard::mods;
 
 pub(crate) struct InputContext {
@@ -155,8 +156,12 @@ pub(crate) struct InputContext {
     pub clipboard: Rc<crate::clipboard::Desktop>,
     /// Called when the user types, pastes, or clicks in the program.
     pub on_input: Rc<dyn Fn()>,
+    pub hold: HoldInput,
     pub on_error: ErrorHandler,
 }
+
+/// Takes a key, or refuses a paste if there is none, that must not reach the program now.
+pub(crate) type HoldInput = Rc<dyn Fn(PaneRef, Option<&dyn Fn() -> HeldKey>) -> bool>;
 
 pub(crate) enum ErrorSource {
     Session,
@@ -179,6 +184,7 @@ impl Terminal {
             keyboard,
             clipboard,
             on_input,
+            hold,
             on_error,
         } = input;
         clipboard.track(&session);
@@ -312,6 +318,7 @@ impl Terminal {
             title_bar: toolbar,
             progress,
             on_input,
+            hold,
             on_error,
             size_label,
             size_revealer,
@@ -603,6 +610,22 @@ impl Terminal {
         self.refresh_link_hover();
     }
     fn key_input(&self, name: &str, layout: KeyLayout, mods: u16, action: KeyAction, text: &str) {
+        let held = || HeldKey {
+            name: name.to_owned(),
+            layout,
+            mods,
+            action,
+            text: text.to_owned(),
+        };
+        if !(self.hold)(self.id, Some(&held)) {
+            self.encode_key(name, layout, mods, action, text);
+        }
+    }
+    /// Send a key that was held until this terminal was ready for it.
+    pub fn send_key(&self, key: &HeldKey) {
+        self.encode_key(&key.name, key.layout, key.mods, key.action, &key.text);
+    }
+    fn encode_key(&self, name: &str, layout: KeyLayout, mods: u16, action: KeyAction, text: &str) {
         if action != KeyAction::Release {
             self.cursor.restart();
         }
@@ -1000,7 +1023,7 @@ impl Terminal {
     }
     fn paste_from(self: &Rc<Self>, clipboard: &gdk::Clipboard) {
         // A retained pane keeps its view and result, and has no program to paste into.
-        if self.exited() {
+        if self.exited() || (self.hold)(self.id, None) {
             return;
         }
         (self.on_input)();

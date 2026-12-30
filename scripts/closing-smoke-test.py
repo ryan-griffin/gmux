@@ -1,37 +1,19 @@
 #!/usr/bin/env python3
 """Check that closing and quitting confirm busy panes when the daemon closes them."""
-from contextlib import contextmanager
 import fcntl
-import json
 import os
 from pathlib import Path
 import socket
 import time
 
 from cargo_test_support import cargo_binary
-from test_support import AppFixture, assert_stays, create_tab_when_connected, scenario, wait_for
+from test_support import AppFixture, assert_stays, create_tab_when_connected, delayed_saves, scenario, wait_for
 from wayland_test_support import WaylandInput, ensure_wayland_session
 
 ensure_wayland_session()
 RETURN, TAB = 0xff0d, 0xff09
 artifacts = Path(__file__).resolve().parent.parent / "artifacts"
 artifacts.mkdir(exist_ok=True)
-
-
-@contextmanager
-def delayed_saves(fixture):
-    """Hold the execution lock behind a rename, so that later layout changes wait for its save."""
-    with (fixture.config / ".execution.json.lock").open("a") as lock, socket.socket(socket.AF_UNIX) as connection:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        tab = fixture.rpc("list", client=False)["tabs"][-1]["id"]
-        name = f"Waiting {time.monotonic_ns()}"
-        connection.settimeout(8)
-        connection.connect(fixture.env["GMUX_SOCKET"])
-        connection.sendall((json.dumps(dict(method="rename", tab=tab, name=name)) + "\n").encode())
-        wait_for(lambda: any(t["name"] == name for t in fixture.rpc("list", client=False)["tabs"]))
-        yield
-        fcntl.flock(lock, fcntl.LOCK_UN)
-        assert json.loads(connection.makefile("rb").readline())["ok"]
 
 
 with AppFixture(dict(desktop_notifications=False), prefix="gmux-closing-", env={"GTK_A11Y": "none"}) as fixture, \

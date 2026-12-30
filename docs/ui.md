@@ -148,6 +148,18 @@ confirmation when their affected panes have busy processes. The daemon checks
 again as it closes them, so Quit covers every local pane, including those the
 window does not show yet.
 
+Keys typed right after New Tab, Split, Close Pane, Close Tab, or Quit wait until the
+action is done. They then go in order to the new pane, to the confirmation, or to the
+pane that takes over from a closed one, never to the program being closed. New Tab and
+Split also hold keys typed in Search Tabs or Find. After two seconds a message says
+that keys are held.
+
+Choosing another pane, tab, search field, or dialog, starting another such action, or
+pasting meanwhile discards the held keys with a message, as does a failed action. The
+rest of an unfinished line is also discarded, until Enter or a pause of one second, so
+that no command runs in part. A paste is never held. A tab or split that another
+program creates meanwhile does not take the focus.
+
 ## Dialogs and accessibility
 
 Manage Connections uses the same dialog layout as Manage Workspaces, with an Add
