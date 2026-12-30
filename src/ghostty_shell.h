@@ -157,7 +157,10 @@ static void shell_clear_above(GmuxEngine *e, bool prompt) {
     if (prompt) kept = *shell_prompt(e, --e->prompt_count);
     shell_clear(e);
     if (!prompt) return;
-    if (!shell_grow_prompts(e)) { ghostty_tracked_grid_ref_free(kept.point); return; }
+    // The output before the prompt is gone, and so is its end.
+    ghostty_tracked_grid_ref_free(kept.end);
+    kept.end = NULL;
+    if (!shell_grow_prompts(e)) { shell_prompt_clear(&kept); return; }
     e->prompts[0] = kept;
     e->prompt_count = 1;
     e->auxiliary_prompt = auxiliary;
