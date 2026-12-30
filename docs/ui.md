@@ -197,6 +197,10 @@ captions and filters in all windows.
 Connection editors enable Save when the form has a valid change. Reverting all
 values to their saved settings disables Save again. Saving submits only the edited
 fields, so changes made elsewhere to other fields while the editor was open are kept.
+Saving that turns on Allow Remote Connections, or turns on Local Daemon while
+remote access is on, is refused if those settings changed since the editor loaded
+them. The form then shows the current values, keeping edited fields, and describes
+them in an error so they can be reviewed before saving again.
 
 Dialogs use libadwaita widgets. Startup errors use a parentless `AdwAlertDialog`
 registered with the application, since initialization can fail before a window

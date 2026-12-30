@@ -782,9 +782,10 @@ impl Ui {
         let default_button = save.downgrade();
         let weak = Rc::downgrade(self);
         let editor = management::EditorRequest::new(&dialog, &view, &save, &error);
+        let selector = authentication;
         save.connect_clicked(move |_| {
             let Some(ui) = weak.upgrade() else { return };
-            let authentication = match token_path.authentication(authentication.selected(), &token.text()) {
+            let authentication = match token_path.authentication(selector.selected(), &token.text()) {
                 Ok(value) => value,
                 Err(message) => { show_error(&error, message); return; }
             };
@@ -801,17 +802,50 @@ impl Ui {
                     .ok()
                     .filter(|address| *address != original_remote_access.listen_address),
                 authentication: (authentication != original_remote_access.authentication).then_some(authentication),
+                expected: None,
             };
-            let remote_access = (changes != Default::default()).then(|| changes.clone());
-            let saved = saved.clone();
             let execution = local_connection.is_active();
             let execution_changed = execution != original_execution;
+            // Starting the listener, directly or with the daemon, needs the settings shown here.
+            let starts_listener = changes.enabled == Some(true) || (execution_changed && execution);
+            let request = gmux_protocol::network::RemoteAccessChanges {
+                expected: starts_listener.then_some(original_remote_access),
+                ..changes.clone()
+            };
+            let remote_access = (request != Default::default()).then_some(request);
+            let saved = saved.clone();
+            let rebase = {
+                let (enabled, address, authentication, token, token_path) =
+                    (enabled.clone(), address.clone(), selector.clone(), token.clone(), token_path.clone());
+                let (saved, changes) = (saved.clone(), changes.clone());
+                // Show the values saved elsewhere, except in fields with an unsaved edit.
+                move |current: &gmux_protocol::network::RemoteAccess| {
+                    // Setting the widgets validates the form against these values.
+                    saved.borrow_mut().1 = current.clone();
+                    if changes.enabled.is_none() {
+                        enabled.set_active(current.enabled);
+                    }
+                    if changes.listen_address.is_none() {
+                        address.set_text(display_address(&current.listen_address.to_string()));
+                    }
+                    if changes.authentication.is_none() {
+                        if let Authentication::Token { file } = &current.authentication {
+                            token_path.set(&token, file);
+                        }
+                        authentication.set_selected((current.authentication != Authentication::None).into());
+                    }
+                }
+            };
             let confirm_stop = execution_changed && !execution && ui.settings.borrow().local_daemon_enabled;
             let apply = move |ui: &Rc<Ui>| {
                 ui.request_configuration(
                     ConfigurationRequest::ConnectionEdit { connection: "local".into(), daemon: None, name, address: None, authentication: None, remote_access },
                     move |ui, result| {
-                        if let Err(error) = result {
+                        if let Err(mut error) = result {
+                            if let Some(conflict) = error.downcast_ref::<gmux_protocol::network::RemoteAccessConflict>() {
+                                rebase(&conflict.current);
+                                error = anyhow::anyhow!("{conflict}. Review the settings below, then save again");
+                            }
                             return finish(ui, Err(error));
                         }
                         if execution_changed && execution != ui.settings.borrow().local_daemon_enabled {

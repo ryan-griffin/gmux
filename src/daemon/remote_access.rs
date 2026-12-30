@@ -235,9 +235,21 @@ impl Worker {
                     continue;
                 }
                 // Merge here, after every earlier update has been applied.
-                let mut config = state.config.clone();
-                update.changes.apply(&mut config);
-                let result = state.set(config, daemon, &save);
+                let check_only = update.changes.is_empty();
+                let config = match update.changes.merge(&state.config) {
+                    Ok(config) => config,
+                    Err(conflict) => {
+                        let _ = update
+                            .reply
+                            .try_send(json!({"daemon":daemon,"conflict":conflict.current}));
+                        continue;
+                    }
+                };
+                let result = if check_only {
+                    Ok(())
+                } else {
+                    state.set(config, daemon, &save)
+                };
                 *status.lock().unwrap() = state.status();
                 let response = match result {
                     Ok(()) => json!({"ok":true,"daemon":daemon,"remote_access":state.config}),
