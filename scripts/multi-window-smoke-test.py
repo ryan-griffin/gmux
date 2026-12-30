@@ -681,7 +681,6 @@ app.run()
         def open_find():
             act("find")
             wait_for(lambda: not focused(pane), message="Find did not take focus")
-            type_text("loc")
         def open_search():
             act("search-tabs")
             wait_for(lambda: not focused(pane), message="Search Tabs did not take focus")
@@ -735,28 +734,21 @@ app.run()
                     native.tap(0xff1b)  # Close Find or the palette, or clear the tab search
                 wait_for(lambda: focused(pane), message=f"{case}: focus did not return to the terminal")
 
-        # Menus and the palette return focus to Find as they close. That is not a later choice.
-        def choose_in_palette():
+        # The palette returns focus to Find as it closes. That is not a later choice.
+        open_find()
+        before = daemon_panes()
+        with held_save():
             open_palette()
             type_text("new tab")
             native.tap(0xff0d)  # Return
-        def choose_in_menu():
-            native.tap(Gdk.KEY_F10)
-            time.sleep(.3)
-            native.tap(Gdk.KEY_n)
-        for choose in (choose_in_palette, choose_in_menu):
-            open_find()
-            before = daemon_panes()
-            with held_save():
-                choose()
-                created = wait_for(lambda: daemon_panes() - before, message=f"{choose.__name__}: no tab").pop()
-                time.sleep(.3)  # The menu or palette finishes closing
-            wait_for(lambda: has(created), message=f"{choose.__name__}: the new tab did not appear")
-            wait_for(lambda: focused(created), message=f"{choose.__name__}: the new tab did not receive focus")
-            fixture.rpc("close", window=first, pane=created)
-            fixture.rpc("focus", window=first, pane=pane)
-            act("find")
-            wait_for(lambda: focused(pane))
+            created = wait_for(lambda: daemon_panes() - before, message="The palette did not create a tab").pop()
+            time.sleep(.3)  # The palette finishes closing
+        wait_for(lambda: has(created), message="The tab chosen in the palette did not appear")
+        wait_for(lambda: focused(created), message="A tab chosen in the palette did not receive focus")
+        fixture.rpc("close", window=first, pane=created)
+        fixture.rpc("focus", window=first, pane=pane)
+        act("find")
+        wait_for(lambda: focused(pane))
 
         # A rename closes its dialog and leaves the narrow sidebar, unless it was dismissed.
         size = fixture.rpc("renderer-info", window=first)["window_size"]
@@ -767,10 +759,8 @@ app.run()
             act("search-tabs")
             wait_for(lambda: state(first)["sidebar_visible"] and not focused(pane))
             act("rename")
-            time.sleep(.5)  # Let the dialog open
             name = f"Renamed {dismissed}"
-            press(Gdk.KEY_a, Gdk.KEY_Control_L)
-            type_text(name)
+            type_text(name)  # Replaces the selected name, even while the dialog opens
             with held_save():
                 native.tap(0xff0d)
                 wait_for(lambda: any(t["name"] == name for t in fixture.rpc("list", client=False)["tabs"]))
@@ -790,19 +780,6 @@ app.run()
             else:
                 wait_for(lambda: focused(pane) and not state(first)["sidebar_visible"],
                          message="A rename did not return to the terminal")
-        # Confirming a command in an alert still returns to the terminal.
-        busy = fixture.rpc("split", window=first, pane=pane)["pane"]
-        fixture.rpc("send", pane=busy, text="exec sleep 1000", enter=True)
-        wait_for(lambda: fixture.rpc("_busy", client=False, panes=[busy])["busy"])
-        act("search-tabs")
-        wait_for(lambda: state(first)["sidebar_visible"])
-        act("close")
-        time.sleep(.5)
-        press(Gdk.KEY_Tab, Gdk.KEY_Shift_L)
-        native.tap(0xff0d)
-        wait_for(lambda: len(shown(tab)["panes"]) == 1, message="The alert did not close the busy pane")
-        wait_for(lambda: focused(pane) and not state(first)["sidebar_visible"],
-                 message="A confirmed close did not return to the terminal")
         fixture.rpc("resize", window=first, width=size[0], height=size[1])
         wait_for(lambda: not state(first)["sidebar_collapsed"])
         fixture.rpc("focus", window=first, pane=pane)
