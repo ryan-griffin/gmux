@@ -820,6 +820,55 @@ app.run()
         assert after["Threads"] <= before["Threads"] + 2, (before,after)
         (artifacts / "client-window-resources.json").write_text(json.dumps(dict(before=before, after_eight_cycles=after_warmup, after_sixteen_cycles=after), indent=2) + "\n")
 
+    with scenario("returning to a window keeps alerts unread until its terminal has focus"), WaylandInput() as native:
+        def unread():
+            return fixture.rpc("_metadata", pane=pane)["meta"]["unread_sequence"]
+        def window_active():
+            return fixture.rpc("renderer-info", window=first)["window_active"]
+        fixture.rpc("focus", window=first, pane=pane)
+        for action in ("preferences", "rename", "find", None):
+            wait_for(lambda: focused(pane) and window_active())
+            if action:
+                fixture.rpc("action", window=first, name=action)
+                wait_for(lambda: not focused(pane), message=f"{action} did not take focus")
+                time.sleep(.5)  # Let the dialog finish opening
+            focus_taker = start_focus_taker()
+            try:
+                wait_for(lambda: not window_active())
+                fixture.rpc("notify", pane=pane, message="build ready")
+                wait_for(unread)
+                wait_for(lambda: next(t for t in state(first)["tabs"] if t["id"] == tab)["unread"])
+            finally:
+                stop_process(focus_taker)
+            wait_for(window_active, message="Closing the other window did not return to Gmux")
+            if action:
+                assert_stays(unread, .5, message=f"Returning to {action} marked the alert read")
+                native.tap(0xff1b)  # Escape
+            wait_for(lambda: not unread(), message=f"Returning to the terminal from {action} kept its alert unread")
+
+    with scenario("requests without a window use the last active one while another app has focus"):
+        def default_window():
+            """Identify the default window by its tab search, which windows do not share."""
+            return fixture.rpc("list")["tab_search"]
+        wait_for(window_active)
+        for window, name in ((first, "first"), (second, "second")):
+            fixture.rpc("search-tabs", window=window, query=name)
+        focus_taker = start_focus_taker()
+        try:
+            wait_for(lambda: not window_active())
+            assert default_window() == "first", "Losing focus changed the default window"
+            opened = fixture.rpc("new-window")["window"]
+            fixture.rpc("search-tabs", window=opened, query="opened")
+            wait_for(lambda: fixture.rpc("renderer-info", window=opened)["window_active"])
+            assert default_window() == "opened"
+            fixture.rpc("detach", window=opened)
+            wait_for(lambda: len(fixture.rpc("windows")["windows"]) == 2)
+            assert default_window() == "first", "Closing the default window did not select the one active before it"
+        finally:
+            stop_process(focus_taker)
+        for window in (first, second):
+            fixture.rpc("search-tabs", window=window, query="")
+
     with scenario("closing one window leaves the other window and all shells alive"):
         daemon_pid = fixture.rpc("status")["pid"]
         fixture.rpc("focus", window=second, pane=pane)

@@ -332,8 +332,10 @@ Layout command replies also include `daemon` alongside their numeric result IDs.
 CLI tab and pane arguments remain numeric and refer to the addressed daemon.
 With a window open, `list` includes its integrated local and remote tabs, each
 with a connection name and status. `active_reference` identifies its
-selected tab across connections. Explicit numeric IDs on the local socket address
-local execution; omitted tab and pane targets use the window's active tab or pane.
+selected tab across connections. Requests that name no window go to the most
+recently active one, even while another app has focus. Explicit numeric IDs on the
+local socket address local execution; omitted tab and pane targets use the window's
+active tab or pane.
 New tabs use the window's default connection, regardless of the active tab. Choose a
 connection from the New Tab dropdown or with the CLI's `--connection` option. The
 workspace filter assigns new tabs on any connection to that workspace. Omitted
@@ -362,7 +364,9 @@ OSC 9 message, appears below the tab name.
 
 The daemon tracks unread alerts with sequence numbers so a delayed acknowledgement
 cannot clear a newer alert. The frontend sends desktop notifications and
-suppresses them for the focused pane while its window is active.
+suppresses them for the focused pane while its window is active. Returning to a
+window clears its active pane's alerts once the terminal has keyboard focus, not
+while a dialog or search field has it.
 
 The sidebar uses a corner dot on its activity icon for unread alerts, or a dot
 alone when there is no activity. Reading an alert removes the dot and leaves
