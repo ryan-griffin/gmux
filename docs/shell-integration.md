@@ -24,8 +24,18 @@ so redirecting that also redirects the markers inside the prompt and the one
 that reports a command starting.
 
 Command tracking works with and without the `promptvars` option. While it is
-off, and always before Bash 5.3, `PS1` and `PS2` keep Gmux's markers when a
-command runs, and a new value assigned later is not marked.
+off, and always before Bash 5.3, `PS1` keeps Gmux's markers when a command runs,
+and a new value assigned later is not marked.
+
+`PS2` always keeps its markers. Bash can run the first commands of a paste and then
+ask for the rest at `PS2`, and Clear Screen needs the markers to keep that input.
+This has two effects:
+
+- When a paste ends in an unfinished command, the last command output leaves out
+  what was printed after the continuation prompt, or is not available.
+- `read` without `-r` shows the markers as text when a line ends in a backslash,
+  because Bash prints `PS2` there without expanding it. Printing `$PS2` shows them
+  too, as does an exported `PS2` in a shell that does not understand `\[`.
 
 ## Zsh prompt hooks
 
@@ -36,6 +46,12 @@ hook. This needs the `prompt_sp` and `prompt_cr` options, which are set by
 default, and a `PROMPT_EOL_MARK` that is not read-only. Otherwise the text is
 included. It is also included for a command that sets `PROMPT_EOL_MARK` itself,
 such as sourcing `~/.zshrc`.
+
+Zsh prompts have no markers of their own when the `prompt_percent` option is off,
+or when a theme's `precmd` hook always moves itself last and sets `PS1`. Gmux then
+adds them when the line editor starts. If a line starts with text there, such as
+after `print -z`, `push-line`, or `!!` with `HIST_VERIFY`, the output of that command
+may not be available, and the command state can be unknown until it finishes.
 
 ## Cursor style
 
@@ -133,8 +149,9 @@ ambiguous. Navigation is a frontend stream operation because
 the control socket has no requesting viewport.
 
 Full terminal reset clears command metadata and anchors. Clearing the screen
-removes anchors while keeping execution metadata. Daemon restoration starts a
-fresh shell and restores text history without old command state or prompt anchors.
+removes all anchors except the open prompt's, and keeps execution metadata. Daemon
+restoration starts a fresh shell and restores text history without old command state
+or prompt anchors.
 
 ## Manual and nested shells
 
