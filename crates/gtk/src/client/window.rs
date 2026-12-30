@@ -97,7 +97,13 @@ impl Controller {
         Ok(())
     }
 
-    pub fn begin(&mut self, request: RoutedRequest) -> anyhow::Result<(CommandId, RoutedRequest)> {
+    /// Start a command. If it waited to be sent, `requested` is the serial that
+    /// [`Self::request_reveal`] returned when the user asked for it.
+    pub fn begin(
+        &mut self,
+        request: RoutedRequest,
+        requested: Option<u64>,
+    ) -> anyhow::Result<(CommandId, RoutedRequest)> {
         anyhow::ensure!(!self.closed, "Window is closed");
         self.next = self.next.checked_add(1).context("No command IDs remain")?;
         let id = CommandId(self.next);
@@ -117,10 +123,7 @@ impl Controller {
         if let Some(daemon) = creating {
             *self.creating.entry(daemon).or_default() += 1;
         }
-        let reveal = reveal.then(|| {
-            self.focus_serial += 1;
-            self.focus_serial
-        });
+        let reveal = reveal.then(|| requested.unwrap_or_else(|| self.request_reveal()));
         self.pending.insert(
             id,
             Pending {
@@ -130,6 +133,12 @@ impl Controller {
             },
         );
         Ok((id, request))
+    }
+
+    /// Let a new request decide what the window shows, instead of any earlier one.
+    pub fn request_reveal(&mut self) -> u64 {
+        self.focus_serial += 1;
+        self.focus_serial
     }
 
     /// Every reply enters here, including dispatch failures. Unknown replies
@@ -231,6 +240,11 @@ impl Controller {
     /// their original selection. Adapter-driven focus restoration is not navigation.
     pub fn navigated(&mut self) {
         self.focus_moved();
+        self.restore = None;
+    }
+    /// The user typed in the terminal shown while the saved tab's connection is pending,
+    /// so keep showing it. Replies to their own commands can still change the view.
+    pub fn typed(&mut self) {
         self.restore = None;
     }
     /// The user moved to another part of the window. Commands they started before no

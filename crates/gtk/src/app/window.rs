@@ -6,24 +6,17 @@ const SIDEBAR_BREAKPOINT_SP: f64 = 700.0;
 pub(super) const WINDOW_WIDTH: std::ops::RangeInclusive<i32> = 360..=7680;
 pub(super) const WINDOW_HEIGHT: std::ops::RangeInclusive<i32> = 280..=4320;
 
-impl DirectoryLaunch {
-    fn new(
-        sessions: &connections::Connections,
-        settings: &Settings,
-        directory: PathBuf,
-        directory_base: Option<PathBuf>,
-    ) -> anyhow::Result<Self> {
-        let destination = sessions.default_daemon();
-        anyhow::ensure!(
-            destination.is_some() || settings.local_daemon_enabled,
-            "No connection is selected"
-        );
-        Ok(Self {
-            destination,
-            directory,
-            directory_base,
-        })
-    }
+/// The connection for a new directory launch, or `None` while the local daemon starts.
+fn launch_destination(
+    sessions: &connections::Connections,
+    settings: &Settings,
+) -> anyhow::Result<Option<model::DaemonId>> {
+    let destination = sessions.default_daemon();
+    anyhow::ensure!(
+        destination.is_some() || settings.local_daemon_enabled,
+        "No connection is selected"
+    );
+    Ok(destination)
 }
 
 impl Ui {
@@ -50,14 +43,9 @@ impl Ui {
             settings.borrow().local_daemon_enabled,
             preferred,
         )?;
-        let mut directory_launches = Vec::new();
-        if let Some((directory, directory_base)) = directory {
-            directory_launches.push(DirectoryLaunch::new(
-                &sessions,
-                &settings.borrow(),
-                directory,
-                directory_base,
-            )?);
+        if directory.is_some() {
+            // Fail before creating a window.
+            launch_destination(&sessions, &settings.borrow())?;
         }
         let catalog = initial.catalog;
         let session = initial.session;
@@ -292,7 +280,7 @@ impl Ui {
             workspace_menu_items: RefCell::new(None),
             empty,
             empty_actions,
-            directory_launches: RefCell::new(directory_launches),
+            directory_launches: RefCell::default(),
             search,
             search_field,
             search_entry,
@@ -662,7 +650,9 @@ impl Ui {
             });
         *ui.update_source.borrow_mut() = Some(source);
         ui.sessions.borrow_mut().connect_remotes();
-        ui.open_ready_directories();
+        if let Some((directory, directory_base)) = directory {
+            ui.queue_directory(None, directory, directory_base)?;
+        }
         Ok(ui)
     }
     fn poll_updates(
@@ -937,12 +927,13 @@ impl Ui {
         if let Some(name) = connection {
             self.sessions.borrow_mut().select_default(name)?;
         }
-        launches.push(DirectoryLaunch::new(
-            &self.sessions.borrow(),
-            &self.settings.borrow(),
+        launches.push(DirectoryLaunch {
+            destination: launch_destination(&self.sessions.borrow(), &self.settings.borrow())?,
             directory,
             directory_base,
-        )?);
+            workspace: self.selected_workspace(),
+            requested: self.controller.borrow_mut().request_reveal(),
+        });
         drop(launches);
         self.open_ready_directories();
         Ok(())
@@ -974,15 +965,20 @@ impl Ui {
             self.message("Cancelled pending directory launches for a removed connection");
         }
         for launch in ready {
-            self.command_on(
+            // A launch outlives its workspace, as tabs do.
+            let workspace = launch
+                .workspace
+                .filter(|&id| self.sessions.borrow().has_workspace(id));
+            self.command_requested(
                 Command::New {
                     directory: Some(launch.directory),
                     directory_base: launch.directory_base,
                     name: None,
-                    workspace: Some(self.selected_workspace()),
+                    workspace: Some(workspace),
                 },
                 launch.destination,
                 None,
+                Some(launch.requested),
                 |ui, result| {
                     if let Err(error) = result {
                         ui.message(&error.to_string());

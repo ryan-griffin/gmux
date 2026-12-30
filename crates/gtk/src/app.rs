@@ -86,6 +86,10 @@ struct DirectoryLaunch {
     destination: Option<model::DaemonId>,
     directory: PathBuf,
     directory_base: Option<PathBuf>,
+    /// The workspace selected when the launch was requested.
+    workspace: Option<u64>,
+    /// Identifies the request for [`crate::client::window::Controller::begin`].
+    requested: u64,
 }
 
 pub struct Ui {

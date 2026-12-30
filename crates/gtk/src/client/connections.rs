@@ -957,6 +957,11 @@ impl Connections {
         }
         Ok((command, destination.get()))
     }
+    /// Whether a workspace still exists, including changes this window has yet to show.
+    pub fn has_workspace(&self, id: u64) -> bool {
+        let (organization, _) = self.store.snapshot();
+        organization.catalog.workspaces.iter().any(|w| w.id == id)
+    }
     pub fn route_command(
         &self,
         mut command: Command,

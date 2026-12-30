@@ -447,9 +447,17 @@ impl Terminal {
             None::<(gdk::Key, KeyLayout, u16, KeyAction)>,
         ));
         let pending = pending_key.clone();
+        // Input methods can compose and commit text without any key events.
+        let weak = Rc::downgrade(self);
+        self.im.connect_preedit_start(move |_| {
+            if let Some(t) = weak.upgrade() {
+                (t.on_input)();
+            }
+        });
         let weak = Rc::downgrade(self);
         self.im.connect_commit(move |_, text| {
             if let Some(t) = weak.upgrade() {
+                (t.on_input)();
                 t.clear_selection_for_key();
                 // Only a synchronous, unchanged text commit belongs to this
                 // physical key. Composition and asynchronous commits are text
@@ -531,6 +539,11 @@ impl Terminal {
             if ignored {
                 return glib::Propagation::Stop;
             }
+            // Modifier presses precede copy accelerators and must retain selection.
+            let modifier = modifier_event(controller);
+            if !modifier {
+                (t.on_input)();
+            }
             let layout = press_keyboard.borrow().layout(controller);
             if !modifiers.intersects(
                 gdk::ModifierType::CONTROL_MASK
@@ -545,8 +558,6 @@ impl Terminal {
                     return glib::Propagation::Stop;
                 }
             }
-            // Modifier presses precede copy accelerators and must retain selection.
-            let modifier = modifier_event(controller);
             if !modifier {
                 t.clear_selection_for_key();
             }
