@@ -343,10 +343,16 @@ fn main() -> anyhow::Result<()> {
             {
                 request["connection"] = serde_json::json!(connection);
                 call(request)?
-            } else if connection == "local" {
-                ipc::Endpoint::local().call(request)?
             } else {
-                ipc::Endpoint::remote(connection, None).call(request)?
+                anyhow::ensure!(
+                    request.get("window").is_none(),
+                    "With --connection, this request goes directly to a daemon; omit window"
+                );
+                if connection == "local" {
+                    ipc::Endpoint::local().call(request)?
+                } else {
+                    ipc::Endpoint::remote(connection, None).call(request)?
+                }
             }
         } else {
             call(request)?

@@ -396,6 +396,8 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         for method in ("windows", "new-window"):
             assert "omit window" in a.rpc(method, window=first, check=False)["error"]
         assert "omit window" in command(a, "rpc", json.dumps(dict(method="status", window=first)), check=False)
+        request = json.dumps(dict(method="read", pane=own[0]["pane"], window=first))
+        assert "omit window" in command(a, "--connection", "local", "rpc", request, check=False)
         assert [w["id"] for w in a.rpc("windows")["windows"]] == [first]
 
     def view(window=first):

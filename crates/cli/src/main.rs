@@ -365,8 +365,13 @@ fn run() -> anyhow::Result<()> {
         },
     };
     let method = request["method"].as_str().unwrap_or_default();
-    // Check here too: the daemon may be an older one that ignores these fields.
-    if rpc && !gmux_client::connections::handles(method) {
+    if gmux_client::connections::handles(method) {
+        anyhow::ensure!(
+            !remote,
+            "{method} is handled by this client; omit --connection"
+        );
+    } else if rpc {
+        // Check here too: the daemon may be an older one that ignores these fields.
         gmux_protocol::control::reject_destination(&request)?;
     }
     if remote && !rpc && pane_method(method) {
