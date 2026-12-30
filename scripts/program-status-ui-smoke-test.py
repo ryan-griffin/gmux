@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Check GTK status labels, attribution, hidden tabs, reconnect and shared windows."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import shlex
 from pathlib import Path
 import subprocess
@@ -13,7 +15,7 @@ from gi.repository import Atspi
 from cargo_test_support import cargo_binary
 from progress_test_support import ProgressProbe
 from stream_test_support import Client
-from test_support import AccessibilityFixture, AppFixture, create_tab_when_connected, scenario, showing_objects, wait_accessible, wait_for
+from test_support import AccessibilityFixture, AppFixture, assert_stays, create_tab_when_connected, scenario, showing_objects, wait_accessible, wait_for
 from wayland_test_support import REMOTE, WaylandInput, ensure_wayland_session
 
 ensure_wayland_session()
@@ -218,6 +220,130 @@ with (artifacts / "program-status-ui.log").open("w") as log, AccessibilityFixtur
             native.call(REMOTE, native.remote, REMOTE + ".Session", "NotifyPointerAxisDiscrete", "(ui)", (0, step))
         time.sleep(.5)
         assert retained(), "Scrolling dismissed an exited pane"
+    def finished(name, output, *, then=""):
+        """Open a tab whose program prints output and a result, then exits."""
+        created = fixture.rpc("new", window=first, name=name, directory=str(fixture.path))
+        code = f"import os, time; os.write(1, {(output + osc('done', msg='Done')).encode()!r}); {then}"
+        fixture.rpc("send", window=first, pane=created["pane"], text="exec python3 -c " + shlex.quote(code), enter=True)
+        return created
+
+    def listed(target, *, client=True):
+        return next((p for t in (state(first) if client else fixture.rpc("list", client=False))["tabs"]
+                     for p in t["panes"] if p["id"] == target), None)
+
+    def retained(target):
+        return all((p := listed(target, client=client)) and p["exited"] and p["program_status"]
+                   for client in (True, False))
+
+    def viewport(target):
+        return fixture.rpc("renderer-info", window=first, pane=target)["viewport"]
+
+    def select_word(target, color):
+        left, top, right, bottom = wait_for(lambda: native.frame(timeout=.1, fresh=False).color_bounds(color))
+        native.move((left + right) / 2, (top + bottom) / 2)
+        time.sleep(.05)
+        for pressed in (True, False) * 2:
+            native.button(pressed)
+        return wait_for(lambda: viewport(target)["selection"])
+
+    def chord(*keys):
+        for key in keys:
+            native.key(key, True)
+            time.sleep(.04)
+        for key in reversed(keys):
+            native.key(key, False)
+
+    control, shift = 0xffe3, 0xffe1
+    word = "\x1b[38;2;%d;%d;%dmFinished\x1b[m"
+    with scenario("focus reports reach a live program without acknowledging its result"):
+        reports = fixture.path / "focus-reports"
+        live = finished("Live focus", "\x1b[?1004h", then="import tty; tty.setraw(0)\n"
+                        f"with open({str(reports)!r}, 'wb', buffering=0) as f:\n while True: f.write(os.read(0, 64))")["pane"]
+        wait_for(lambda: listed(live)["program_status"] and reports.exists())
+        for _ in range(2):
+            fixture.rpc("focus", window=first, pane=pane)
+            fixture.rpc("focus", window=first, pane=live)
+        wait_for(lambda: reports.read_bytes().endswith(b"\x1b[O\x1b[I\x1b[O\x1b[I"))
+        assert listed(live)["program_status"], "A focus report acknowledged the result"
+        native.tap(ord("a"))
+        wait_for(lambda: reports.read_bytes().endswith(b"a") and not listed(live)["program_status"])
+        fixture.rpc("close", client=False, pane=live)
+        wait_for(lambda: not listed(live))
+    with scenario("focusing an exited pane that requested focus reports keeps its result"):
+        fixture.rpc("focus", window=first, pane=pane)
+        focused = finished("Exited focus", "\x1b[?1004h")["pane"]
+        wait_for(lambda: retained(focused))
+        for target in (pane, focused, pane, focused):
+            fixture.rpc("focus", window=first, pane=target)
+        assert_stays(lambda: retained(focused), .5, message="Focus dismissed an exited pane")
+        assert not showing("Terminal operation failed")
+        fixture.rpc("close", client=False, pane=focused)
+        wait_for(lambda: not listed(focused))
+    with scenario("copy and close shortcuts act on an exited pane before anything dismisses it"):
+        color = (20, 220, 250)
+        neighbor = fixture.rpc("new", window=first, name="Neighbor", directory=str(fixture.path))["pane"]
+        # Kitty's all-keys mode makes modifiers send input of their own.
+        for mode in ("", "\x1b[>31u"):
+            result = finished("Exited shortcuts", mode + word % color)["pane"]
+            wait_for(lambda: retained(result))
+            select_word(result, color)
+            for modifier in (control, shift, 0xffe9, 0xffe5, 0xffe5):  # Alt_L, then Caps_Lock on and off
+                native.tap(modifier)
+            chord(control, shift, ord("c"))
+            wait_for(lambda: native.clipboard_text() == "Finished")
+            assert retained(result), "A modifier or Copy dismissed an exited pane"
+            assert not showing("Terminal operation failed")
+            chord(control, shift, ord("w"))
+            wait_for(lambda: not listed(result) and not listed(result, client=False))
+            assert_stays(lambda: listed(neighbor), .3, message="Close Pane closed the neighboring tab")
+    with scenario("an unrelated save keeps an exited pane that shows a result"):
+        with (fixture.config / ".execution.json.lock").open("a") as lock, ThreadPoolExecutor(1) as pool:
+            result = fixture.rpc("new", window=first, name="Exited during save", directory=str(fixture.path))["pane"]
+            renamed = next(t["id"] for t in state(first)["tabs"] if any(p["id"] == neighbor for p in t["panes"]))
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                saving = pool.submit(fixture.rpc, "rename", window=first, tab=renamed, name="Renamed")
+                wait_for(lambda: any(t["name"] == "Renamed" for t in state(first)["tabs"]))
+                # GTK would hold this back until the rename finishes.
+                fixture.rpc("send", client=False, pane=result, enter=True,
+                            text="exec printf " + shlex.quote(osc("done").replace("\x1b", "\\033").replace("\x07", "\\007")))
+                wait_for(lambda: listed(result)["exited"] and listed(result)["program_status"])
+                assert not saving.done(), "The save finished before the pane exited"
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            saving.result(timeout=12)
+        assert_stays(lambda: retained(result), .5, message="A finished save removed an exited pane")
+        fixture.rpc("close", client=False, pane=result)
+        wait_for(lambda: not listed(result))
+    with scenario("pasting into an exited pane leaves its view and result alone"):
+        color = (220, 120, 20)
+        result = finished("Exited paste", "line\r\n" * 200 + word % color + "\r\nline" * 5)["pane"]
+        wait_for(lambda: retained(result))
+        select_word(result, color)
+        native.call(REMOTE, native.remote, REMOTE + ".Session", "NotifyPointerAxisDiscrete", "(ui)", (0, -1))
+        def view():
+            current = viewport(result)
+            return current["selection"], current["scrollback"]
+        def scrolled():
+            before = view()
+            time.sleep(.2)
+            return before if before[0] and before == view() and not viewport(result)["scroll_pending"] else None
+        before = wait_for(scrolled)
+        assert before[1]["offset"] + before[1]["len"] < before[1]["total"], before
+        native.set_clipboard_text("pasted")
+        chord(control, shift, ord("v"))
+        native.button(True, 274)
+        native.button(False, 274)
+        assert_stays(lambda: view() == before and retained(result), .5, message="Paste changed an exited pane")
+        native.button(True, 273)
+        native.button(False, 273)
+        def items():
+            return {node.get_name(): node.get_state_set().contains(Atspi.StateType.SENSITIVE)
+                    for node in showing_objects(app.pid) if node.get_role_name() == "menu item"}
+        wait_accessible(lambda: "Paste" in items() and items()["Copy"])
+        assert not items()["Paste"], "Paste is available in an exited pane"
+        native.tap(0xff1b)
+        assert not showing("Could not paste") and not showing("Terminal operation failed")
     fixture.rpc("detach", window=first)
     assert app.wait(timeout=8) == 0
 print("Passed native GTK program status checks.")

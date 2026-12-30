@@ -1179,12 +1179,12 @@ impl SessionManager {
                         };
                         merge_presentation(updates.entry(id).or_default(), changes.presentation);
                         let _ = session.enqueue_scroll(changes.scroll);
-                    } else if packet.header.meta.exited
+                    } else if packet.header.meta.closed()
                         || packet.header.error.is_some()
                         || !packet.header.notifications.is_empty()
                     {
                         let update = updates.entry(id).or_default();
-                        update.exited |= packet.header.meta.exited;
+                        update.closed |= packet.header.meta.closed();
                         update.errors.extend(packet.header.error);
                         update.notifications.extend(packet.header.notifications);
                     }
@@ -1406,6 +1406,9 @@ impl RemoteSession {
             input.push(b'\r');
         }
         self.command(StreamCommand::Input { bytes: input })
+    }
+    pub fn report_focus(&self, focused: bool) -> anyhow::Result<()> {
+        self.command(StreamCommand::FocusReport { focused })
     }
     pub fn send_text(&self, text: &str, enter: bool) -> anyhow::Result<()> {
         self.command(StreamCommand::Paste {
@@ -1667,7 +1670,7 @@ mod admission_tests;
 
 fn merge_presentation(current: &mut SessionUpdate, next: SessionUpdate) {
     current.changed |= next.changed;
-    current.exited |= next.exited;
+    current.closed |= next.closed;
     current.directory_changed |= next.directory_changed;
     current.git_changed |= next.git_changed;
     current.progress_changed |= next.progress_changed;

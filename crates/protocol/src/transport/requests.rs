@@ -111,6 +111,10 @@ pub struct KeyLayout {
     pub unshifted: u32,
     #[serde(default)]
     pub consumed_mods: u16,
+    /// The key only changes modifier or lock state. Its press is not an interaction
+    /// that acknowledges a program's result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub modifier: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -240,6 +244,11 @@ pub enum StreamCommand {
     ClearScreen,
     Input {
         bytes: Vec<u8>,
+    },
+    /// Tell a program that requested focus reports about the pane's keyboard focus.
+    /// Unlike input, this never acknowledges a result.
+    FocusReport {
+        focused: bool,
     },
     Paste {
         text: String,

@@ -83,6 +83,8 @@ with (artifacts / "program-status-smoke.log").open("w") as log, AppFixture() as 
                 peer.barrier("prompt")
                 peer.send("mark-read", through=0)
                 peer.send("key", name="a", unshifted=97, mods=0, action="release", text="")
+                peer.send("key", name="Control_L", mods=2, modifier=True, action="press", text="")
+                peer.send("focus-report", focused=True)
                 peer.barrier("read")
             assert metadata()["meta"]["program_status"] == status
             clients[1].send("key", name="a", unshifted=97, mods=0, action="press", text="a")

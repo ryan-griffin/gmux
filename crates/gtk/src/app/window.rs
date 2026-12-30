@@ -697,7 +697,7 @@ impl Ui {
         let updates_git_changed = updates.values().any(|update| update.git_changed);
         let mut status_tabs = HashSet::new();
         for (id, update) in updates {
-            if update.exited {
+            if update.closed {
                 ui.controller.borrow_mut().exited(id);
             }
             let pane = ui.tabs.borrow().iter().find_map(|tab| {
@@ -712,7 +712,6 @@ impl Ui {
                 continue;
             };
             if let Some((cols, rows)) = update.window_resize
-                && !update.exited
                 && single_pane
                 && ui.active.get() == Some(tab)
             {
@@ -734,10 +733,7 @@ impl Ui {
             for message in update.notifications {
                 ui.notify(Some(tab), pane.id, message);
             }
-            if (update.exited || pane.exited())
-                && !pane
-                    .program_status()
-                    .is_some_and(|s| s.record.state.result())
+            if update.closed
                 && let Err(error) = {
                     let _presenting = ui.presenting();
                     ui.close_pane(pane.id)

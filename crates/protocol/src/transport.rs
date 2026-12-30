@@ -21,7 +21,7 @@ pub use requests::{
     StreamRequest,
 };
 
-pub const VERSION: u32 = 57;
+pub const VERSION: u32 = 58;
 /// A zero-length record acknowledges a connection heartbeat without a viewport.
 pub const HEARTBEAT_REPLY: &[u8; 4] = &[0; 4];
 pub const MAX_PASTE: usize = 4 * 1024 * 1024;
@@ -90,6 +90,16 @@ pub struct Metadata {
     pub program_status: Option<crate::program_status::Summary>,
     /// Mouse tracking, focus reporting, and alternate screen with DECSET 1007.
     pub modes: [bool; 3],
+}
+impl Metadata {
+    /// The process exited without a result that keeps its pane open.
+    pub fn closed(&self) -> bool {
+        self.exited
+            && !self
+                .program_status
+                .as_ref()
+                .is_some_and(|status| status.record.state.result())
+    }
 }
 
 /// Optional metadata for a pane requested with git-subscribe.

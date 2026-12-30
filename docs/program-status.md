@@ -86,10 +86,13 @@ text is bounded by the protocol's 128-byte ID, 32-byte app, 192-byte title and
 A new primary shell prompt or attached-process exit drops `working` and `blocked`
 records. Idle records remain. Done/error records survive until replaced, cleared,
 or acknowledged by a key press/repeat, nonempty input or paste from a frontend
-viewing that pane. Key releases, focusing a pane, synchronizing unread alerts and
-CLI `send` do not acknowledge results. Acknowledgement removes all done/error
+viewing that pane. Modifier and lock keys pressed alone, application shortcuts,
+key releases, focusing a pane, focus reports, synchronizing unread alerts and CLI
+`send` do not acknowledge results. Acknowledgement removes all done/error
 records in that pane for every window. A pane whose process has exited remains
-open while it has a result; acknowledging it or closing the pane removes it.
+open while it has a result; acknowledging it or closing the pane removes it. Paste
+is unavailable in such a pane and leaves its selection, scroll position and result
+alone.
 
 Full terminal reset clears all records. Soft reset, primary/alternate screen
 switches, frontend disconnect and reconnect preserve them. Reports are not saved

@@ -86,11 +86,14 @@ impl NativeKeyboard {
     }
 
     pub(super) fn layout(&self, event: &gdk::KeyEvent) -> KeyLayout {
-        self.lookup(
-            event.keycode(),
-            event.layout(),
-            mods(event.consumed_modifiers()),
-        )
+        KeyLayout {
+            modifier: event.is_modifier(),
+            ..self.lookup(
+                event.keycode(),
+                event.layout(),
+                mods(event.consumed_modifiers()),
+            )
+        }
     }
 
     pub(super) fn lookup(&self, code: u32, layout: u32, consumed_mods: u16) -> KeyLayout {
@@ -112,6 +115,7 @@ impl NativeKeyboard {
             physical,
             unshifted,
             consumed_mods,
+            modifier: false,
         }
     }
 }

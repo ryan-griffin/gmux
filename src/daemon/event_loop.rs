@@ -560,7 +560,7 @@ pub fn run() -> anyhow::Result<()> {
                 daemon.metadata_changed.insert(id);
                 daemon.git_dirty |= daemon.git.is_some();
             }
-            if session.exited() && !session.retain_exited() {
+            if update.closed {
                 exited.push(id);
                 daemon.changed.insert(id);
             }

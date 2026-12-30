@@ -378,7 +378,7 @@ impl Terminal {
             if let Some(t) = weak.upgrade() {
                 t.im.focus_in();
                 if t.session.borrow().mode(1004) {
-                    let _ = t.send(b"\x1b[I");
+                    let _ = t.session.borrow().report_focus(true);
                 }
                 on_focus(t.id);
             }
@@ -388,7 +388,7 @@ impl Terminal {
             if let Some(t) = weak.upgrade() {
                 t.im.focus_out();
                 if t.session.borrow().mode(1004) {
-                    let _ = t.send(b"\x1b[O");
+                    let _ = t.session.borrow().report_focus(false);
                 }
                 t.area.queue_draw();
             }

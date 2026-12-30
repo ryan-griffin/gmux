@@ -21,7 +21,8 @@ pub struct ScreenSnapshot<'a> {
 #[derive(Default)]
 pub struct SessionUpdate {
     pub changed: bool,
-    pub exited: bool,
+    /// The process exited without leaving a result, so its pane goes away.
+    pub closed: bool,
     pub directory_changed: bool,
     pub git_changed: bool,
     pub progress_changed: bool,
