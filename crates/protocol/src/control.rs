@@ -37,6 +37,21 @@ pub fn pane_method(method: &str) -> bool {
     )
 }
 
+/// Reject destination fields that this request cannot honor. Ignoring one would
+/// run the command on whichever daemon received it.
+pub fn reject_destination(request: &serde_json::Value) -> anyhow::Result<()> {
+    let method = request["method"].as_str().unwrap_or("This request");
+    anyhow::ensure!(
+        request.get("connection").is_none(),
+        "{method} does not accept a connection field; select the destination with --connection"
+    );
+    anyhow::ensure!(
+        request.get("window").is_none(),
+        "{method} does not accept a window field; only a running GTK app can address a window"
+    );
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OutputFormat {
@@ -380,6 +395,7 @@ impl Request {
         let method = value["method"]
             .as_str()
             .context("Request requires a method")?;
+        reject_destination(&value)?;
         Ok(if Command::supports(method) {
             Self::Layout(serde_json::from_value(value)?)
         } else if matches!(method, "state" | "busy" | "copy" | "scrollback") {
@@ -516,6 +532,22 @@ mod tests {
                 .unwrap()
                 .into_execution(|_| unreachable!());
             assert_eq!(normalized.is_ok(), method != "_execution");
+        }
+    }
+
+    #[test]
+    fn requests_reject_destination_fields_instead_of_ignoring_them() {
+        for method in ["send", "split", "stop", "status", "state", "_state"] {
+            for (field, value) in [
+                ("connection", json!("server")),
+                ("connection", json!(null)),
+                ("window", json!(1)),
+            ] {
+                let mut body = json!({"method":method, "pane":2, "text":"hello"});
+                body[field] = value;
+                let error = Request::decode(body).err().unwrap().to_string();
+                assert!(error.contains(&format!("{method} does not accept a {field}")));
+            }
         }
     }
 

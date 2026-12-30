@@ -188,6 +188,18 @@ The `rpc` subcommand in both binaries prints the complete JSON reply, including
 the `text` field returned by `read` and `copy`. The ordinary `read` subcommand
 prints terminal text directly.
 
+A request runs on the daemon that receives it, so execution requests reject
+`connection` and `window` fields. Select a saved connection with
+`gmux --connection NAME rpc`. Only `connection-edit`, `connection-remove`, and
+`_connection-call`, which the client library handles, take a `connection` field.
+
+`gmux-gtk rpc` also accepts `connection`, a saved connection's name or `local`,
+and `window`, an ID returned by `windows`. Omitting `connection` selects the
+default destination; any other value that is not a string fails. With a window
+open, tab commands and tab or pane focus accept `connection`; pane requests do not.
+A request with `window` fails if GTK is not running. Without `window`, execution
+requests go to the local daemon or the named connection.
+
 Pane targets must be explicit over TCP. Destination directories must be absolute
 or begin with `~/`, which the destination daemon expands. Local CLI commands
 resolve relative paths against the calling shell. The daemon CLI never uses a

@@ -54,7 +54,7 @@ impl Fixture {
             local: Some(local),
             local_enabled: true,
             preferred: None,
-            definitions: Vec::new(),
+            definitions: Default::default(),
             watcher: gmux_client::unix::Watch::new(wake.clone()).unwrap(),
             _subscription: store.subscribe(wake.clone()),
             store: Arc::clone(&store),
@@ -194,6 +194,23 @@ fn connection_names_remain_routable_independently_of_live_status() {
     f.hub.poll();
     assert_eq!(f.hub.connection_name(tab), name);
     assert_eq!(f.hub.connection_id(&name).unwrap(), remote);
+}
+
+#[test]
+fn names_shared_with_this_computer_select_no_connection() {
+    let mut f = Fixture::new(2);
+    let (local, remote) = (f.ids[0], f.ids[1]);
+    f.hub.definitions = serde_json::from_value(json!({
+        "local_name":"host-1",
+        "remotes":[{"name":"host-1", "address":"server.example", "authentication":{"mode":"none"},
+            "daemon":remote, "machine_kind":"server"}]
+    }))
+    .unwrap();
+    assert!(f.hub.connection_id("host-1").is_err());
+    assert_eq!(f.hub.connection_id("local").unwrap(), local);
+    f.hub.definitions.local_name = Some("host-0".into());
+    assert_eq!(f.hub.connection_id("host-1").unwrap(), remote);
+    assert_eq!(f.hub.connection_id("host-0").unwrap(), local);
 }
 
 #[test]

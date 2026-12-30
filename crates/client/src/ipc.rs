@@ -77,9 +77,12 @@ impl Endpoint {
         name: &str,
         daemon: Option<gmux_protocol::model::DaemonId>,
     ) -> anyhow::Result<Self> {
-        let remote = crate::connections::Catalog::load()?
-            .remote(name, daemon)?
-            .clone();
+        let catalog = crate::connections::Catalog::load()?;
+        // A pinned identity already distinguishes the remote from this computer.
+        if daemon.is_none() {
+            catalog.is_local(name)?;
+        }
+        let remote = catalog.remote(name, daemon)?.clone();
         Ok(Self::tcp(
             remote.address,
             crate::network::credentials(&remote.authentication)?,

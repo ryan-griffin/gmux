@@ -43,8 +43,22 @@ impl Catalog {
             .as_deref()
             .unwrap_or(gmux_platform::unix::machine::hostname())
     }
-    pub fn is_local(&self, name: &str) -> bool {
-        name == "local" || name == self.local_name()
+    /// Whether a name selects this computer. The local display name can start to match
+    /// a saved remote when the hostname changes, so that name then selects neither.
+    pub fn is_local(&self, name: &str) -> anyhow::Result<bool> {
+        if name == "local" {
+            return Ok(true);
+        }
+        let local = name == self.local_name();
+        anyhow::ensure!(
+            !local || !self.remotes.iter().any(|r| r.name == name),
+            "Connection name {name} matches both this computer and a saved remote. Use --connection local for this computer. To select the remote, first rename this computer's entry with gmux connection edit local --name NEW_NAME"
+        );
+        Ok(local)
+    }
+    /// Resolve a user's selector. `local` works even when the saved catalog is unreadable.
+    pub fn selects_local(name: &str) -> anyhow::Result<bool> {
+        Ok(name == "local" || Self::load()?.is_local(name)?)
     }
     pub fn connections(&self) -> Vec<Machine> {
         self.remotes
@@ -134,6 +148,17 @@ fn optional_name<'de, D: serde::Deserializer<'de>>(
 ) -> Result<Option<Option<String>>, D::Error> {
     Option::<String>::deserialize(de).map(Some)
 }
+/// Decode a configuration request without dropping a destination it cannot honor.
+/// Serde ignores extra fields on requests that have none of their own.
+fn configuration_request(body: Value) -> anyhow::Result<ConfigurationRequest> {
+    if !matches!(
+        body["method"].as_str(),
+        Some("connection-edit" | "connection-remove")
+    ) {
+        gmux_protocol::control::reject_destination(&body)?;
+    }
+    Ok(serde_json::from_value(body)?)
+}
 pub fn handles(method: &str) -> bool {
     matches!(
         method,
@@ -201,7 +226,7 @@ pub async fn request_at_async(
             body = request;
         } else if handles(method) {
             return request_async(
-                serde_json::from_value(body)?,
+                configuration_request(body)?,
                 RequestContext::from_cancellation(cancellation.as_ref()),
             )
             .await;
@@ -309,7 +334,7 @@ fn call_configuration(
     if let Some(c) = cancellation {
         c.check()?;
     }
-    configure(serde_json::from_value(body)?, cancellation)
+    configure(configuration_request(body)?, cancellation)
 }
 fn configure(
     request: ConfigurationRequest,
@@ -419,7 +444,7 @@ fn configure(
             authentication,
             remote_access,
         } => {
-            if connection == "local" || Catalog::load()?.is_local(&connection) {
+            if Catalog::selects_local(&connection)? {
                 anyhow::ensure!(daemon.is_none(), "Remote connection identity changed");
                 anyhow::ensure!(
                     address.is_none() && authentication.is_none(),
@@ -522,7 +547,7 @@ fn configure(
         ConfigurationRequest::ConnectionRemove { connection, daemon } => {
             Catalog::edit(|catalog| {
                 anyhow::ensure!(
-                    !catalog.is_local(&connection),
+                    !catalog.is_local(&connection)?,
                     "The local connection cannot be removed"
                 );
                 let daemon = catalog.remote(&connection, daemon)?.daemon;
@@ -666,6 +691,28 @@ mod tests {
         assert!(check_not_local(remote, &path).is_err());
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_name_shared_by_this_computer_and_a_remote_selects_neither() {
+        let hostname = gmux_platform::unix::machine::hostname();
+        let mut catalog = Catalog {
+            local_name: Some("desktop".into()),
+            remotes: vec![Remote {
+                name: hostname.into(),
+                address: "server.example:7331".into(),
+                authentication: Authentication::None,
+                daemon: gmux_platform::unix::identity::daemon_id().unwrap(),
+                machine_kind: MachineKind::Unknown,
+            }],
+        };
+        assert!(catalog.is_local("desktop").unwrap());
+        assert!(!catalog.is_local(hostname).unwrap());
+        // Without a saved alias, the local entry takes the hostname.
+        catalog.local_name = None;
+        let error = catalog.is_local(hostname).unwrap_err().to_string();
+        assert!(error.contains("--connection local"), "{error}");
+        assert!(catalog.is_local("local").unwrap());
     }
 
     #[test]

@@ -294,6 +294,10 @@ impl Windows {
         directory_base: Option<PathBuf>,
         new_window: bool,
     ) -> anyhow::Result<Rc<Ui>> {
+        if let Some(name) = &connection {
+            // Reject an ambiguous name. An inherited default is already resolved.
+            gmux_client::connections::Catalog::selects_local(name)?;
+        }
         let Some(ui) = self.active().filter(|_| !new_window) else {
             return self.create(directory.map(|path| (path, directory_base)), connection);
         };
@@ -333,6 +337,21 @@ impl Windows {
         {
             let _ = request.reply.try_send(json!({
                 "error":"Connection selection supports tab commands and focus; use gmux --connection for other execution requests"
+            }));
+            return;
+        }
+        if window.is_some()
+            && matches!(
+                body,
+                Request::Public(
+                    PublicRequest::Windows
+                        | PublicRequest::NewWindow
+                        | PublicRequest::Launch { .. }
+                )
+            )
+        {
+            let _ = request.reply.try_send(json!({
+                "error":"This request does not address a window; omit window"
             }));
             return;
         }

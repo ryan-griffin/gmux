@@ -100,7 +100,10 @@ Use `gmux connection remove NAME` to remove a saved remote connection.
 Connections. `--connection NAME` selects a destination in both binaries and can
 appear before or after a command. Omitting it selects the local daemon in `gmux`
 and the window's default connection in `gmux-gtk`. `--connection local` always
-selects this computer; its current display name also works. Selecting it does not
+selects this computer; its current display name also works. A display name that
+matches a saved remote, such as after a hostname change, selects neither and
+fails. Use `local`, or rename the local entry with
+`gmux connection edit local --name NEW_NAME`. Selecting a connection does not
 start a daemon. The local entry can be renamed, but cannot be removed.
 Targets inherited from `GMUX_PANE` or `GMUX_TAB` select local execution even when
 the window defaults to a remote. To select a remote target instead, pass

@@ -87,6 +87,21 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
         assert [remote["name"] for remote in configuration("connection-list")["remotes"]] == ["server"]
         configuration("connection-add", name="other", address=other.rpc("status")["bound_address"], authentication=dict(mode="none"))
         configuration("connection-edit", connection="local", name=None)
+        conflict = json.dumps(dict(method="rename", connection="other", tab=original["tab"], name="Wrong"))
+        assert "not both" in command(receiver, "--connection", "server", "rpc", conflict, check=False)
+    with scenario("GTK CLI rejects a name shared by this computer and a saved remote"):
+        catalog_path = receiver.config / "connections.json"
+        saved = catalog_path.read_bytes()
+        catalog = json.loads(saved)
+        assert "local_name" not in catalog
+        hostname = catalog["remotes"][0]["name"] = configuration("connection-list")["hostname"]
+        catalog_path.write_text(json.dumps(catalog))
+        for args in (("--connection", hostname, "rename", "--tab", original["tab"], "Wrong"),
+                     ("rpc", json.dumps(dict(method="stop", connection=hostname))),
+                     ("workspace", "add", "--name", "Wrong", "--connection-directory", f"{hostname}=/tmp")):
+            assert "matches both" in command(receiver, *args, check=False)
+        catalog_path.write_bytes(saved)
+    assert server.rpc("list")["tabs"][0]["name"] == "Server"
     # No sibling daemon executable and no native terminal library are available to this client.
     standalone = receiver.path / "client-only/gmux-gtk"
     standalone.parent.mkdir()
@@ -358,8 +373,29 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
     created = command(a, "new", "--directory", "relative", cwd=a.path)
     assert next(tab for tab in a.rpc("list")["tabs"] if tab["id"] == created["tab"])["panes"][0]["directory"] == str(a.path / "relative")
     command(a, "close-tab", "--tab", created["tab"])
+    with scenario("requests for a window fail instead of reaching the local daemon when GTK is closed"):
+        before = a.rpc("_state")["execution"]
+        target = dict(window=1, pane=own[0]["pane"])
+        for request in (dict(method="send", text="echo DO_NOT_SEND", enter=True, **target),
+                        dict(method="read", **target), dict(method="new", window=1), dict(method="list", window=1)):
+            assert "GTK app is not running" in command(a, "rpc", json.dumps(request), check=False)
+        assert "omit window" in command(a, "rpc", '{"method":"stop","window":1}', check=False)
+        assert pa.poll() is None and a.rpc("_state")["execution"] == before
+        assert "DO_NOT_SEND" not in a.rpc("read", pane=own[0]["pane"])["text"]
+        assert command(a, "rpc", '{"method":"list"}')["tabs"]
     app = a.start_app(cli, stdout=log, stderr=log)
     first = a.rpc("windows")["windows"][0]["id"]
+
+    with scenario("malformed or unsupported destinations fail in a running app"):
+        for selector in (22, True, {}, ["local"], None):
+            request = dict(method="rename", tab=own[0]["tab"], connection=selector, name="Wrong")
+            assert "Invalid connection name" in a.rpc(**request, check=False)["error"]
+            assert "Invalid connection name" in command(a, "rpc", json.dumps(request), check=False)
+        assert a.rpc("list", client=False)["tabs"][0]["name"] == "Local"
+        for method in ("windows", "new-window"):
+            assert "omit window" in a.rpc(method, window=first, check=False)["error"]
+        assert "omit window" in command(a, "rpc", json.dumps(dict(method="status", window=first)), check=False)
+        assert [w["id"] for w in a.rpc("windows")["windows"]] == [first]
 
     def view(window=first):
         return a.rpc("list", window=window)
