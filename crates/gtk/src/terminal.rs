@@ -621,6 +621,13 @@ impl Terminal {
             self.encode_key(name, layout, mods, action, text);
         }
     }
+    /// Lose text that is being composed, with its line, if an action decides where input goes.
+    /// It would otherwise change what is typed later, or in another pane.
+    pub fn discard_composition(&self) {
+        if !self.im.preedit_string().0.is_empty() && (self.hold)(self.id, None) {
+            self.im.reset();
+        }
+    }
     /// Send a key that was held until this terminal was ready for it.
     pub fn send_key(&self, key: &HeldKey) {
         self.encode_key(&key.name, key.layout, key.mods, key.action, &key.text);

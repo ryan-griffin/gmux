@@ -37,7 +37,7 @@ pub(super) struct HeldInput {
     discarding: Option<Instant>,
     /// An alert received the start of that line, and the user was not told.
     unreported: bool,
-    /// Composes text while the window has no terminal to do so.
+    /// Composes text while no terminal has the focus to do so.
     im: Option<gtk::IMMulticontext>,
 }
 impl HeldInput {
@@ -65,20 +65,44 @@ impl HeldInput {
 }
 
 impl Ui {
-    /// Whether pending actions decide where keys typed in `pane` go, and close that pane.
+    /// Whether a close action removes `pane`, or without one, the widget that has the focus.
+    fn closes(&self, closing: Closing, pane: Option<PaneRef>) -> bool {
+        // An input method can commit text while the terminal is being removed.
+        let Ok(tabs) = self.tabs.try_borrow() else {
+            return false;
+        };
+        let focus = self.focus_widget().filter(|_| pane.is_none());
+        let focused = |widget: &gtk::Widget| {
+            (focus.as_ref()).is_some_and(|focus| focus == widget || focus.is_ancestor(widget))
+        };
+        match closing {
+            Closing::Pane(id) => {
+                let Some(tab) = tabs.iter().find(|tab| tab.panes.contains_key(&id)) else {
+                    return pane == Some(id);
+                };
+                pane == Some(id)
+                    || focused(tab.panes[&id].root.upcast_ref())
+                    || tab.panes.len() == 1 && focused(tab.row.upcast_ref())
+            }
+            Closing::Tab(id) => tabs.iter().find(|tab| tab.id == id).is_some_and(|tab| {
+                pane.is_some_and(|pane| tab.panes.contains_key(&pane))
+                    || focused(tab.content.upcast_ref())
+                    || focused(tab.row.upcast_ref())
+            }),
+            Closing::Quit => !self.focus_edits_text(),
+        }
+    }
+    /// Whether pending actions decide where keys typed in `pane` go, and close that pane or,
+    /// without one, the widget that has the focus.
     fn undecided(&self, held: &HeldInput, pane: Option<PaneRef>) -> Option<bool> {
         let focus = self.focus_serial();
-        let closes = |closing: Closing| match closing {
-            Closing::Pane(id) => pane == Some(id),
-            // An input method can commit text while the terminal is being removed.
-            Closing::Tab(id) => self.tabs.try_borrow().is_ok_and(|tabs| {
-                (tabs.iter().find(|tab| tab.id == id))
-                    .is_some_and(|tab| pane.is_some_and(|pane| tab.panes.contains_key(&pane)))
-            }),
-            Closing::Quit => pane.is_some(),
-        };
-        let closed = held.actions.iter().filter_map(|a| a.closing).any(closes);
-        // Closing leaves the focus in a search field or the sidebar, unlike a new pane.
+        let closed = held
+            .actions
+            .iter()
+            .filter_map(|a| a.closing)
+            .any(|closing| self.closes(closing, pane));
+        // Closing something else leaves the focus in a search field or the sidebar, unlike a
+        // new pane.
         let in_terminal = pane.is_some() || self.active.get().is_none();
         let awaited = (held.actions.iter())
             .any(|action| action.focus == focus && (action.closing.is_none() || in_terminal));
@@ -187,6 +211,9 @@ impl Ui {
         let id = held.next_id();
         held.actions.push(Action { id, closing, focus });
         drop(held);
+        if let Some(pane) = self.active_pane() {
+            pane.discard_composition();
+        }
         if discarded {
             self.report_discarded();
         }
@@ -197,34 +224,43 @@ impl Ui {
     pub(super) fn finish_action(self: &Rc<Self>, id: u64, outcome: Option<Option<PaneRef>>) {
         let active = self.active_pane();
         let shown = active.as_ref().map(|pane| pane.id);
-        let composing = !matches!(outcome, Some(None)) && self.end_composing();
         let mut held = self.held.borrow_mut();
         let Some(index) = held.actions.iter().position(|action| action.id == id) else {
             return;
         };
         let action = held.actions.remove(index);
-        if held.keys.is_empty() {
-            return;
-        }
-        let mut known = !composing && outcome.is_some() && held.focus == self.focus_serial();
+        let mut known = outcome.is_some() && held.focus == self.focus_serial();
         if let Some(Some(created)) = outcome
             && action.focus == held.focus
         {
             known &= shown == Some(created);
             (held.pane, held.closing) = (Some(created), false);
         }
-        if known && self.undecided(&held, shown).is_some() {
+        if (known || held.keys.is_empty()) && self.undecided(&held, shown).is_some() {
             return;
         }
+        drop(held);
+        let composing = self.end_composing();
+        let mut held = self.held.borrow_mut();
         // The window chose the pane that takes over from a closed one.
-        let took_over = held.closing && self.pane(held.pane).is_err();
-        if let Some(pane) = active.filter(|_| known && (shown == held.pane || took_over)) {
+        let took_over = held.closing && held.pane.is_none_or(|pane| self.pane(Some(pane)).is_err());
+        let focus = self.focus_widget();
+        let pane = active.filter(|pane| {
+            known
+                && !composing
+                && (shown == held.pane || took_over)
+                && focus.as_ref() == Some(pane.area.upcast_ref())
+        });
+        if let Some(pane) = pane {
             let keys = std::mem::take(&mut held.keys);
             drop(held);
             for key in keys {
                 pane.send_key(&key);
             }
-        } else if held.discard() {
+        } else if held.discard() || composing {
+            if composing {
+                held.discarding = Some(Instant::now());
+            }
             drop(held);
             self.report_discarded();
         }
@@ -339,8 +375,8 @@ impl Ui {
         }
     }
 
-    /// Hold keys typed in a window without a terminal, which would otherwise reach a button
-    /// there. Terminals hold their own.
+    /// Hold keys typed outside a terminal, which would otherwise reach a button or a row there.
+    /// Terminals hold their own.
     pub(super) fn hold_window_keys(self: &Rc<Self>) {
         let im = gtk::IMMulticontext::new();
         im.set_client_widget(Some(&self.window));
@@ -368,7 +404,10 @@ impl Ui {
             let Some(key) = ui.keyboard.borrow().held_key(keys, key) else {
                 return false;
             };
-            let composes = key.plain().is_some() && ui.awaits_pane();
+            let composes = key.plain().is_some() && ui.undecided(&ui.held.borrow(), None).is_some();
+            if composes {
+                im.focus_in();
+            }
             composes && (keys.current_event()).is_some_and(|event| im.filter_keypress(&event))
                 || ui.hold_key(None, &|| key.clone())
         };

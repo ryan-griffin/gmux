@@ -311,11 +311,12 @@ impl Ui {
                 typed,
             );
         }
+        if closed.is_ok() && self.unmoved_since(focus) {
+            self.return_to_terminal();
+        }
         self.finish_action(action, closed.is_ok().then_some(None));
-        match closed {
-            Ok(_) if self.unmoved_since(focus) => self.return_to_terminal(),
-            Ok(_) => {}
-            Err(error) => self.message(&error.to_string()),
+        if let Err(error) = closed {
+            self.message(&error.to_string());
         }
     }
     /// Report whether the target closed. Only an `if_idle` request can leave it open.
