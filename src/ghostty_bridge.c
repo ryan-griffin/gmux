@@ -1237,12 +1237,6 @@ int gmux_engine_retention(GmuxEngine *e, const GmuxRetentionLimits *limits) {
             e->prompt_head = (e->prompt_head + 1) % e->prompt_capacity;
             e->prompt_count--;
         }
-        // A discarded end means that only prompt hook text remains before the
-        // prompt. No older output is left to select.
-        if (e->prompt_count && retention_in_history(shell_prompt(e, 0)->end))
-            shell_prompt(e, 0)->end_before = true;
-        if (e->output_end.set && retention_in_history(e->output_end.point))
-            e->output_end.before = true;
         for (GmuxView *v = e->views; v; v = v->next) {
             swap_view(e, v);
             retention_clear_selection(e);

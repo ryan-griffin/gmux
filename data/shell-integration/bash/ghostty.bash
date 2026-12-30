@@ -97,7 +97,6 @@ fi
 # This is set to 1 when we're executing a command so that we don't
 # send prompt marks multiple times.
 _ghostty_executing=""
-_ghostty_ended=""
 _ghostty_last_reported_cwd=""
 
 # Gmux: write to the terminal even when stdout is redirected. Opening it for each
@@ -111,18 +110,16 @@ __ghostty_print() {
 
 # Gmux: report the end of a command before the existing prompt hooks run, so that
 # the text they print is not taken for its output. __ghostty_precmd repeats it,
-# in case this did not run. A subshell passes the status, but cannot save it.
+# in case this did not run or a hook added before it changed the status.
 __ghostty_command_end() {
-  builtin local ret=$?
-  if [[ -n "${1-}" ]]; then ret="${_ghostty_ended:-$1}"; fi
-  _ghostty_ended="$ret"
+  builtin local ret="${1:-$?}"
   if [[ "$_ghostty_executing" != "" ]]; then
     __ghostty_print $'\e]133;D;'"$ret;aid=$$"$'\a'
   fi
 }
 
 function __ghostty_precmd() {
-  local ret="${_ghostty_ended:-${1:-$?}}" marks=""
+  local ret="${1:-$?}" marks=""
   if test "$_ghostty_executing" != "0"; then
     _GHOSTTY_SAVE_PS1="$PS1"
     _GHOSTTY_SAVE_PS2="$PS2"
@@ -188,7 +185,6 @@ function __ghostty_precmd() {
 
   __ghostty_print "$marks"
   _ghostty_executing=0
-  _ghostty_ended=""
 }
 
 __ghostty_preexec_hook() {
@@ -253,8 +249,8 @@ __ghostty_hook() {
 # The end of the command is reported before the existing prompt commands. Any
 # command would reset PIPESTATUS, so in a string this is a substitution among
 # the arguments of eval, which costs a fork. Its own output is discarded, since a
-# DEBUG trap could print there and eval would run that. Bash 5.1+ restores the statuses for
-# each array entry, so an array gets a separate first entry instead.
+# DEBUG trap could print there and eval would run that. Bash 5.1+ restores the
+# statuses for each array entry, so an array gets a separate first entry instead.
 # shellcheck disable=SC2128,SC2178,SC2179
 __ghostty_install_prompt_hook() {
   builtin local command="${PROMPT_COMMAND-}" quote="'" escaped="'\\''"

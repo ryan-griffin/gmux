@@ -360,6 +360,10 @@ def bash_prompt_hooks():
             _, _, run = open_pane("PROMPT_COMMAND=(true)\n")
             run("PROMPT_COMMAND=:", 0)
             run("(exit 4)", 4)
+            # The scalar is the first entry of an array.
+            _, _, run = open_pane("PROMPT_COMMAND=(true)\n")
+            run('PROMPT_COMMAND="true; $PROMPT_COMMAND"', 0)
+            run("(exit 4)", 4)
             # A nested shell inherits the hook that its startup file adds to.
             rc = 'export PROMPT_COMMAND="echo \'nested\' >> ~/hooks; $PROMPT_COMMAND"\n' + source
             (f.home / ".bashrc").write_text(rc)
