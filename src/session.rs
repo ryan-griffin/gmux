@@ -1059,10 +1059,9 @@ impl TerminalSession {
         let foreground = self.foreground_pid() == Some(pid);
         if self.shell.replaced()
             && foreground
-            && shell::shows_prompt(pid, || self.line_editor())
-            // The previous shell's last markers can still wait to be read. Check this
-            // after the prompt, which follows them.
-            && self.output_read()
+            && shell::shows_prompt(pid)
+            // Check this last. A command that has just ended may have set it up.
+            && self.line_editor()
         {
             self.shell.accept();
             // This belongs to the previous shell or to startup files.
@@ -1080,19 +1079,6 @@ impl TerminalSession {
             flags.c_lflag & libc::ICANON == 0
                 && flags.c_iflag & (libc::ICRNL | libc::INLCR) != libc::ICRNL
         })
-    }
-
-    /// Whether the engine has seen everything written to the terminal so far.
-    fn output_read(&self) -> bool {
-        let Some(pty) = &self.pty else { return true };
-        let mut ready = libc::pollfd {
-            fd: pty.master.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        self.output_tail.is_empty()
-            && self.kitty_media.is_none()
-            && unsafe { libc::poll(&mut ready, 1, 0) } == 0
     }
 
     pub(crate) fn command_state(&self) -> gmux_protocol::shell::CommandState {
