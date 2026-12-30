@@ -1,4 +1,4 @@
-use crate::engine::{Engine, EngineView, gmux_engine_history_pruned};
+use crate::engine::{Engine, EngineView};
 use gmux_protocol::{
     cells::viewport_text,
     retention::{Limit, LimitMode, ScrollbackLimits},
@@ -201,39 +201,93 @@ fn searches_finish_while_every_frame_prunes_history() {
     assert!(finished);
 }
 
-#[test]
-fn navigation_during_a_hold_reaches_the_match_after_history_is_pruned() {
-    let mut engine = screen("", 80, 3);
-    engine
-        .set_scrollback_limits(ScrollbackLimits {
-            max_bytes: Limit::Mode(LimitMode::Unlimited),
-            max_lines: Limit::Count(2000),
-        })
-        .unwrap();
-    for row in 0..4000 {
-        let text = if row % 100 == 0 { "needle" } else { "row" };
-        engine.write(format!("{text} {row}\r\n").as_bytes());
-    }
-    let mut view = engine.new_view().unwrap();
-    engine
-        .with_view(&mut view, |view| view.find("needle"))
-        .unwrap();
-    published_find(&mut engine, &mut view, true);
-    engine.write(b"\x1b[?2026h");
-    while unsafe { gmux_engine_history_pruned(engine.raw.as_ptr()) } == 0 {
+/// Write held output until it prunes published history.
+fn prune_held(engine: &mut Engine) {
+    let pruned = |engine: &Engine| engine.history_origin().1;
+    let before = pruned(engine);
+    while pruned(engine) == before {
         engine.write(b"held\r\n");
     }
-    engine
-        .with_view(&mut view, |view| {
-            view.snapshot().unwrap();
-            view.find_advance(true);
-        })
-        .unwrap();
-    engine.write(b"\x1b[?2026l");
-    let (text, find) = published_find(&mut engine, &mut view, true);
-    assert!(text.contains("needle 3900"), "{text}");
-    assert_eq!(find.current, find.total);
-    assert!(find.highlights.iter().any(|range| range.2 == 2));
+}
+
+/// When to navigate, relative to the scan of the held frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Navigate {
+    Before,
+    During,
+    After,
+}
+
+#[test]
+fn navigation_during_a_hold_keeps_its_match_when_history_is_pruned() {
+    let mut failures = Vec::new();
+    for when in [Navigate::Before, Navigate::During, Navigate::After] {
+        for finish_in_hold in [true, false] {
+            for prune_again in [true, false] {
+                for end in ["\x1b[?2026l", "\x1b[?2026l\x1b[?2026h"] {
+                    let mut engine = screen("", 80, 3);
+                    engine
+                        .set_scrollback_limits(ScrollbackLimits {
+                            max_bytes: Limit::Mode(LimitMode::Unlimited),
+                            max_lines: Limit::Count(2000),
+                        })
+                        .unwrap();
+                    for row in 0..4000 {
+                        let text = if row % 50 == 0 { "needle" } else { "row" };
+                        engine.write(format!("{text} {row}\r\n").as_bytes());
+                    }
+                    let mut view = engine.new_view().unwrap();
+                    engine
+                        .with_view(&mut view, |view| view.find("needle"))
+                        .unwrap();
+                    published_find(&mut engine, &mut view, true);
+                    // Select needle 3850, away from both ends of the index.
+                    engine
+                        .with_view(&mut view, |view| {
+                            (0..3).for_each(|_| view.find_advance(true))
+                        })
+                        .unwrap();
+                    let (text, _) = published_find(&mut engine, &mut view, false);
+                    assert!(text.contains("needle 3850"), "{text}");
+
+                    engine.write(b"\x1b[?2026h");
+                    prune_held(&mut engine);
+                    if when == Navigate::After {
+                        published_find(&mut engine, &mut view, true);
+                    }
+                    engine
+                        .with_view(&mut view, |view| {
+                            view.snapshot().unwrap();
+                            view.follow_find(true);
+                            if when == Navigate::During {
+                                view.poll_find();
+                                assert!(view.find_pending());
+                            }
+                            view.find_advance(true);
+                            view.poll_find();
+                        })
+                        .unwrap();
+                    if finish_in_hold {
+                        published_find(&mut engine, &mut view, true);
+                    }
+                    if prune_again {
+                        prune_held(&mut engine);
+                    }
+                    engine.write(end.as_bytes());
+                    let (text, find) = published_find(&mut engine, &mut view, true);
+                    let selected = find.highlights.iter().find(|range| range.2 == 2);
+                    let selected = selected.and_then(|range| text.lines().nth(range.0 / 80));
+                    if selected.map(str::trim_end) != Some("needle 3800") {
+                        failures.push(format!(
+                            "{when:?} finish_in_hold={finish_in_hold} \
+                                 prune_again={prune_again} end={end:?}: {selected:?} of {text:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

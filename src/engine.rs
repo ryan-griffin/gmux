@@ -1290,11 +1290,17 @@ impl Engine {
                 return false;
             }
             self.find.begin(rows as u64, cols as usize);
+            self.find.scan_origin = self.history_origin().0;
             self.find_row.resize(cols as usize, Cell::default());
             if rows == 0 {
                 self.find.finish();
             }
         }
+        // A scan keeps its row numbers if a hold starts or ends before it finishes.
+        let (published, live) = self.history_origin();
+        let pruned = published.saturating_sub(self.find.scan_origin);
+        self.find
+            .skip_to(live.saturating_sub(self.find.scan_origin));
         for _ in 0..64 {
             if !self.find.pending {
                 break;
@@ -1303,7 +1309,7 @@ impl Engine {
             if unsafe {
                 gmux_engine_history_row(
                     self.raw.as_ptr(),
-                    self.find.next as u32,
+                    (self.find.next - pruned) as u32,
                     Some(capture_cell),
                     (&mut self.find_row.as_mut_slice() as *mut &mut [Cell]).cast(),
                     self.find.cols,
@@ -1326,14 +1332,21 @@ impl Engine {
             .state(self.frame.scrollback.offset, self.cells.len())
     }
     fn find_advance(&mut self, previous: bool) {
-        // Matches use the published frame's rows, but scrolling moves the live terminal.
-        let pruned = unsafe { gmux_engine_history_pruned(self.raw.as_ptr()) } as u64;
-        if let Some(row) = self.find.advance(previous, pruned) {
-            let offset = self.frame.scrollback.offset;
+        if let Some(row) = self.find.advance(previous) {
+            // The frame shows published rows, but scrolling moves the live terminal.
+            let (published, live) = self.history_origin();
+            let row = row + self.find.origin;
+            let offset = self.frame.scrollback.offset + published;
             if row < offset || row >= offset + self.frame.rows as u64 {
-                self.scroll_to(row.saturating_sub(pruned));
+                self.scroll_to(row.saturating_sub(live));
             }
         }
+    }
+    /// Rows pruned above the published frame's first row and the live terminal's.
+    fn history_origin(&self) -> (u64, u64) {
+        let (mut published, mut live) = (0, 0);
+        unsafe { gmux_engine_history_origin(self.raw.as_ptr(), &mut published, &mut live) };
+        (published, live)
     }
     fn select(
         &mut self,

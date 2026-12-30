@@ -182,6 +182,8 @@ struct GmuxEngine {
     GhosttyTrackedGridRef hold_history;
     GhosttyTerminalScreen hold_screen;
     size_t hold_history_rows, hold_pruned_rows;
+    // Rows pruned before the latest hold, counted from the first one.
+    uint64_t hold_origin;
     GmuxView *views;
     bool view_held;
     Links links, held_links;
@@ -701,7 +703,25 @@ static void end_render_hold(GmuxEngine *e) {
     }
 }
 
+// Count rows pruned since the latest hold started. Fails if its history is gone.
+static bool update_pruned_rows(GmuxEngine *e) {
+    if (!e->hold_history_rows) return true;
+    GhosttyTerminalScreen screen;
+    GhosttyPointCoordinate point;
+    uint16_t cols = 0;
+    if (!e->hold_history ||
+        ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen) ||
+        screen != e->hold_screen ||
+        ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_COLS, &cols) ||
+        ghostty_tracked_grid_ref_point(e->hold_history, GHOSTTY_POINT_TAG_SCREEN, &point) ||
+        point.x + 1 != cols || point.y >= e->hold_history_rows) return false;
+    e->hold_pruned_rows = e->hold_history_rows - 1 - point.y;
+    return true;
+}
+
 static void capture_hold_text(GmuxEngine *e, GhosttyTerminalScreen screen) {
+    update_pruned_rows(e);
+    e->hold_origin += e->hold_pruned_rows;
     e->hold_serial++;
     e->hold_render = e->render;
     e->hold_screen = screen;
@@ -2114,22 +2134,11 @@ size_t gmux_engine_mouse(GmuxEngine *e, float x, float y, uint32_t cw, uint32_t 
 }
 
 uint64_t gmux_engine_hold(const GmuxEngine *e) { return e->held ? e->hold_serial : 0; }
-bool gmux_engine_history_readable(GmuxEngine *e) {
-    if (!e->held || !e->hold_history_rows) return true;
-    GhosttyTerminalScreen screen;
-    GhosttyPointCoordinate point;
-    uint16_t cols = 0;
-    if (!e->hold_history ||
-        ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen) ||
-        screen != e->hold_screen ||
-        ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_COLS, &cols) ||
-        ghostty_tracked_grid_ref_point(e->hold_history, GHOSTTY_POINT_TAG_SCREEN, &point) ||
-        point.x + 1 != cols || point.y >= e->hold_history_rows) return false;
-    e->hold_pruned_rows = e->hold_history_rows - 1 - point.y;
-    return true;
-}
-size_t gmux_engine_history_pruned(GmuxEngine *e) {
-    return e->held && gmux_engine_history_readable(e) ? e->hold_pruned_rows : 0;
+bool gmux_engine_history_readable(GmuxEngine *e) { return !e->held || update_pruned_rows(e); }
+void gmux_engine_history_origin(GmuxEngine *e, uint64_t *published, uint64_t *live) {
+    update_pruned_rows(e);
+    *live = e->hold_origin + e->hold_pruned_rows;
+    *published = e->held ? e->hold_origin : *live;
 }
 int gmux_engine_history_size(GmuxEngine *e, uint16_t *cols, size_t *rows) {
     if (e->held) {
@@ -2238,12 +2247,7 @@ int gmux_engine_history_row(GmuxEngine *e, uint32_t y, GmuxCellFn write, void *u
     if (e->held && y >= e->hold_history_rows)
         return captured_row(e, y - e->hold_history_rows, write, userdata, cols, wrapped);
     if (e->held) {
-        if (y < e->hold_pruned_rows) {
-            const GmuxCell blank = {.text = (const uint8_t *)""};
-            *wrapped = false;
-            for (size_t x=0; x<cols; x++) if (!write(userdata, x, &blank)) return -1;
-            return 0;
-        }
+        if (y < e->hold_pruned_rows) return -1;
         y -= e->hold_pruned_rows;
     }
     GhosttyGridRef ref = {0};

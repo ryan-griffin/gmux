@@ -323,12 +323,13 @@ int gmux_engine_restore(const uint8_t *data, size_t len, const GmuxRetentionLimi
     void *userdata, GmuxEventFn callback, GmuxEngine **out, uint16_t *cols, uint16_t *rows);
 int gmux_engine_prepare_shell(GmuxEngine *engine, uint32_t cw, uint32_t ch);
 // The current synchronized-output hold, or 0. Until it ends, history size and rows
-// describe the frame published at its start, with rows pruned since then blank. Check
-// that history is readable before each batch of rows.
+// describe the frame published at its start. Rows pruned since then can't be read.
+// Check that history is readable before each batch of rows.
 uint64_t gmux_engine_hold(const GmuxEngine *engine);
 bool gmux_engine_history_readable(GmuxEngine *engine);
-// History rows pruned since the current hold started.
-size_t gmux_engine_history_pruned(GmuxEngine *engine);
+// Rows pruned above the first row of the published frame and of the live terminal.
+// Pruning is counted from the first hold, so only differences are meaningful.
+void gmux_engine_history_origin(GmuxEngine *engine, uint64_t *published, uint64_t *live);
 int gmux_engine_history_size(GmuxEngine *engine, uint16_t *cols, size_t *rows);
 int gmux_engine_history_row(GmuxEngine *engine, uint32_t row, GmuxCellFn write, void *userdata,
     size_t cols, bool *wrapped);
