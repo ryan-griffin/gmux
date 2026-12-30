@@ -255,9 +255,10 @@ result, and returns it as `remote_access`; omitted fields keep their values. If
 two clients set the same field, the last one applies.
 
 A client that shows these settings before turning on access can add `expected`
-to `remote_access`, holding the complete settings it showed. If the merged result
-would enable access, but access was turned on elsewhere or the saved address or
-authentication differs from `expected`, nothing is saved. The daemon's reply then
+to `remote_access`, holding the complete settings it showed. When the merged result
+would enable access, nothing is saved if the saved address or authentication
+differs from `expected`, or if access was turned on elsewhere and the request
+does not enable it itself. The daemon's reply then
 holds the saved settings in `conflict` instead of `remote_access`. `connection-edit`
 and the client library report an error describing them. A request with only
 `expected` makes this check without changing anything.

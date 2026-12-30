@@ -817,10 +817,9 @@ impl Ui {
             let rebase = {
                 let (enabled, address, authentication, token, token_path) =
                     (enabled.clone(), address.clone(), selector.clone(), token.clone(), token_path.clone());
-                let (saved, changes) = (saved.clone(), changes.clone());
+                let (saved, changes, validate) = (saved.clone(), changes.clone(), validate.clone());
                 // Show the values saved elsewhere, except in fields with an unsaved edit.
                 move |current: &gmux_protocol::network::RemoteAccess| {
-                    // Setting the widgets validates the form against these values.
                     saved.borrow_mut().1 = current.clone();
                     if changes.enabled.is_none() {
                         enabled.set_active(current.enabled);
@@ -834,6 +833,7 @@ impl Ui {
                         }
                         authentication.set_selected((current.authentication != Authentication::None).into());
                     }
+                    validate();
                 }
             };
             let confirm_stop = execution_changed && !execution && ui.settings.borrow().local_daemon_enabled;
