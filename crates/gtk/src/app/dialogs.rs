@@ -254,7 +254,7 @@ impl Ui {
         }
         self.forget_closing(closing);
         match closed {
-            Ok(_) if self.focus_serial() == focus => self.return_to_terminal(),
+            Ok(_) if self.unmoved_since(focus) => self.return_to_terminal(),
             Ok(_) => {}
             Err(error) => self.message(&error.to_string()),
         }
@@ -373,14 +373,18 @@ impl Ui {
                     return;
                 }
                 let close = close.clone();
+                let focus = ui.focus_serial();
                 ui.command(
                     Command::Tab(TabCommand::Rename { tab: id, name }),
                     move |ui, result| match result {
                         Ok(_) => {
+                            let unmoved = ui.unmoved_since(focus);
                             if let Some(dialog) = close.upgrade() {
                                 dialog.close();
                             }
-                            ui.return_to_terminal();
+                            if unmoved {
+                                ui.return_to_terminal();
+                            }
                         }
                         Err(error) => ui.message(&error.to_string()),
                     },

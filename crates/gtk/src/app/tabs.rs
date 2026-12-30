@@ -413,7 +413,15 @@ impl Ui {
         if self.crossing_focus.borrow().is_some() {
             return;
         }
-        if let Some(widget) = focused.as_ref().filter(|widget| widget.is_mapped()) {
+        // A search field that was just opened is mapped in the next frame.
+        let opening = |widget: &gtk::Widget| {
+            (*widget == self.search_entry && self.search.is_search_mode())
+                || (widget.is_ancestor(&self.sidebar_search) && self.split.shows_sidebar())
+        };
+        if let Some(widget) = focused
+            .as_ref()
+            .filter(|widget| widget.is_mapped() || opening(widget))
+        {
             // Keep the query and cursor in an entry instead of selecting all its text.
             if let Some(text) = widget.downcast_ref::<gtk::Text>() {
                 text.grab_focus_without_selecting();
@@ -524,7 +532,6 @@ impl Ui {
         if self.changing.get() {
             return;
         }
-        self.navigated();
         let tab = {
             let mut tabs = self.tabs.borrow_mut();
             let Some(w) = tabs.iter_mut().find(|w| w.panes.contains_key(&id)) else {

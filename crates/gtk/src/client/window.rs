@@ -44,6 +44,10 @@ pub struct Controller {
     next: u64,
     revision: u64,
     focus_serial: u64,
+    /// Open dialogs, not counting alerts.
+    dialogs: usize,
+    /// The topmost dialog is an alert.
+    alert: bool,
     pending: HashMap<CommandId, Pending>,
     creating: HashMap<DaemonId, usize>,
     exits: HashSet<PaneRef>,
@@ -56,6 +60,8 @@ impl Controller {
             next: 0,
             revision,
             focus_serial: 0,
+            dialogs: 0,
+            alert: false,
             pending: HashMap::new(),
             creating: HashMap::new(),
             exits: HashSet::new(),
@@ -139,7 +145,8 @@ impl Controller {
             return None;
         }
         let creating = pending.creating.take();
-        let reveal = pending.reveal == Some(self.focus_serial);
+        let requested = pending.reveal;
+        let reveal = requested.is_some_and(|serial| self.unmoved_since(serial));
         if let Some(daemon) = creating {
             let count = self.creating.get_mut(&daemon).unwrap();
             *count -= 1;
@@ -231,8 +238,23 @@ impl Controller {
     pub fn focus_moved(&mut self) {
         self.focus_serial += 1;
     }
+    /// The visible dialog changed. The user opened or dismissed it, unless it is an
+    /// alert, which only holds replies back while it is on top. `dialogs` counts the
+    /// others, which can be above or below an alert.
+    pub fn dialog_changed(&mut self, dialogs: usize, alert: bool) {
+        self.alert = alert;
+        if std::mem::replace(&mut self.dialogs, dialogs) != dialogs {
+            self.focus_moved();
+        }
+    }
+    /// Identifies where the user is now, for a later [`Self::unmoved_since`].
     pub fn focus_serial(&self) -> u64 {
         self.focus_serial
+    }
+    /// Whether the reply to a request made at `focus_serial` may still change the
+    /// selected tab, the sidebar, or keyboard focus.
+    pub fn unmoved_since(&self, focus_serial: u64) -> bool {
+        !self.alert && self.focus_serial == focus_serial
     }
     pub fn restore_selection(
         &mut self,
