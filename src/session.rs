@@ -1236,6 +1236,9 @@ impl TerminalSession {
     pub(crate) fn alternate_scroll(&self) -> bool {
         self.engine.alternate_scroll()
     }
+    pub(crate) fn mouse_shift_capture(&self) -> bool {
+        self.engine.mouse_shift_capture()
+    }
     pub(crate) fn mode(&self, mode: i32) -> bool {
         self.engine.mode(mode)
     }

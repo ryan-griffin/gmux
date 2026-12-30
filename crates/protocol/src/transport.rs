@@ -21,7 +21,7 @@ pub use requests::{
     StreamRequest,
 };
 
-pub const VERSION: u32 = 59;
+pub const VERSION: u32 = 60;
 /// A zero-length record acknowledges a connection heartbeat without a viewport.
 pub const HEARTBEAT_REPLY: &[u8; 4] = &[0; 4];
 pub const MAX_PASTE: usize = 4 * 1024 * 1024;
@@ -88,8 +88,9 @@ pub struct Metadata {
     pub command: crate::shell::CommandState,
     pub progress: crate::progress::Progress,
     pub program_status: Option<crate::program_status::Summary>,
-    /// Mouse tracking, focus reporting, and alternate screen with DECSET 1007.
-    pub modes: [bool; 3],
+    /// Mouse tracking, focus reporting, alternate screen with DECSET 1007, and
+    /// Shift capture requested with XTSHIFTESCAPE.
+    pub modes: [bool; 4],
 }
 impl Metadata {
     /// The process exited without a result that keeps its pane open.
@@ -702,7 +703,7 @@ mod tests {
                     directory: PathBuf::from("/tmp"),
                     title: "shell".into(),
                     size: (2, 3),
-                    modes: [false, true, true],
+                    modes: [false, true, true, true],
                     ..Default::default()
                 },
                 scroll_serial: 42,

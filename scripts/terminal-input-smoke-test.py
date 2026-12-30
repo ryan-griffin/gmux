@@ -1029,6 +1029,9 @@ try:
             data = os.read(0, 128)
             if b'q' in data:
                 break
+            if data in (b'c', b'u'):  # capture or release Shift
+                os.write(1, b'\\x1b[>1s\\x1b]2;SHIFT_c\\x07' if data == b'c' else b'\\x1b[>0s\\x1b]2;SHIFT_u\\x07')
+                continue
             events.write(data)
 finally:
     os.write(1, b'\\x1b[?1000l\\x1b[?1006l')
@@ -1230,6 +1233,39 @@ finally:
             native.key(Gdk.KEY_Shift_L, False)
             native.key(Gdk.KEY_Control_L, False)
             copied("ne tw\n     ")
+            assert mouse_result.read_bytes() == reported
+
+            # A program can ask for Shift too, and give it back.
+            def capture_shift(captured):
+                key = "c" if captured else "u"
+                rpc("send", pane=pane, text=key)
+                wait_for(lambda: any(p["id"] == pane and p["title"] == f"SHIFT_{key}"
+                                     for t in rpc("list")["tabs"] for p in t["panes"]))
+            capture_shift(True)
+            before = rpc("renderer-info", pane=pane)["viewport"]["selection"]
+            native.key(Gdk.KEY_Shift_L, True)
+            repeat_click(1, 0, 2)
+            native.button(True, 273)
+            native.button(False, 273)
+            native.call(REMOTE, native.remote, REMOTE + ".Session",
+                        "NotifyPointerAxisDiscrete", "(ui)", (0, 1))
+            native.key(Gdk.KEY_Control_L, True)
+            repeat_click(1, 0, 1, hold=True)
+            move_cell(5, 1)
+            native.button(False)
+            native.key(Gdk.KEY_Control_L, False)
+            native.key(Gdk.KEY_Shift_L, False)
+            wait_for(lambda: mouse_result.read_bytes().endswith(b"\x1b[<20;6;2m"))
+            assert before and rpc("renderer-info", pane=pane)["viewport"]["selection"] == before
+            events = events_until_x("Shift with a secondary click opened a menu despite Shift capture")
+            reported += events
+            assert events == (b"\x1b[<4;2;1M\x1b[<4;2;1m" * 2 + b"\x1b[<6;2;1M\x1b[<6;2;1m\x1b[<69;2;1M"
+                              b"\x1b[<20;2;1M\x1b[<20;6;2mx"), events
+            capture_shift(False)
+            native.key(Gdk.KEY_Shift_L, True)
+            repeat_click(1, 0, 2)
+            native.key(Gdk.KEY_Shift_L, False)
+            copied("one")
             assert mouse_result.read_bytes() == reported
             rpc("send", pane=pane, text="q")
             wait_for(lambda: "GMUX_INPUT>" in Atspi.Text.get_text(text_iface, 0, -1))

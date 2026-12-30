@@ -772,12 +772,7 @@ impl Terminal {
         click.connect_pressed(move |gesture, presses, x, y| {
             if let Some(t) = weak.upgrade() {
                 t.stop_selection_drag();
-                if t.context_menu.is_visible()
-                    || (!gesture
-                        .current_event_state()
-                        .contains(gdk::ModifierType::SHIFT_MASK)
-                        && t.session.borrow().mode(0))
-                {
+                if t.context_menu.is_visible() || t.reports_mouse(gesture.current_event_state()) {
                     return;
                 }
                 t.drag_kinetic_scrolling
@@ -887,9 +882,9 @@ impl Terminal {
         scroll.connect_scroll(move |controller, dx, dy| {
             if let Some(t) = weak.upgrade() {
                 let state = controller.current_event_state();
-                // Shift bypasses terminal input and scrolls history.
+                // Shift scrolls history unless the program captures it.
                 // GtkScrolledWindow otherwise redirects Shift-wheel horizontally.
-                if state.contains(gdk::ModifierType::SHIFT_MASK) {
+                if state.contains(gdk::ModifierType::SHIFT_MASK) && !t.reports_mouse(state) {
                     scroll_steps.set(ScrollSteps::default());
                     let pixels = if controller.unit() == gdk::ScrollUnit::Surface {
                         dy

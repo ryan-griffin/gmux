@@ -1656,6 +1656,12 @@ int gmux_engine_mode(GmuxEngine *e, int mode) {
     if (ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_MODE, &m)) return 0;
     return m.value;
 }
+bool gmux_engine_mouse_shift_capture(GmuxEngine *e) {
+    // Stays false when the program has not set it.
+    bool value = false;
+    ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_MOUSE_SHIFT_CAPTURE, &value);
+    return value;
+}
 static bool read_paste(void *ud, GhosttyString mime, GhosttyWriter writer) {
     (void)mime;
     const GhosttyString *text = ud;

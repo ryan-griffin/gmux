@@ -1490,6 +1490,10 @@ impl Engine {
     pub(crate) fn alternate_scroll(&self) -> bool {
         unsafe { gmux_engine_alternate_screen(self.raw.as_ptr()) != 0 && self.mode(1007) }
     }
+    /// Whether the program asked for mouse input with Shift held (XTSHIFTESCAPE).
+    pub(crate) fn mouse_shift_capture(&self) -> bool {
+        unsafe { gmux_engine_mouse_shift_capture(self.raw.as_ptr()) }
+    }
     pub fn mode(&self, mode: i32) -> bool {
         unsafe { gmux_engine_mode(self.raw.as_ptr(), mode) != 0 }
     }
@@ -2718,11 +2722,12 @@ mod tests {
             b"\x1b_Ga=T;unfinished",
         ] {
             let mut old = Engine::new().unwrap();
-            old.write(b"\x1b]2;old title\x07\x1b]8;;https://example.com\x07primary history\x1b]8;;\x07\r\n\x1b[?1h\x1b[?1004h\x1b[?2004h\x1b[?1000h\x1b[?5;2031h\x1b[?1049halternate content\x1b[>31u\x1b[4 q\x1b[?2026h");
+            old.write(b"\x1b]2;old title\x07\x1b]8;;https://example.com\x07primary history\x1b]8;;\x07\r\n\x1b[?1h\x1b[?1004h\x1b[?2004h\x1b[?1000h\x1b[>1s\x1b[?5;2031h\x1b[?1049halternate content\x1b[>31u\x1b[4 q\x1b[?2026h");
             old.write(unfinished);
             old.snapshot().unwrap();
             let mut fresh = old.restored();
             assert!(fresh.mode(0));
+            assert!(fresh.mouse_shift_capture());
             assert!(fresh.mode(1004));
             assert!(fresh.mode(2004));
             assert!(fresh.mode(2026));
@@ -2739,6 +2744,7 @@ mod tests {
             assert_eq!(fresh.frame.cursor_blink, 0);
             fresh.prepare_shell((0, 0)).unwrap();
             assert!(!fresh.mode(0));
+            assert!(!fresh.mouse_shift_capture());
             assert!(!fresh.mode(1004));
             assert!(!fresh.mode(2026));
             assert!(fresh.mode(5));

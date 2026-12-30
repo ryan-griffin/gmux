@@ -296,6 +296,14 @@ with (artifacts / "program-status-ui.log").open("w") as log, AccessibilityFixtur
             chord(control, shift, ord("w"))
             wait_for(lambda: not listed(result) and not listed(result, client=False))
             assert_stays(lambda: listed(neighbor), .3, message="Close Pane closed the neighboring tab")
+    with scenario("Shift selects text in an exited pane whose program captured it"):
+        result = finished("Exited capture", "\x1b[?1000h\x1b[>1s" + word % color)["pane"]
+        wait_for(lambda: retained(result))
+        native.key(shift, True)
+        select_word(result, color)
+        native.key(shift, False)
+        fixture.rpc("close", client=False, pane=result)
+        wait_for(lambda: not listed(result))
     with scenario("an unrelated save keeps an exited pane that shows a result"):
         with (fixture.config / ".execution.json.lock").open("a") as lock, ThreadPoolExecutor(1) as pool:
             result = fixture.rpc("new", window=first, name="Exited during save", directory=str(fixture.path))["pane"]
