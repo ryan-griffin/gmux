@@ -206,9 +206,11 @@ A request with `window` fails if GTK is not running. Without `window`, execution
 requests go to the local daemon or the named connection.
 
 Pane targets must be explicit over TCP. Destination directories must be absolute
-or begin with `~/`, which the destination daemon expands. Local CLI commands
-resolve relative paths against the calling shell. The daemon CLI never uses a
-local shell's `GMUX_PANE` to select a remote pane.
+or begin with `~/`, which the destination daemon expands. For the local daemon,
+both CLIs resolve a relative `directory` against the caller's working directory,
+including in `rpc` requests. A client that writes to the control socket should
+send an absolute path. The daemon CLI never uses a local shell's `GMUX_PANE` to
+select a remote pane.
 
 ### Directory encoding
 

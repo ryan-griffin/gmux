@@ -262,16 +262,9 @@ fn run() -> anyhow::Result<()> {
         )?,
         Command::Status => serde_json::to_value(PublicRequest::<u64>::Status)?,
         Command::List => serde_json::to_value(PublicRequest::<u64>::List)?,
-        Command::New { name, directory } => serde_json::to_value(LayoutCommand::<u64, u64>::New {
-            name,
-            directory: if remote {
-                directory
-            } else {
-                directory
-                    .map(|path| gmux_platform::unix::paths::absolute(&path))
-                    .transpose()?
-            },
-        })?,
+        Command::New { name, directory } => {
+            serde_json::to_value(LayoutCommand::<u64, u64>::New { name, directory })?
+        }
         Command::Terminal(command) => command.request()?,
         Command::Metadata { pane } => serde_json::to_value(PaneRequest::Metadata { pane })?,
         Command::Output {
@@ -378,7 +371,17 @@ fn run() -> anyhow::Result<()> {
     let response = if stop {
         serde_json::to_value(endpoint().stop(None)?)?
     } else if LayoutCommand::<u64, u64>::supports(method) {
-        serde_json::to_value(endpoint().command_result(serde_json::from_value(request)?, None)?)?
+        let mut command = serde_json::from_value(request)?;
+        // The daemon has its own working directory, so resolve local paths here.
+        if !remote
+            && let LayoutCommand::New {
+                directory: Some(directory),
+                ..
+            } = &mut command
+        {
+            *directory = gmux_platform::unix::paths::absolute(directory)?;
+        }
+        serde_json::to_value(endpoint().command_result(command, None)?)?
     } else if remote {
         endpoint().call(request)?
     } else {

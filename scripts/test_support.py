@@ -14,6 +14,11 @@ import time
 from daemon_test_support import stop_daemon
 
 
+def in_deleted_directory(path, *command):
+    """Return a command that runs from a directory that no longer exists."""
+    return ["/bin/sh", "-c", 'mkdir "$0" && cd "$0" && rmdir "$0" && exec "$@"', str(path), *map(str, command)]
+
+
 def directory_value(path):
     raw = os.fsencode(path)
     try:
