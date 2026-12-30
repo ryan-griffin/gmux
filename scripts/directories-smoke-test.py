@@ -65,8 +65,8 @@ with (artifacts / "directories-smoke.log").open("w") as log, AppFixture() as ser
 
         def opened(command, **options):
             created = json.loads(subprocess.check_output(command, env=server.env, timeout=10, **options))
-            meta = cli("metadata", "--pane", str(created["pane"]), local=True)["meta"]
-            cli("close-tab", "--tab", str(created["tab"]), local=True)
+            meta = cli("info", "--pane", str(created["pane"]), local=True)["meta"]
+            cli("close", "--tab", str(created["tab"]), local=True)
             return meta["directory"]
 
         for command in new(Path(raw.name)):
@@ -95,7 +95,7 @@ with (artifacts / "directories-smoke.log").open("w") as log, AppFixture() as ser
         assert peer.output("STILL_HERE")["meta"]["directory"] == str(sibling)
         expected = {pane: raw_value, other: str(sibling)}
         for local in (True, False):
-            meta = cli("metadata", "--pane", str(pane), local=local)["meta"]
+            meta = cli("info", "--pane", str(pane), local=local)["meta"]
             assert meta["directory"] == raw_value and meta["title"] == sibling.name, meta
             panes = [p for tab in cli("list", local=local)["tabs"] for p in tab["panes"]]
             assert {p["id"]: p["directory"] for p in panes} == expected

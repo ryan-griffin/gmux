@@ -42,6 +42,10 @@ pub enum View {
     Scrollback,
     Links,
     Connections,
+    RemoteAccess,
+    /// One line after changing remote access.
+    RemoteAccessSaved,
+    Workspaces,
 }
 
 pub fn print_response(response: Value, view: View) -> anyhow::Result<()> {
@@ -107,6 +111,17 @@ impl View {
             }
             Self::Links => links(serde_json::from_value(response)?),
             Self::Connections => serde_json::from_value::<Connections>(response)?.render(width),
+            Self::RemoteAccess => serde_json::from_value::<Incoming>(response)?.render(),
+            Self::RemoteAccessSaved => {
+                let access = RemoteAccess::deserialize(&response["remote_access"])?;
+                if access.enabled {
+                    let address = access.listen_address;
+                    format!("Remote access is on, listening address {address}\n")
+                } else {
+                    "Remote access is off\n".into()
+                }
+            }
+            Self::Workspaces => workspaces(Vec::deserialize(&response["workspaces"])?, width),
         })
     }
 }
@@ -209,28 +224,28 @@ impl Listing {
                 rows.push(row);
             }
         }
-        let mut text = if rows.is_empty() {
-            "No tabs\n".into()
-        } else {
-            table(&headers, rows, width)
-        };
-        if workspaces {
-            let rows = self
-                .workspaces
-                .iter()
-                .map(|workspace| {
-                    vec![
-                        workspace.id.to_string(),
-                        display_text(&workspace.name),
-                        workspace.tabs.to_string(),
-                    ]
-                })
-                .collect();
-            text.push('\n');
-            text.push_str(&table(&["WORKSPACE", "NAME", "TABS"], rows, width));
+        if rows.is_empty() {
+            return "No tabs\n".into();
         }
-        text
+        table(&headers, rows, width)
     }
+}
+
+fn workspaces(workspaces: Vec<Workspace>, width: Option<usize>) -> String {
+    if workspaces.is_empty() {
+        return "No workspaces\n".into();
+    }
+    let rows = workspaces
+        .iter()
+        .map(|workspace| {
+            vec![
+                workspace.id.to_string(),
+                display_text(&workspace.name),
+                workspace.tabs.to_string(),
+            ]
+        })
+        .collect();
+    table(&["WORKSPACE", "NAME", "TABS"], rows, width)
 }
 
 /// One status, preferring what the program reports about itself.
@@ -411,10 +426,6 @@ fn links(reply: PaneLinks) -> String {
 #[derive(Deserialize)]
 struct Connections {
     local: LocalConnection,
-    running: bool,
-    remote_access: RemoteAccess,
-    remote_access_error: Option<String>,
-    bound_address: Option<String>,
     remotes: Vec<Remote>,
 }
 #[derive(Deserialize)]
@@ -423,18 +434,35 @@ struct LocalConnection {
 }
 impl Connections {
     fn render(self, width: Option<usize>) -> String {
+        let local = vec![
+            display_text(&self.local.name),
+            "This computer".into(),
+            String::new(),
+        ];
+        let remotes = self.remotes.iter().map(|remote| {
+            vec![
+                display_text(&remote.name),
+                display_text(&remote.address),
+                authentication(&remote.authentication),
+            ]
+        });
+        let rows = std::iter::once(local).chain(remotes).collect();
+        table(&["NAME", "ADDRESS", "AUTHENTICATION"], rows, width)
+    }
+}
+
+/// How this computer accepts connections.
+#[derive(Deserialize)]
+struct Incoming {
+    running: bool,
+    remote_access: RemoteAccess,
+    remote_access_error: Option<String>,
+    bound_address: Option<String>,
+}
+impl Incoming {
+    fn render(self) -> String {
         let access = &self.remote_access;
         let mut rows = vec![
-            ("This computer", display_text(&self.local.name)),
-            (
-                "Daemon",
-                if self.running {
-                    "Running"
-                } else {
-                    "Not running"
-                }
-                .into(),
-            ),
             (
                 "Remote access",
                 if access.enabled { "On" } else { "Off" }.into(),
@@ -447,33 +475,20 @@ impl Connections {
                 ),
             ),
             ("Authentication", authentication(&access.authentication)),
+            (
+                "Daemon",
+                if self.running {
+                    "Running"
+                } else {
+                    "Not running"
+                }
+                .into(),
+            ),
         ];
         if let Some(error) = &self.remote_access_error {
             rows.push(("Error", display_text(error)));
         }
-        let mut text = fields(rows);
-        text.push('\n');
-        if self.remotes.is_empty() {
-            text.push_str("No saved remote connections\n");
-        } else {
-            let rows = self
-                .remotes
-                .iter()
-                .map(|remote| {
-                    vec![
-                        display_text(&remote.name),
-                        display_text(&remote.address),
-                        authentication(&remote.authentication),
-                    ]
-                })
-                .collect();
-            text.push_str(&table(
-                &["REMOTE", "ADDRESS", "AUTHENTICATION"],
-                rows,
-                width,
-            ));
-        }
-        text
+        fields(rows)
     }
 }
 

@@ -23,7 +23,7 @@ impl DaemonAlreadyRunning {
 impl std::fmt::Display for DaemonAlreadyRunning {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(
-            "The local daemon is already running or starting. With the same GMUX_SOCKET, use gmux connection edit local to change its settings or gmux stop before restarting it.",
+            "The local daemon is already running or starting. With the same GMUX_SOCKET, use gmux remote-access to change its settings or gmux stop before restarting it.",
         )
     }
 }

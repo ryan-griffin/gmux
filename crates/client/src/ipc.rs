@@ -447,21 +447,32 @@ impl Endpoint {
             _ => anyhow::bail!("Expected a command outcome reply"),
         }
     }
-    /// Stop execution and return after this daemon has shut down.
-    pub fn stop(&self, cancellation: Option<&Cancellation>) -> anyhow::Result<StopReply> {
-        runtime::block_on(self.stop_async(cancellation))
+    /// Stop execution and return after this daemon has shut down. With `if_idle`, a
+    /// busy pane keeps it running and the reply's `ok` is false.
+    pub fn stop(
+        &self,
+        if_idle: bool,
+        cancellation: Option<&Cancellation>,
+    ) -> anyhow::Result<StopReply> {
+        runtime::block_on(self.stop_async(if_idle, cancellation))
     }
     pub async fn stop_async(
         &self,
+        if_idle: bool,
         cancellation: Option<&Cancellation>,
     ) -> anyhow::Result<StopReply> {
         match self {
             Self::Unix { .. } => {
-                crate::local::stop(self, &RequestContext::from_cancellation(cancellation)).await
+                crate::local::stop(
+                    self,
+                    if_idle,
+                    &RequestContext::from_cancellation(cancellation),
+                )
+                .await
             }
             Self::Tcp { .. } => self
                 .execute_async(
-                    &gmux_protocol::control::ExecutionRequest::Stop { if_idle: false },
+                    &gmux_protocol::control::ExecutionRequest::Stop { if_idle },
                     &RequestContext::from_cancellation(cancellation),
                 )
                 .await?
@@ -470,7 +481,7 @@ impl Endpoint {
                 Box::pin(
                     Self::resolve_async(name, *daemon)
                         .await?
-                        .stop_async(cancellation),
+                        .stop_async(if_idle, cancellation),
                 )
                 .await
             }

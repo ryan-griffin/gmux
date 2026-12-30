@@ -11,14 +11,14 @@ bytes with no line limit. Gmux sets its own larger default explicitly to retain
 useful command output. This policy is separate from idle history compression.
 
 ```sh
-gmux scrollback
-gmux scrollback --max-bytes 10000000 --max-lines 10000
-gmux --connection server scrollback --max-lines 5000
-gmux scrollback --max-bytes unlimited
-gmux scrollback --max-bytes default --max-lines default
+gmux history-limit
+gmux history-limit --max-bytes 10000000 --max-lines 10000
+gmux --connection server history-limit --max-lines 5000
+gmux history-limit --max-bytes unlimited
+gmux history-limit --max-bytes default --max-lines default
 ```
 
-Calling `scrollback` without options inspects the running policy. An omitted
+Calling `history-limit` without options inspects the running policy. An omitted
 option leaves that dimension unchanged. Each option accepts an unsigned integer,
 `default`, or `unlimited`. Byte values are bytes, with no unit suffix. Physical
 lines count wrapped rows separately.

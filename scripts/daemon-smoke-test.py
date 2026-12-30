@@ -116,12 +116,14 @@ with AppFixture(prefix="gmux-execution-", env={"GTK_A11Y": "none"}) as fixture:
             cli("send", "--pane", pane, f"cd {shlex.quote(str(temp))}", "--enter")
             wait_for(lambda: cli("list")["tabs"][0]["panes"][0]["title"] == temp.name)
             assert cli("list")["tabs"][0]["name"] == "Shared terminal"
-            cli("reset-name", "--tab", first["tab"])
+            cli("rename", "--reset", "--tab", first["tab"])
             assert cli("list")["tabs"][0]["name"] == temp.name
             cli("send", "--pane", pane, f"cd {shlex.quote(str(root))}", "--enter")
             wait_for(lambda: cli("list")["tabs"][0]["name"] == root.name)
             disposable = cli("new", "--name", "Disposable")
-            cli("close-tab", "--tab", disposable["tab"])
+            # An explicit tab replaces the pane inherited from the calling shell.
+            subprocess.run([str(cargo_binary("gmux")), "close", "--tab", str(disposable["tab"])],
+                           env=dict(env, GMUX_PANE=str(pane)), check=True, timeout=10)
             assert len(cli("list")["tabs"]) == 1
             try:
                 client_socket.accept()
@@ -141,11 +143,12 @@ with AppFixture(prefix="gmux-execution-", env={"GTK_A11Y": "none"}) as fixture:
         for arguments, expected in [
             (("list",), rf"(?s)TAB .*\n {{5,}}{extra} +(Idle|Running) .*"),
             (("status",), rf"(?s)Host .*\nProcess ID +{daemon.pid}\n.*"),
-            (("metadata", "--pane", extra), rf"(?s)Pane +{extra}\n.*"),
+            (("info", "--pane", extra), rf"(?s)Pane +{extra}\n.*"),
             (("links", "--pane", extra), r"No links\n"),
-            (("scrollback",), r"Maximum bytes +\d+\nMaximum lines +unlimited\n"),
-            (("connection", "list"), r"(?s)This computer .*\nDaemon +Running\n.*No saved remote connections\n"),
-            (("connection", "edit", "local", "--use-hostname"), r"Saved settings for this computer\n"),
+            (("history-limit",), r"Maximum bytes +\d+\nMaximum lines +unlimited\n"),
+            (("connection", "list"), r"NAME .*\n.* This computer\n"),
+            (("connection", "edit", "local", "--use-hostname"), r"Renamed this computer\n"),
+            (("remote-access",), r"(?s)Remote access +Off\n.*Daemon +Running\n"),
             (("close", "--pane", extra), r""),
         ]:
             plain = subprocess.run([str(cargo_binary("gmux")), *arguments], env=env, capture_output=True,
@@ -284,7 +287,14 @@ with AppFixture(prefix="gmux-execution-", env={"GTK_A11Y": "none"}) as fixture:
             send(hidden, f"sleep 30 & echo $! > {shlex.quote(str(running_pid))}; fg")
             wait_for(running_pid.exists)
             command_pid = running_pid.read_text().strip()
-            cli("stop")
+            refused = subprocess.run([str(cargo_binary("gmux")), "stop"], env=env, capture_output=True, text=True, timeout=10)
+            assert refused.returncode == 1 and f"Pane {hidden} is busy" in refused.stderr, refused
+            assert rpc("status")["pid"] == pid
+            # The calling pane does not count, but others still do.
+            for own, code in ((pane, 1), (hidden, 0)):
+                inside = dict(env, GMUX_PANE=str(own))
+                stopped = subprocess.run([str(cargo_binary("gmux")), "stop"], env=inside, capture_output=True, text=True, timeout=15)
+                assert stopped.returncode == code, stopped
             assert daemon.wait(timeout=8) == 0
             daemon = None
             assert app.poll() is None, "Stopping execution must leave the client open"

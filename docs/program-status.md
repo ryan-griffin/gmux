@@ -110,11 +110,11 @@ source `pane`. Absent status is `null`. The selected record's `app` includes
 ancestor inheritance.
 
 ```sh
-gmux metadata --pane 2
-gmux --connection server metadata --pane 2 --json
+gmux info --pane 2
+gmux --connection server info --pane 2 --json
 ```
 
-`metadata` lists every retained report. Its JSON reply includes `meta.program_status` and `program_status_records`, an
+`info` lists every retained report. Its JSON reply includes `meta.program_status` and `program_status_records`, an
 ID-sorted array of the complete retained reports with their original, uninherited
 `app` values. The array preserves decoded report text; consumers displaying it
 outside the terminal should disarm invisible formatting too. The normal stream,

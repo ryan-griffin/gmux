@@ -405,7 +405,7 @@ with (artifacts / "local-execution-smoke.log").open("w") as log, \
         assert local.rpc("status")["local_clients"] == 0
         assert local.rpc("_state")["daemon"] is None
         assert "error" in local.rpc("new", check=False)
-        close_remote = local.start(gtk, "close-tab", "--connection", "server", "--tab", str(remote["tab"]), stdout=log, stderr=log)
+        close_remote = local.start(gtk, "close", "--connection", "server", "--tab", str(remote["tab"]), stdout=log, stderr=log)
         assert close_remote.wait(timeout=8) == 0
         wait_for(lambda: local.rpc("list")["tabs"] == [])
         server.rpc("stop")

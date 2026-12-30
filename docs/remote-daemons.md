@@ -18,9 +18,9 @@ connection settings. To accept TCP clients, configure incoming access and choose
 authentication explicitly, before starting or while the daemon is running:
 
 ```sh
-gmux connection edit local --remote-access true --listen-address 100.64.0.10 --auth none
+gmux remote-access on --listen-address 100.64.0.10 --auth none
 # Or use the same token file contents on the server and client:
-gmux connection edit local --remote-access true --listen-address 0.0.0.0 --auth token --token-file ~/.config/gmux/token
+gmux remote-access on --listen-address 0.0.0.0 --auth token --token-file ~/.config/gmux/token
 ```
 
 Listener and destination addresses use TCP port `7331` when no port is specified.
@@ -56,7 +56,7 @@ A background daemon writes errors to `daemon.log` in the Gmux configuration
 directory. Both forms exit with status 3 if another daemon already owns the
 socket or state directory. Other startup failures also return a nonzero status.
 `serve` accepts no listener or authentication overrides. Use
-`gmux connection edit local` to change incoming access settings. These edits
+`gmux remote-access` to change incoming access settings. These edits
 persist and apply immediately to a running daemon. Use the daemon's
 `GMUX_SOCKET` for edits while it owns the state directory.
 GTK starts or attaches to a daemon when local execution is requested. Detached
@@ -90,7 +90,8 @@ Names default to the server's hostname. Adding a destination authenticates it an
 pins its persistent daemon identity. Address and credential edits must reach the
 same identity. Renaming or removing a destination works while it is offline.
 Removing it leaves its execution running. To stop that daemon and its processes,
-use `gmux --connection server stop`.
+use `gmux --connection server stop`. `stop` fails if any pane is busy, except the
+local pane it runs in. Add `--force` to interrupt running programs.
 
 Use `gmux connection edit NAME --name NEW_NAME` to rename a connection. The same
 command accepts `--address`, `--auth`, and `--token-file` for remote settings.
@@ -162,6 +163,7 @@ for each:
 ```sh
 gmux-gtk workspace add --name Project --connection-directory 'server=/srv/project'
 gmux-gtk --connection server new --workspace 1
+gmux-gtk workspace list
 gmux-gtk workspace edit 1 --name Build --connection-directory 'server=/srv/build'
 gmux-gtk workspace remove 1
 ```
@@ -182,10 +184,10 @@ the daemon saves incoming access settings in `remote-access.json`.
 See [saved state](terminal-sessions.md#persistence-and-recovery) for terminal
 history and GTK settings.
 
-`gmux connection list` includes this computer, saved remotes, local daemon status,
-and remote access settings, even when no daemon is running. With `--json`, `remote_access` holds
-the saved configuration; `running` reports the local daemon's current state and
-`bound_address` reports its active TCP listener, or null. Rename the local entry
+`gmux connection list` shows this computer and saved remotes, and `gmux remote-access`
+shows incoming access settings, even when no daemon is running. With `--json`,
+`remote_access` holds the saved configuration; `running` reports the local daemon's
+current state and `bound_address` reports its active TCP listener, or null. Rename the local entry
 or restore its hostname with:
 
 ```sh
@@ -193,21 +195,22 @@ gmux connection edit local --name desktop
 gmux connection edit local --use-hostname
 ```
 
-Edit the local connection to configure incoming access:
+Show or change incoming access:
 
 ```sh
-gmux connection list
-gmux connection edit local --remote-access true --listen-address 100.64.0.10 --auth none
-gmux connection edit local --remote-access false
+gmux remote-access
+gmux remote-access on --listen-address 100.64.0.10 --auth none
+gmux remote-access off
 ```
 
-Enabling remote access requires an explicit `--auth`. Unspecified settings keep
+Options without `on` or `off` change only those settings. Turning access on requires
+an explicit `--auth`. Unspecified settings keep
 their saved values, including changes another client makes at the same time.
 The GTK editor instead [asks for a review](ui.md#dialogs-and-accessibility) if the
 settings changed elsewhere before it turns on remote access.
 Use `--listen-address` for the local listener and `--address` for a saved remote
-destination. Authentication applies to incoming clients when editing
-local, and to the destination daemon when editing a remote connection.
+destination. Authentication applies to incoming clients in `remote-access`, and to
+the destination daemon in `connection edit`.
 Changing a remote's address or authentication first checks the new settings with
 its daemon. If either value is changed elsewhere during that check, the edit is
 rejected and can be tried again.
@@ -220,7 +223,7 @@ existing TCP clients without stopping terminals. Address edits can keep the same
 port when switching between loopback and wildcard interfaces. Failed edits preserve
 the saved settings and restore the previous listener and its connected clients.
 `gmux serve` always reads these saved settings. If the TCP listener
-cannot start, local execution remains available and `gmux connection list` reports
+cannot start, local execution remains available and `gmux remote-access` reports
 the error so the settings can be corrected.
 
 Authenticated streams use the daemon's frontend readiness loop directly. Unix

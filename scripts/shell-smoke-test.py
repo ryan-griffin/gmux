@@ -163,7 +163,7 @@ def shell_fixture(shell, array=False, no_history=False, relative_resources=False
                 expect_exit(1)
                 assert f.rpc("command-output", pane=pane)["text"] == "REAL_SHELL_OK"
                 own_output = f.path / "own-output"
-                f.rpc("send", pane=pane, text=f"gmux command-output > {q(str(own_output))}", enter=True)
+                f.rpc("send", pane=pane, text=f"gmux output > {q(str(own_output))}", enter=True)
                 wait_for(lambda: own_output.exists() and own_output.read_text() == "REAL_SHELL_OK\n")
                 expect_exit(0)
             with scenario(f"{shell} repeated sourcing preserves prompt hooks and environment"):
@@ -240,7 +240,7 @@ def shell_fixture(shell, array=False, no_history=False, relative_resources=False
                 state = client.until(lambda h: h.get("meta", {}).get("id") == pane)["meta"]
                 assert state["command"]["phase"] == "input", state
                 # CLI reads the same metadata and plain command output contract.
-                result = subprocess.check_output([str(binary), "--json", "metadata", "--pane", str(pane)], env=f.env)
+                result = subprocess.check_output([str(binary), "--json", "info", "--pane", str(pane)], env=f.env)
                 assert json.loads(result)["meta"]["command"]["phase"] == "input"
                 f.rpc("send", pane=pane, text="false", enter=True)
                 expect_exit(1)
@@ -466,7 +466,7 @@ def prompt_text_is_not_output(shell, name, startup, eol_mark=""):
             wait_for(lambda: state()["phase"] == "input")
 
             def output():
-                result = subprocess.run([str(binary), "command-output", "--pane", str(pane)],
+                result = subprocess.run([str(binary), "output", "--pane", str(pane)],
                                         env=f.env, capture_output=True, text=True)
                 return result.stdout.removesuffix("\n") if result.returncode == 0 else None
 
@@ -580,11 +580,11 @@ with AppFixture(prefix="gmux-semantic-") as f:
             second.send("select-output", point=None, copy="text-html", serial=1)
             h = second.until(lambda h: h.get("event_type") == "clipboard")
             assert check_html(h["content"], "result7").links == [("https://example.test/7", "result7")]
-            rich = json.loads(subprocess.check_output([str(binary), "command-output", "--pane", str(pane), "--html", "--json"], env=f.env, text=True))
+            rich = json.loads(subprocess.check_output([str(binary), "output", "--pane", str(pane), "--html", "--json"], env=f.env, text=True))
             assert check_html(rich, "result7").links == [("https://example.test/7", "result7")]
-            result = subprocess.check_output([str(binary), "command-output", "--pane", str(pane)], env=f.env, text=True)
+            result = subprocess.check_output([str(binary), "output", "--pane", str(pane)], env=f.env, text=True)
             assert result.rstrip("\n") == "result7", repr(result)
-            ansi = subprocess.check_output([str(binary), "command-output", "--pane", str(pane), "--ansi"],
+            ansi = subprocess.check_output([str(binary), "output", "--pane", str(pane), "--ansi"],
                                            env=f.env, text=True)
             assert ansi == "\x1b[0mresult7\x1b[0m\n", repr(ansi)
         with scenario("captured output rejects reused cells without affecting another client"):

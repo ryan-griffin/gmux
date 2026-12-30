@@ -26,7 +26,7 @@ artifacts.mkdir(exist_ok=True)
 
 
 def start(fixture, log, address="127.0.0.1:0"):
-    command(fixture, "connection", "edit", "local", "--remote-access", "true", "--listen-address", address, "--auth", "none")
+    command(fixture, "remote-access", "on", "--listen-address", address, "--auth", "none")
     process = fixture.start(daemon, "serve", stdout=log, stderr=log)
     wait_for(lambda: fixture.rpc("status")["pid"] == process.pid)
     return process
@@ -39,7 +39,7 @@ def type_line(native, text):
 
 
 def command(fixture, *args, check=True, cwd=None, env=None):
-    binary = daemon if args[0] == "connection" else cli
+    binary = daemon if args[0] in ("connection", "remote-access") else cli
     output = ["--json"] if check else []
     result = subprocess.run([str(binary), *output, *map(str, args)], env=env or fixture.env, cwd=cwd,
                             text=True, capture_output=True, timeout=10)
@@ -91,11 +91,11 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
     # Tab management also works directly when no GUI is open.
     command(receiver, "rename", "--tab", original["tab"], "Before GUI", "--connection", "server")
     assert server.rpc("list")["tabs"][0]["name"] == "Before GUI"
-    command(receiver, "reset-name", "--tab", original["tab"], "--connection", "server")
+    command(receiver, "rename", "--reset", "--tab", original["tab"], "--connection", "server")
     assert not server.rpc("_state")["execution"]["tabs"][0]["custom_name"]
     command(receiver, "rename", "--tab", original["tab"], "Server", "--connection", "server")
     temporary = command(receiver, "new", "--connection", "server")
-    command(receiver, "close-tab", "--tab", temporary["tab"], "--connection", "server")
+    command(receiver, "close", "--tab", temporary["tab"], "--connection", "server")
     assert [tab["id"] for tab in server.rpc("list")["tabs"]] == [original["tab"]]
     with scenario("GTK CLI RPC preserves JSON and reports JSON target fields without a running app"):
         request = json.dumps(dict(method="read", pane=original["pane"]))
@@ -163,7 +163,7 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
         assert "absolute" in command(receiver, "new", "--directory", relative, check=False)
     created = command(receiver, "new", "--directory", "~/project")
     assert next(tab for tab in server.rpc("list")["tabs"] if tab["id"] == created["tab"])["panes"][0]["directory"] == str(server.home / "project")
-    command(receiver, "close-tab", "--connection", "server", "--tab", created["tab"])
+    command(receiver, "close", "--connection", "server", "--tab", created["tab"])
     wait_for(lambda: len(receiver.rpc("list")["tabs"]) == 2)
     with scenario("launch options select existing and new windows without a local daemon"):
         first = receiver.rpc("windows")["windows"][0]["id"]
@@ -172,7 +172,7 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
         assert receiver.rpc("list", window=first)["daemon"] == second["daemon"]
         created = command(receiver, "new")
         assert created["daemon"] == second["daemon"]
-        command(receiver, "close-tab", "--connection", "other", "--tab", created["tab"])
+        command(receiver, "close", "--connection", "other", "--tab", created["tab"])
         launcher = receiver.start(standalone, "--new-window", stdout=log, stderr=log)
         assert launcher.wait(timeout=8) == 0
         inherited = next(w["id"] for w in receiver.rpc("windows")["windows"] if w["id"] != first)
@@ -206,7 +206,7 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
             # The server lists the tab before this client hears about it.
             wait_for(lambda: any(t["connection"] == "server" and t["id"] == created["id"]
                                  for t in receiver.rpc("list")["tabs"]))
-            command(receiver, "close-tab", "--connection", "server", "--tab", created["id"])
+            command(receiver, "close", "--connection", "server", "--tab", created["id"])
             receiver.rpc("detach", window=another)
             wait_for(lambda: len(receiver.rpc("windows")["windows"]) == 1)
         # A failed activation is reported to its caller. The app's exit status is checked when it closes.
@@ -297,10 +297,10 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
     assert receiver.rpc("list")["workspaces"][0]["directories"] == definition["directories"]
     created=next(t for t in server.rpc("list")["tabs"] if t["id"]!=original["tab"])
     assert created["panes"][0]["directory"]==str(server.home/"project")
-    command(receiver,"close-tab","--connection","renamed","--tab",created["id"])
+    command(receiver,"close","--connection","renamed","--tab",created["id"])
     wait_for(lambda:len(receiver.rpc("list")["tabs"])==2)
     with scenario("removing an offline connection frees pending directory launch slots"):
-        command(server, "connection", "edit", "local", "--remote-access", "false")
+        command(server, "remote-access", "off")
         wait_for(lambda: any(t["connection"] == "renamed" and not t["connected"]
                              for t in receiver.rpc("list")["tabs"]))
         ui_socket = receiver.env["GMUX_SOCKET"] + ".ui"
@@ -438,7 +438,7 @@ with scenario("queued directory launches open in the workspace they were request
         return receiver.rpc("list")
 
     def set_remote_access(enabled):
-        command(server, "connection", "edit", "local", "--remote-access", str(enabled).lower(),
+        command(server, "remote-access", "on" if enabled else "off",
                 "--listen-address", address, "--auth", "none")
 
     def connected():
@@ -548,7 +548,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
     def close_opened(tab):
         """Close a local tab and return the directory it opened in."""
         opened = next(t for t in a.rpc("list", client=False)["tabs"] if t["id"] == tab)
-        command(a, "close-tab", "--connection", "local", "--tab", tab)
+        command(a, "close", "--connection", "local", "--tab", tab)
         return opened["panes"][0]["directory"]
 
     def check_caller_directories():
@@ -670,7 +670,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         a.rpc("focus", connection="local", pane=created_local["pane"])
         a.rpc("action", name="split-down")
         assert len(tab(identities[0], created_local["tab"])["panes"]) == 2
-        command(a, "close-tab", "--connection", "local", "--tab", created_local["tab"])
+        command(a, "close", "--connection", "local", "--tab", created_local["tab"])
         inherited = dict(a.env, GMUX_PANE=str(own[0]["pane"]), GMUX_TAB=str(own[0]["tab"]))
         split = command(a, "split", env=inherited)
         assert split["daemon"] == identities[0]
@@ -756,7 +756,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
             for other in range(3):
                 if other != index:
                     assert tab(identities[other], own[other]["tab"])["name"] == original_names[other]
-            reset = command(a, "reset-name", "--tab", target, "--connection", connection)
+            reset = command(a, "rename", "--reset", "--tab", target, "--connection", connection)
             assert reset["daemon"] == identities[index], reset
             assert not fixture.rpc("_state", client=False)["execution"]["tabs"][0]["custom_name"]
             wait_for(lambda: tab(identities[index], target)["name"] != "CLI renamed")
@@ -764,7 +764,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
             wait_for(lambda: tab(identities[index], target)["name"] == original_names[index])
             temporary = command(a, "new", "--connection", connection)
             command(a, "split", "--pane", temporary["pane"], "--connection", connection)
-            closed = command(a, "close-tab", "--tab", temporary["tab"], "--connection", connection)
+            closed = command(a, "close", "--tab", temporary["tab"], "--connection", connection)
             assert closed["daemon"] == identities[index], closed
             wait_for(lambda: len(view()["tabs"]) == 3)
             assert [item["id"] for item in fixture.rpc("list", client=False)["tabs"]] == [target]
@@ -826,7 +826,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
             assert not pending.done(), "The command replied before its save completed"
             fcntl.flock(lock, fcntl.LOCK_UN)
             created = pending.result(timeout=5)["tab"]
-        command(a, "close-tab", "--tab", created, "--connection", "server")
+        command(a, "close", "--tab", created, "--connection", "server")
         wait_for(lambda: len(view()["tabs"]) == 3)
         a.rpc("workspace-remove", workspace=workspace)
 
