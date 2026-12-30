@@ -387,6 +387,53 @@ with AppFixture(env={"DISPLAY": "", "WAYLAND_DISPLAY": ""}) as fixture, AppFixtu
         launch(fixture)
         pane = fixture.rpc("list")["tabs"][0]["panes"][0]["id"]
 
+    with scenario("remote access with expected settings never starts with ones saved since"):
+        token = str(fixture.path / "token")
+        seen = dict(enabled=False, listen_address="127.0.0.1:0", authentication=dict(mode="token", file=token))
+        def edit(name="unsaved", **changes):
+            return subprocess.run([str(binary), "rpc", json.dumps(dict(
+                method="connection-edit", connection="local", name=name, remote_access=changes))],
+                env=fixture.env, capture_output=True, text=True, timeout=12)
+        def saved():
+            return json.loads((fixture.config / "remote-access.json").read_text())
+        for running in (True, False):
+            if not running:
+                stop_daemon(fixture.env["GMUX_SOCKET"])
+            incoming(fixture, "--remote-access", "false", "--listen-address", "127.0.0.1:0", "--auth", "token", "--token-file", token)
+            if running:
+                # The other edit is accepted first but not saved yet when this one arrives.
+                with ThreadPoolExecutor() as pool, (fixture.config / ".remote-access.json.lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    other = pool.submit(incoming, fixture, "--auth", "none")
+                    time.sleep(.3)
+                    stale = pool.submit(edit, enabled=True, expected=seen)
+                    time.sleep(.3)
+                    assert not other.done() and not stale.done()
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    other.result()
+                    result = stale.result()
+            else:
+                incoming(fixture, "--auth", "none")
+                result = edit(enabled=True, expected=seen)
+            changed = dict(seen, authentication=dict(mode="none"))
+            for changes in (None, dict(enabled=True, listen_address="127.0.0.2:0", expected=seen)):
+                result = result if changes is None else edit(**changes)
+                assert result.returncode and "were changed elsewhere" in result.stderr, result
+                assert "no authentication" in result.stderr and "a" * 64 not in result.stderr
+                assert saved() == changed
+                if running:
+                    assert fixture.rpc("status")["bound_address"] is None
+            listing = subprocess.run([str(binary), "connection", "list"], env=fixture.env,
+                                     capture_output=True, text=True, timeout=12, check=True)
+            assert json.loads(listing.stdout)["local"]["name"] != "unsaved"
+            # Nothing can connect while access stays off, and matching settings turn it on.
+            for changes in (dict(listen_address="127.0.0.2:0", expected=seen), dict(enabled=True, expected=dict(changed, listen_address="127.0.0.2:0"))):
+                result = edit(name=None, **changes)
+                assert result.returncode == 0, result.stderr
+            assert saved() == dict(enabled=True, listen_address="127.0.0.2:0", authentication=dict(mode="none"))
+        launch(fixture)
+        assert fixture.rpc("status")["bound_address"].startswith("127.0.0.2:")
+
     with scenario("live listener edits switch between loopback and wildcard addresses on the same port"):
         # A port chosen for loopback alone may be in use on another local address.
         incoming(fixture, "--remote-access", "true", "--listen-address", "0.0.0.0:0", "--auth", "none")

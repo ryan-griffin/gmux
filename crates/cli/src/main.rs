@@ -332,8 +332,9 @@ fn run() -> anyhow::Result<()> {
                         enabled: remote_access,
                         listen_address,
                         authentication,
+                        expected: None,
                     };
-                    if changes != Default::default() {
+                    if !changes.is_empty() {
                         request["remote_access"] = serde_json::to_value(changes)?;
                     }
                 } else {

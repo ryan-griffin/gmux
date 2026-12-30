@@ -628,6 +628,10 @@ fn set_remote_access(
         json!({"method":"remote-access-set","remote_access":changes}),
         cancellation,
     )? {
+        if let Some(current) = reply.get_mut("conflict") {
+            let current = serde_json::from_value(current.take())?;
+            return Err(gmux_protocol::network::RemoteAccessConflict { current }.into());
+        }
         return Ok(reply["remote_access"].take());
     }
     storage::with_state_lock("remote-access.json", |path| {
@@ -641,12 +645,14 @@ fn set_remote_access(
         } else {
             path.to_owned()
         };
-        let mut config: gmux_protocol::network::RemoteAccess = storage::load_at(&path)?;
-        changes.apply(&mut config);
-        if config.enabled {
-            gmux_platform::unix::network::token(&config.authentication)?;
+        let check_only = changes.is_empty();
+        let config = changes.merge(&storage::load_at(&path)?)?;
+        if !check_only {
+            if config.enabled {
+                gmux_platform::unix::network::token(&config.authentication)?;
+            }
+            storage::save_locked_at(&path, &config)?;
         }
-        storage::save_locked_at(&path, &config)?;
         Ok(serde_json::to_value(config)?)
     })
 }

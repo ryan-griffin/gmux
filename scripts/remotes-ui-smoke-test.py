@@ -799,6 +799,46 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         assert (listing["local"]["name"], listing["remote_access"]) == (hostname, before)
         close_dialog("Connections")
 
+    with scenario("turning on remote access reviews settings that changed since the editor opened"):
+        before = local.rpc("connection-list")["remote_access"]
+        def set_access(**changes):
+            local.rpc("connection-edit", connection="local", remote_access=changes)
+        def refused(message):
+            click("Save", "button")
+            wait_accessible(lambda: shown_error("were changed elsewhere") and shown_error(message))
+            assert not any(token.read_text().strip() in obj.get_name() for obj in objects())
+            assert not local.rpc("connection-list")["remote_access"]["enabled"]
+            assert local.rpc("status")["bound_address"] is None
+        set_access(enabled=False, listen_address="127.0.0.1:0", authentication=dict(mode="token", file=str(token)))
+        open_manager()
+        click(hostname, "list item")
+        widget("Token File", "text")
+        click("Allow Remote Connections", "switch")
+        set_access(authentication=dict(mode="none"))
+        refused("no authentication")
+        wait_accessible(lambda: not find("Token File", "text"))
+        screenshot("remote-access-conflict.png")
+        # An edited address stays in the form, and the untouched authentication still conflicts.
+        fill("Listening Address", "127.0.0.2:0")
+        set_access(authentication=dict(mode="token", file=str(token)))
+        refused(str(token))
+        assert Atspi.Text.get_text(widget("Token File", "text").get_text_iface(), 0, -1) == str(token)
+        assert Atspi.Text.get_text(widget("Listening Address", "text").get_text_iface(), 0, -1) == "127.0.0.2:0"
+        click("Save", "button")
+        wait_accessible(lambda: not find("Local Connection", "dialog"))
+        assert local.rpc("connection-list")["remote_access"] == dict(
+            enabled=True, listen_address="127.0.0.2:0", authentication=dict(mode="token", file=str(token)))
+        # Turning access off still merges with newer settings.
+        click(hostname, "list item")
+        click("Allow Remote Connections", "switch")
+        set_access(listen_address="127.0.0.1:0")
+        click("Save", "button")
+        wait_accessible(lambda: not find("Local Connection", "dialog"))
+        assert local.rpc("connection-list")["remote_access"] == dict(
+            enabled=False, listen_address="127.0.0.1:0", authentication=dict(mode="token", file=str(token)))
+        set_access(**before)
+        close_dialog("Connections")
+
     with scenario("token settings are prefilled and edited credentials are checked before saving"):
         open_manager()
         click("secured", "list item")

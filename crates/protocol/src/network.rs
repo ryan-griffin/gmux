@@ -52,7 +52,7 @@ fn deserialize_listen_address_change<'de, D: serde::Deserializer<'de>>(
     deserialize_listen_address(deserializer).map(Some)
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Authentication {
     None,
@@ -61,7 +61,7 @@ pub enum Authentication {
         file: PathBuf,
     },
 }
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteAccess {
     pub enabled: bool,
@@ -91,8 +91,52 @@ pub struct RemoteAccessChanges {
     pub listen_address: Option<SocketAddr>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authentication: Option<Authentication>,
+    /// The settings these changes were based on. When set, a result that allows
+    /// connections is refused if it would include values its author has not seen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected: Option<RemoteAccess>,
 }
+/// Remote access would have been on with settings that differ from the expected ones.
+#[derive(Clone, Debug)]
+pub struct RemoteAccessConflict {
+    pub current: RemoteAccess,
+}
+impl std::fmt::Display for RemoteAccessConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let current = &self.current;
+        write!(
+            f,
+            "Remote access settings were changed elsewhere, so nothing was saved. Remote access is now {}, with listening address {} and ",
+            if current.enabled { "on" } else { "off" },
+            current.listen_address
+        )?;
+        match &current.authentication {
+            Authentication::None => f.write_str("no authentication"),
+            Authentication::Token { file } => write!(f, "token file {}", file.display()),
+        }
+    }
+}
+impl std::error::Error for RemoteAccessConflict {}
 impl RemoteAccessChanges {
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none() && self.listen_address.is_none() && self.authentication.is_none()
+    }
+    /// Combine the changes with the settings saved now. Call this where saves are serialized.
+    pub fn merge(self, current: &RemoteAccess) -> Result<RemoteAccess, RemoteAccessConflict> {
+        if let Some(expected) = &self.expected
+            && self.enabled.unwrap_or(current.enabled)
+            && (!self.enabled.unwrap_or(expected.enabled)
+                || current.listen_address != expected.listen_address
+                || current.authentication != expected.authentication)
+        {
+            return Err(RemoteAccessConflict {
+                current: current.clone(),
+            });
+        }
+        let mut config = current.clone();
+        self.apply(&mut config);
+        Ok(config)
+    }
     pub fn apply(self, config: &mut RemoteAccess) {
         if let Some(enabled) = self.enabled {
             config.enabled = enabled;

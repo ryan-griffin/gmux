@@ -256,7 +256,17 @@ the local control socket. The `remote_access` object contains `enabled`,
 `listen_address`, and `authentication`. `remote-access-set` accepts any subset of
 these fields. The daemon merges them with its current settings, checks the merged
 result, and returns it as `remote_access`; omitted fields keep their values. If
-two clients set the same field, the last one applies. A listener that cannot bind
+two clients set the same field, the last one applies.
+
+A client that shows these settings before turning on access can add `expected`
+to `remote_access`, holding the complete settings it showed. If the merged result
+would enable access, but access was turned on elsewhere or the saved address or
+authentication differs from `expected`, nothing is saved. The daemon's reply then
+holds the saved settings in `conflict` instead of `remote_access`. `connection-edit`
+and the client library report an error describing them. A request with only
+`expected` makes this check without changing anything.
+
+A listener that cannot bind
 fails the request and leaves the settings and current listener unchanged. These
 are saved settings that can be edited while the daemon is running or stopped.
 `bound_address` reports the actual listener address, or null when no listener is running;
