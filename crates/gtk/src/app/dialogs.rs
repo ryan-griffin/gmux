@@ -73,20 +73,27 @@ pub(super) fn present(
 }
 
 /// Present a dialog as [`present`] does, for a user who has already typed `held`. Calls
-/// `typed` for each key kept for the dialog.
+/// `typed` for each key kept for the dialog, or without one for composed text.
 fn present_with(
     dialog: &impl IsA<adw::Dialog>,
     parent: &impl IsA<gtk::Widget>,
     focus: &impl IsA<gtk::Widget>,
     held: &[HeldKey],
-    typed: impl Fn(gdk::Key) + 'static,
+    typed: impl Fn(Option<gdk::Key>) + 'static,
 ) {
     let dialog = dialog.as_ref();
     let is_button = focus.is::<gtk::Button>();
     let mut input = EarlyInput::default();
     let mut dismissed = false;
-    for (key, shift) in held.iter().filter_map(HeldKey::plain) {
-        typed(key);
+    for key in held {
+        if key.is_composed() {
+            typed(None);
+            continue;
+        }
+        let Some((key, shift)) = key.plain() else {
+            continue;
+        };
+        typed(Some(key));
         if key == gdk::Key::Escape && !shift && !input.ended {
             dismissed = true;
             input.ended = true;
@@ -107,7 +114,7 @@ fn present_with(
         ) {
             return glib::Propagation::Proceed;
         }
-        typed(key);
+        typed(Some(key));
         let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
         if key == gdk::Key::Escape && !shift {
             if let Some(dialog) = opening.upgrade() {
@@ -292,17 +299,9 @@ impl Ui {
             let weak = Rc::downgrade(self);
             let typed = move |key| {
                 if let Some(ui) = weak.upgrade() {
-                    ui.typed_in_confirmation(key);
+                    ui.typed_in_alert(key);
                 }
             };
-            let keys = gtk::EventControllerKey::new();
-            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-            let received = typed.clone();
-            keys.connect_key_pressed(move |_, key, _, _| {
-                received(key);
-                glib::Propagation::Proceed
-            });
-            dialog.add_controller(keys);
             let cancel = dialog.default_widget().unwrap();
             return present_with(
                 &dialog,

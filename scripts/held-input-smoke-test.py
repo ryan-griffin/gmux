@@ -250,11 +250,28 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-held-", env={"GT
             shortcut(RIGHT)
             wait_for(lambda: not focused(main.pane))
 
+        def serve_clipboard():
+            for _ in range(50):
+                GLib.MainContext.default().iteration(False)
+                time.sleep(.01)
+
+        def open_alert():
+            """Paste lines that ask for confirmation once their text arrives."""
+            native.set_clipboard_text("one\ntwo\n")
+            shortcut("v")
+            shortcut("t")
+
+        def answer_alert():
+            serve_clipboard()
+            type_text("x ")  # Space activates Cancel
+            wait_for(lambda: focused(main.pane))
+
         background, closing = new_tab("Background"), split(main.pane)
         for name, origin, start, disturb, delay in (
                 ("return", main.pane, lambda: close_in_background(background), leave_and_return, delayed_saves),
                 ("neighbor", closing, lambda: shortcut("w"), lambda: shortcut(RIGHT), delayed_saves),
                 ("paste", main.pane, lambda: shortcut("t"), lambda: shortcut("v"), delayed_saves),
+                ("alert", main.pane, open_alert, answer_alert, delayed_saves),
                 ("again", main.pane, lambda: shortcut("t"), lambda: shortcut("t"), delayed_saves),
                 ("split", main.pane, lambda: shortcut("d"), enter_split, delayed_reply)):
             select(origin)

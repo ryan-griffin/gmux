@@ -35,8 +35,10 @@ pub(super) struct HeldInput {
     closing: bool,
     /// The last key of a line that is being discarded.
     discarding: Option<Instant>,
-    /// A confirmation received the start of that line, and the user was not told.
+    /// An alert received the start of that line, and the user was not told.
     unreported: bool,
+    /// Composes text while the window has no terminal to do so.
+    im: Option<gtk::IMMulticontext>,
 }
 impl HeldInput {
     fn next_id(&mut self) -> u64 {
@@ -139,8 +141,9 @@ impl Ui {
         }
         taken
     }
-    /// Discard a paste that must not reach the focus now, along with its whole line.
-    pub(super) fn discard_paste(&self, pane: Option<PaneRef>) -> bool {
+    /// Discard input that cannot be held, such as a paste, along with its whole line.
+    /// Returns false if it may reach the focus.
+    pub(super) fn discard_input(&self, pane: Option<PaneRef>) -> bool {
         if self.passes_input() {
             return false;
         }
@@ -194,6 +197,7 @@ impl Ui {
     pub(super) fn finish_action(self: &Rc<Self>, id: u64, outcome: Option<Option<PaneRef>>) {
         let active = self.active_pane();
         let shown = active.as_ref().map(|pane| pane.id);
+        let composing = !matches!(outcome, Some(None)) && self.end_composing();
         let mut held = self.held.borrow_mut();
         let Some(index) = held.actions.iter().position(|action| action.id == id) else {
             return;
@@ -202,7 +206,7 @@ impl Ui {
         if held.keys.is_empty() {
             return;
         }
-        let mut known = outcome.is_some() && held.focus == self.focus_serial();
+        let mut known = !composing && outcome.is_some() && held.focus == self.focus_serial();
         if let Some(Some(created)) = outcome
             && action.focus == held.focus
         {
@@ -225,6 +229,16 @@ impl Ui {
             self.report_discarded();
         }
     }
+    /// Stop composing text without a terminal. Returns whether that lost any.
+    fn end_composing(&self) -> bool {
+        let im = self.held.borrow().im.clone();
+        im.is_some_and(|im| {
+            let composing = !im.preedit_string().0.is_empty();
+            im.focus_out();
+            im.reset();
+            composing
+        })
+    }
     /// Take the keys that a close action's confirmation receives. The action stays pending.
     pub(super) fn take_held(&self, id: u64) -> Vec<HeldKey> {
         let focus = self.focus_serial();
@@ -237,19 +251,38 @@ impl Ui {
             Vec::new()
         }
     }
-    /// Text typed in a confirmation does nothing there, so the rest of its line, typed after
-    /// the confirmation closes, must not run either.
-    pub(super) fn typed_in_confirmation(&self, key: gdk::Key) {
+    /// An alert took the focus, which does not count as moving. Keys that it was not given
+    /// have no clear place any more.
+    pub(super) fn alert_opened(self: &Rc<Self>, alert: &adw::Dialog) {
+        let discarded = self.held.borrow_mut().discard();
+        if discarded {
+            self.report_discarded();
+        }
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if let Some(ui) = weak.upgrade() {
+                ui.typed_in_alert(Some(key));
+            }
+            glib::Propagation::Proceed
+        });
+        alert.add_controller(keys);
+    }
+    /// Text typed in an alert does nothing there, so the rest of its line, typed after the
+    /// alert closes, must not run either.
+    pub(super) fn typed_in_alert(&self, key: Option<gdk::Key>) {
         let mut held = self.held.borrow_mut();
+        // A lone Space answers the alert. Composed text has no key.
+        let text = key.is_none_or(|key| {
+            (key.to_unicode()).is_some_and(|character| !character.is_control() && character != ' ')
+        });
         if matches!(
             key,
-            gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::Escape
+            Some(gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::Escape)
         ) {
             held.discarding = None;
-        } else if held.continues_discarded(false)
-            // A lone Space answers the confirmation.
-            || key.to_unicode().is_some_and(|c| !c.is_control() && c != ' ')
-        {
+        } else if held.continues_discarded(false) || text && !held.actions.is_empty() {
             held.discarding = Some(Instant::now());
             held.unreported = true;
         }
@@ -267,6 +300,19 @@ impl Ui {
         destination: Option<model::DaemonId>,
     ) {
         let id = self.begin_action(None).unwrap();
+        // Leave a search field at once, since only terminals and an empty window compose and
+        // hold text for the new pane.
+        let previous = self.focus_widget();
+        if self.window.visible_dialog().is_none() {
+            let _presenting = self.presenting();
+            if let Some(pane) = self.active_pane() {
+                pane.area.grab_focus();
+            } else {
+                gtk::prelude::GtkWindowExt::set_focus(&self.window, gtk::Widget::NONE);
+                let im = self.held.borrow().im.clone();
+                im.inspect(|im| im.focus_in());
+            }
+        }
         self.command_requested(command, destination, None, None, move |ui, result| {
             let created = match result {
                 Ok(result) => match result.output {
@@ -278,7 +324,13 @@ impl Ui {
                     None
                 }
             };
+            let waiting = ui.awaits_pane();
             ui.finish_action(id, created.map(Some));
+            let unmoved = waiting && !ui.awaits_pane();
+            if created.is_none() && unmoved && ui.window.visible_dialog().is_none() {
+                let _presenting = ui.presenting();
+                ui.restore_focus(previous);
+            }
         });
         // Creating a pane counts as moving, so that a later one takes the focus instead.
         let focus = self.focus_serial();
@@ -287,14 +339,23 @@ impl Ui {
         }
     }
 
-    /// Hold keys that would reach other widgets, such as a search field, while a new pane is
-    /// about to take the focus. Terminals hold their own, after input methods.
+    /// Hold keys typed in a window without a terminal, which would otherwise reach a button
+    /// there. Terminals hold their own.
     pub(super) fn hold_window_keys(self: &Rc<Self>) {
+        let im = gtk::IMMulticontext::new();
+        im.set_client_widget(Some(&self.window));
+        let weak = Rc::downgrade(self);
+        im.connect_commit(move |_, text| {
+            if let Some(ui) = weak.upgrade() {
+                ui.hold_key(None, &|| HeldKey::from_text(text));
+            }
+        });
+        self.held.borrow_mut().im = Some(im.clone());
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
         let hold = move |keys: &gtk::EventControllerKey, key| {
-            let Some(ui) = weak.upgrade() else {
+            let Some(ui) = weak.upgrade().filter(|ui| !ui.passes_input()) else {
                 return false;
             };
             if ui.focus_widget().is_some_and(|focus| {
@@ -304,8 +365,12 @@ impl Ui {
             }) {
                 return false;
             }
-            let key = ui.keyboard.borrow().held_key(keys, key);
-            key.is_some_and(|key| ui.hold_key(None, &|| key.clone()))
+            let Some(key) = ui.keyboard.borrow().held_key(keys, key) else {
+                return false;
+            };
+            let composes = key.plain().is_some() && ui.awaits_pane();
+            composes && (keys.current_event()).is_some_and(|event| im.filter_keypress(&event))
+                || ui.hold_key(None, &|| key.clone())
         };
         let pressed = hold.clone();
         keys.connect_key_pressed(move |keys, key, _, _| pressed(keys, key).into());

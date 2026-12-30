@@ -46,7 +46,7 @@ impl Ui {
                 hold: Rc::new(move |pane, key| {
                     holds.upgrade().is_some_and(|ui| match key {
                         Some(key) => ui.hold_key(Some(pane), key),
-                        None => ui.discard_paste(Some(pane)),
+                        None => ui.discard_input(Some(pane)),
                     })
                 }),
                 on_error: Rc::new(move |pane, source, summary, details| {
