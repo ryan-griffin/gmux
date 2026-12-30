@@ -619,6 +619,36 @@ fn hook_text_stays_excluded_when_the_next_input_unwraps() {
 }
 
 #[test]
+fn hook_text_stays_excluded_when_the_prompt_row_continues_a_wrap() {
+    let mut e = terminal();
+    e.resize(20, 12, 0, 0).unwrap();
+    e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07one\x1b]133;D;0\x07");
+    // An end-of-line mark wraps onto the next row, and P alone keeps that wrap.
+    e.write(format!("%{:19}\r \r", "").as_bytes());
+    e.write(b"\x1b]133;P;k=i\x07$ \x1b]133;B\x07next\r\n\x1b]133;C\x07two\r\n");
+    for cols in [20, 10] {
+        e.resize(cols, 12, 0, 0).unwrap();
+        e.select_output(Some((0, 1))).unwrap();
+        assert_eq!(e.copy().unwrap(), "one", "{cols} columns");
+    }
+}
+
+#[test]
+fn hook_text_stays_excluded_when_a_partly_cleared_prompt_unwraps() {
+    let mut e = terminal();
+    e.resize(20, 6, 0, 0).unwrap();
+    e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07one\r\n\x1b]133;D;0\x07HOOK\r\n");
+    e.write(format!("\x1b]133;A\x07$ \x1b]133;B\x07{}\r\n", "x".repeat(115)).as_bytes());
+    // The prompt starts in history, so only the rest of its input is cleared.
+    e.write(b"\x1b]133;C\x07\x1b[H\x1b[2Jnew\r\n");
+    for cols in [20, 30] {
+        e.resize(cols, 6, 0, 0).unwrap();
+        e.select_output(Some((0, 1))).unwrap();
+        assert_eq!(e.copy().unwrap(), "one", "{cols} columns");
+    }
+}
+
+#[test]
 fn hook_text_is_not_output_after_the_output_is_discarded() {
     use gmux_protocol::retention::{Limit, LimitMode, ScrollbackLimits};
     for output in ["one\r\n", "one"] {
