@@ -306,6 +306,7 @@ impl Ui {
             save_source: RefCell::new(None),
             owner,
             id,
+            last_active: Cell::new(None),
             detaching: Cell::new(false),
             backend: Rc::new(crate::client::backend::Backend::new(
                 ipc::Endpoint::local(),
@@ -359,11 +360,15 @@ impl Ui {
         let weak = Rc::downgrade(&ui);
         ui.window.connect_is_active_notify(move |window| {
             if let Some(ui) = weak.upgrade() {
+                if window.is_active() {
+                    ui.last_active.set(Some(std::time::Instant::now()));
+                }
                 if let Err(error) = ui.sessions.borrow().set_focused(window.is_active()) {
                     ui.message(&error.to_string());
                 }
                 if window.is_active()
                     && let Some(pane) = ui.active_pane()
+                    && pane.area.has_focus()
                 {
                     ui.mark_read(pane.id);
                 }

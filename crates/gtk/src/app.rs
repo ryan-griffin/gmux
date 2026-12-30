@@ -141,6 +141,8 @@ pub struct Ui {
     save_source: RefCell<Option<glib::SourceId>>,
     owner: std::rc::Weak<Windows>,
     id: u64,
+    /// When the window last became active.
+    last_active: Cell<Option<std::time::Instant>>,
     detaching: Cell<bool>,
     backend: Rc<crate::client::backend::Backend>,
     pending: RefCell<HashMap<u64, BackendCallback>>,
@@ -219,12 +221,12 @@ impl Windows {
             },
         ));
     }
+    /// The most recently active window, or the newest one if none has been active.
     fn active(&self) -> Option<Rc<Ui>> {
-        let windows = self.windows.borrow();
-        windows
+        self.windows
+            .borrow()
             .iter()
-            .find(|ui| ui.window.is_active())
-            .or_else(|| windows.last())
+            .max_by_key(|ui| ui.last_active.get())
             .cloned()
     }
     fn create(
