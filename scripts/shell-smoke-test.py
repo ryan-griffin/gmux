@@ -254,14 +254,14 @@ def busy_state(shell, integration):
             send("sleep 100 &")
             wait_for(busy)
             assert f.rpc("metadata", pane=pane)["meta"]["busy"]
-            send("kill %1")
+            send("kill %%")
             wait_for(lambda: not busy())
             send(foreground)
             wait_for(lambda: shows("READY"))
             send("\x1a", enter=False)
             wait_for(at_prompt)
             assert busy()
-            send("kill %1")
+            send("kill %%")
             wait_for(lambda: not busy())
         with scenario(f"{label} processes that outlive the pane are not jobs"):
             send("nohup sleep 100 > nohup.log 2>&1 & echo $! > pid; (sleep 100 & echo $! >> pid)")
