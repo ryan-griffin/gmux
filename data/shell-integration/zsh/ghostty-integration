@@ -304,10 +304,13 @@ _ghostty_deferred_init() {
     (( $+functions[_ghostty_zle_line_init] )) || _ghostty_zle_line_init() { builtin true; }
     functions[_ghostty_zle_line_init]="
         if [[ \$PS1 != *$'%{\\e]133;A'* ]]; then
-            # Gmux: a PS2 line continues the prompt, so it must not start a new one.
+            # Gmux: the cursor is not at the start of the input on a PS2 line, or
+            # when the line starts with text, such as from print -z. Do not start
+            # a new prompt there. Redraw such text so that it is marked as input.
             builtin local kind=i
-            [[ \$CONTEXT == cont ]] && kind=s
+            [[ \$CONTEXT == cont || -n \$BUFFER ]] && kind=s
             builtin print -nu \$_ghostty_fd '\\e]133;P;k='\$kind'\\a\\e]133;B\\a'
+            [[ \$CONTEXT != cont && -n \$BUFFER ]] && builtin zle reset-prompt
         fi
     "${functions[_ghostty_zle_line_init]}
 

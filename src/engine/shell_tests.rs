@@ -269,6 +269,22 @@ fn clear_screen_keeps_input_after_the_row_that_starts_the_prompt_is_lost() {
 }
 
 #[test]
+fn clear_screen_keeps_input_at_a_secondary_prompt_after_a_pasted_command_ran() {
+    let mut e = terminal();
+    e.resize(12, 8, 0, 0).unwrap();
+    command(&mut e, "old");
+    e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07echo a\r\nfor b\r\n\x1b]133;C\x07a\r\n");
+    e.write(b"\x1b]133;P;k=s\x07> \x1b]133;B\x07do");
+    for _ in 0..2 {
+        e.clear_screen().unwrap();
+        assert_eq!(e.text().unwrap(), "$ echo a\nfor b\na\n> do");
+    }
+    e.write(b"ne\r\n\x1b]133;C\x07new\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    e.select_output(None).unwrap();
+    assert_eq!(e.copy().unwrap(), "new");
+}
+
+#[test]
 fn clear_screen_keeps_only_the_cursor_line_without_an_open_prompt() {
     let mut e = terminal();
     e.write(b"old\r\nold\r\nold\r\n$ 1234567890abcdef");

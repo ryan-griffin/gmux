@@ -127,7 +127,9 @@ static uint32_t shell_input_row(GmuxEngine *e, bool *prompt) {
     ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &cursor);
     ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS, &history);
     uint32_t y = history + cursor;
-    bool open = !e->prompt_executed;
+    // Bash can run the first commands of a paste and then ask for more input at
+    // a secondary prompt, so a command that started does not end the prompt.
+    bool open = gmux_engine_cursor_at_prompt(e);
     if (open && e->prompt_count) {
         GhosttyTrackedGridRef anchor = shell_prompt(e, e->prompt_count - 1)->point;
         GhosttyPointCoordinate start;
@@ -151,7 +153,7 @@ static uint32_t shell_input_row(GmuxEngine *e, bool *prompt) {
 // Forget every command except an open prompt that stays on screen.
 static void shell_clear_above(GmuxEngine *e, bool prompt) {
     PromptAnchor kept = {0};
-    bool auxiliary = prompt && e->auxiliary_prompt;
+    bool auxiliary = e->auxiliary_prompt, executed = e->prompt_executed;
     if (prompt) kept = *shell_prompt(e, --e->prompt_count);
     shell_clear(e);
     if (!prompt) return;
@@ -159,6 +161,7 @@ static void shell_clear_above(GmuxEngine *e, bool prompt) {
     e->prompts[0] = kept;
     e->prompt_count = 1;
     e->auxiliary_prompt = auxiliary;
+    e->prompt_executed = executed;
 }
 
 static void shell_prune(GmuxEngine *e) {

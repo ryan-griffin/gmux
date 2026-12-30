@@ -218,6 +218,22 @@ def shell_fixture(shell, array=False, no_history=False, relative_resources=False
                 expect_exit(25)
                 assert (home / "marker").exists()
                 assert f.rpc("command-output", pane=pane)["text"] == "one\ntwo"
+                if shell == "bash":
+                    # Bash runs the first pasted command, then asks for the rest.
+                    client.send("input", bytes=list(b"\x1b[200~echo first\nfor i in 1 2; do\x1b[201~\r"))
+                    wait_for(lambda: read().splitlines()[-1].strip() == ">")
+                    f.rpc("send", pane=pane, text="touch marker$i", enter=True)
+                    wait_for(lambda: read().splitlines()[-2:][0].endswith("touch marker$i"))
+                    clear()
+                    assert "for i in 1 2; do" in read() and "touch marker$i" in read(), read()
+                    f.rpc("send", pane=pane, text="echo loop$i; done; (exit 26)", enter=True)
+                    expect_exit(26)
+                    assert f.rpc("command-output", pane=pane)["text"] == "loop1\nloop2"
+                    f.rpc("send", pane=pane, text="PS2=\"new$PS2\"", enter=True)
+                    expect_exit(0)
+                    f.rpc("send", pane=pane, text="echo \"${PS2@Q}\"; (exit 27)", enter=True)
+                    expect_exit(27)
+                    assert f.rpc("command-output", pane=pane)["text"].count("133;P") == 1
             with scenario(f"{shell} reconnect retains command status, restart starts a fresh shell"):
                 client.close()
                 client = Client(f, pane)
@@ -525,6 +541,13 @@ with scenario("Zsh Clear Screen keeps earlier input lines when a theme replaces 
             wait_for(lambda: text().rstrip().endswith("THEME>"))
             client.send("input", bytes=list(b"\x1b[200~touch marker\necho two\necho three\x1b[201~\x18"))
             check("touch marker", "echo two", "echo three")
+            # A line can start with text, here on a first prompt without a marker.
+            with (f.home / ".zshrc").open("a") as rc:
+                rc.write("print -z $'touch marker\\necho four\\necho five'\n")
+            client.close()
+            pane = f.rpc("new", directory=str(f.home))["pane"]
+            client = Client(f, pane)
+            check("touch marker", "echo four", "echo five")
         finally:
             client.close()
 
