@@ -240,7 +240,7 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
                 assert view["active_tab"] in selected, (query, view)
                 shown = fixture.rpc("renderer-info", window=window)["terminal"]
                 assert shown == (None if query == "no match" else "gsk"), (query, shown)
-        for window in (first, second):
+        for window in (second, first):
             fixture.rpc("search-tabs", window=window, query="")
             fixture.rpc("focus", window=window, pane=pane)
 
