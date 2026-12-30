@@ -336,14 +336,20 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
             # The window answers this after it has handled its earlier commands.
             local.rpc("rename", tab=tabs[0]["tab"], name="Last")
             return local.rpc("list")["sidebar_visible"]
+        def terminal_focused(pane):
+            return local.rpc("renderer-info", pane=pane)["viewport"]["focused"]
         @contextmanager
-        def held_replies():
+        def stopped_daemon():
             os.kill(local_daemon.pid, signal.SIGSTOP)
             try:
                 yield
-                wait_for(lambda: local.rpc("list")["sidebar_visible"])
             finally:
                 os.kill(local_daemon.pid, signal.SIGCONT)
+        @contextmanager
+        def held_replies():
+            with stopped_daemon():
+                yield
+                wait_for(lambda: local.rpc("list")["sidebar_visible"])
         with held_replies():
             shortcut(Gdk.KEY_d)  # Split Right
             shortcut(Gdk.KEY_b)  # Show or Hide Tabs
@@ -369,9 +375,31 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         assert not sidebar_after_replies(), "Splitting left the sidebar open"
         split = local.rpc("list")["tabs"][0]["active_pane"]
         assert split not in last, "Splitting did not reveal the new pane"
-        wait_for(lambda: local.rpc("renderer-info", pane=split)["viewport"]["focused"])
+        wait_for(lambda: terminal_focused(split))
         local.rpc("close", client=False, pane=split)
-        wait_for(lambda: panes() == last)
+        wait_for(lambda: panes() == last and terminal_focused(last[0]))
+        # A menu returns focus to Find as it closes. That is not a later choice.
+        local.rpc("action", name="find")
+        wait_for(lambda: not terminal_focused(last[0]))
+        click("Terminal Actions", "toggle button")
+        widget("Split Right", "menu item")
+        with stopped_daemon():
+            click("Split Right", "menu item")
+            wait_accessible(lambda: not find("Split Right", "menu item"), message="The menu did not close")
+        wait_for(lambda: len(panes()) == 2)
+        split = next(pane for pane in panes() if pane not in last)
+        wait_for(lambda: terminal_focused(split), message="A split chosen in a menu did not receive focus")
+        local.rpc("action", name="find")
+        # Confirming a close in its alert returns to the terminal too.
+        local.rpc("send", pane=split, text="exec sleep 1000", enter=True)
+        wait_for(lambda: local.rpc("_busy", client=False, panes=[split])["busy"])
+        local.rpc("action", name="search-tabs")
+        wait_for(lambda: local.rpc("list")["sidebar_visible"])
+        local.rpc("action", name="close")
+        click("Close Pane", "button")
+        wait_for(lambda: panes() == last, message="The alert did not close the busy pane")
+        wait_for(lambda: terminal_focused(last[0]) and not local.rpc("list")["sidebar_visible"],
+                 message="A confirmed close did not return to the terminal")
         local.rpc("action", name="search-tabs")
         tab_to_list("Last")
         local.rpc("close", client=False, pane=last[0])
