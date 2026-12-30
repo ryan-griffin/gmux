@@ -543,31 +543,50 @@ app.run()
             wait_for(lambda: not focused(hidden["pane"]) and fixture.rpc("renderer-info", window=first)["window_active"])
             time.sleep(.3)
         def pasted():
-            return "clip" in fixture.rpc("read", pane=hidden["pane"])["text"]
-        hidden = fixture.rpc("new", window=first, name="Invisible")
-        wait_for(lambda: focused(hidden["pane"]))
-        for width in (1120, 500):
-            resize_to(width)
-            search_for("search-tabs")
-            type_text("clip")
+            text = fixture.rpc("read", pane=hidden["pane"])["text"]
+            return any(word in text for word in ("clip", "snip", "found"))
+        def close_from_search():
+            """Press Close Pane in the tab search, and return once it was handled."""
+            before = state(first)["tab_search"]
+            press(Gdk.KEY_w)
+            type_text("x")  # The app handles keys in order, but not together with RPC requests.
+            wait_for(lambda: state(first)["tab_search"] != before, message="The tab search lost a key after the shortcut")
+        def copied_from_find():
+            # Until Find has text to copy, the clipboard belongs to this test, which cannot read it.
             press(Gdk.KEY_a)
             press(Gdk.KEY_c)
+            return native.clipboard_text()
+        hidden = fixture.rpc("new", window=first, name="Invisible")
+        wait_for(lambda: focused(hidden["pane"]))
+        # Different words keep the first copy from passing for the second.
+        for width, word in ((1120, "clip"), (500, "snip")):
+            resize_to(width)
+            search_for("search-tabs")
+            type_text(word)
+            wait_for(lambda: state(first)["tab_search"] == word, message="The tab search did not receive its text")
+            press(Gdk.KEY_a)
+            press(Gdk.KEY_c)
+            wait_for(lambda: native.clipboard_text() == word, message="The tab search did not copy its text")
             fixture.rpc("search-tabs", window=first, query="")
             press(Gdk.KEY_v)
-            wait_for(lambda: state(first)["tab_search"] == "clip", message="The tab search did not copy and paste its text")
+            wait_for(lambda: state(first)["tab_search"] == word, message="The tab search did not paste its text")
             assert not pasted(), "A paste in the tab search reached the terminal"
             fixture.rpc("search-tabs", window=first, query="Project")
-            press(Gdk.KEY_w)
+            close_from_search()
             assert_stays(lambda: hidden["tab"] in tab_ids(), .5, message="A shortcut closed a pane that the tab search hides")
             fixture.rpc("search-tabs", window=first, query="")
         # An open sidebar still covers the pane when the search is empty.
-        press(Gdk.KEY_w)
+        close_from_search()
         assert_stays(lambda: hidden["tab"] in tab_ids(), .5, message="A shortcut closed a pane behind the sidebar")
+        fixture.rpc("search-tabs", window=first, query="")
         resize_to(1120)
         fixture.rpc("focus", window=first, pane=hidden["pane"])
         wait_for(lambda: focused(hidden["pane"]))
         search_for("find")
+        native.set_clipboard_text("found")
         press(Gdk.KEY_v)
+        wait_for(lambda: copied_from_find() == "found", context=GLib.MainContext.default(), exceptions=(GLib.Error,),
+                 message="Find did not paste the clipboard")
         assert_stays(lambda: not pasted(), .5, message="A paste in Find reached the terminal")
         press(Gdk.KEY_w)
         wait_for(lambda: hidden["tab"] not in tab_ids(), message="Find kept the shortcut from closing the visible pane")
