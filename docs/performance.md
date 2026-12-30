@@ -464,8 +464,8 @@ are released and no render updates occur for inactive views.
 
 Each pane has at most 2,048 prompt references, two reusable output targets, and a
 reusable reference to the end of the latest output. A prompt keeps a second
-reference, to the end of the output before it, only when something was printed in
-between, such as text from a prompt hook.
+reference, to the end of the output before it, unless that output ended where the
+prompt starts. Text from a prompt hook or a missing final newline comes between.
 Each output target uses two tracked cells to detect discarded locations, including
 partial-page erasures that clamp references. Monotonic prompt IDs reject targets
 whose command was replaced in the active area. Each frontend allocates another pair

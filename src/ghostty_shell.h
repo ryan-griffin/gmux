@@ -205,6 +205,15 @@ static bool shell_has_text(const GhosttyGridRef *ref) {
         !ghostty_cell_get(cell, GHOSTTY_CELL_DATA_HAS_TEXT, &text) && text;
 }
 
+// Blank and erased cells also count as output.
+static bool shell_output_cell(const GhosttyGridRef *ref) {
+    GhosttyCell cell;
+    GhosttyCellSemanticContent content;
+    return ghostty_grid_ref_cell(ref, &cell) ||
+        ghostty_cell_get(cell, GHOSTTY_CELL_DATA_SEMANTIC_CONTENT, &content) ||
+        content == GHOSTTY_CELL_SEMANTIC_OUTPUT;
+}
+
 static uint32_t shell_character(const GhosttyGridRef *ref) {
     GhosttyCell cell;
     uint32_t character = 0;
@@ -425,6 +434,14 @@ static bool shell_point_before(GhosttyPointCoordinate a, GhosttyPointCoordinate 
     return a.y < b.y || (a.y == b.y && a.x < b.x);
 }
 
+// Whether a prompt was not erased. Unwrapping a long input line clears the kind
+// of its row, but not of its cells.
+static bool shell_prompt_shown(GhosttyTrackedGridRef anchor) {
+    GhosttyGridRef ref = {0};
+    return shell_prompt_valid(anchor) ||
+        (!ghostty_tracked_grid_ref_snapshot(anchor, &ref) && !shell_output_cell(&ref));
+}
+
 // Stop before text that prompt hooks printed after the command at start.
 static GhosttyResult shell_output_exclude_hooks(GmuxEngine *e, const GhosttyGridRef *ref,
     GhosttyPointCoordinate start, GhosttyPointCoordinate *end) {
@@ -433,7 +450,7 @@ static GhosttyResult shell_output_exclude_hooks(GmuxEngine *e, const GhosttyGrid
     size_t i = shell_prompt_below(e, start.y);
     if (i < e->prompt_count) {
         PromptAnchor *prompt = shell_prompt(e, i);
-        if (prompt->end && shell_prompt_valid(prompt->point)) {
+        if (prompt->end && shell_prompt_shown(prompt->point)) {
             point = prompt->end;
             before = prompt->end_before;
         }
@@ -443,8 +460,9 @@ static GhosttyResult shell_output_exclude_hooks(GmuxEngine *e, const GhosttyGrid
         before = e->output_end.before;
     }
     GhosttyPointCoordinate last, target;
-    if (!point || ghostty_tracked_grid_ref_point(point, GHOSTTY_POINT_TAG_SCREEN, &last))
-        return GHOSTTY_SUCCESS;
+    if (!point) return GHOSTTY_SUCCESS;
+    // When the end was discarded, only text printed after it is left.
+    if (ghostty_tracked_grid_ref_point(point, GHOSTTY_POINT_TAG_SCREEN, &last)) return GHOSTTY_NO_VALUE;
     if (before) {
         uint16_t cols = 0;
         if (!last.y || ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_COLS, &cols))
@@ -484,11 +502,7 @@ static GhosttyResult shell_output_at(GmuxEngine *e, const GhosttyGridRef *ref,
     while (selection.start.x) {
         GhosttyGridRef previous = selection.start;
         previous.x--;
-        GhosttyCell cell;
-        GhosttyCellSemanticContent content;
-        if (ghostty_grid_ref_cell(&previous, &cell) ||
-            ghostty_cell_get(cell, GHOSTTY_CELL_DATA_SEMANTIC_CONTENT, &content) ||
-            content != GHOSTTY_CELL_SEMANTIC_OUTPUT) break;
+        if (!shell_output_cell(&previous)) break;
         selection.start = previous;
     }
     if (ghostty_terminal_point_from_grid_ref(e->terminal, &selection.start, GHOSTTY_POINT_TAG_SCREEN, start) ||

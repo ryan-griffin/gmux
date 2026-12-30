@@ -473,6 +473,40 @@ fn output_of_earlier_commands_excludes_hook_text_at_any_cell() {
 }
 
 #[test]
+fn hook_text_stays_excluded_when_the_next_input_unwraps() {
+    let mut e = terminal();
+    e.resize(20, 8, 0, 0).unwrap();
+    e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07one\r\n\x1b]133;D;0\x07HOOK\r\n");
+    e.write(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07a command longer than the row\r\n\x1b]133;C\x07two\r\n",
+    );
+    e.resize(60, 8, 0, 0).unwrap();
+    for target in [None, Some((0, 1))] {
+        e.select_output(target).unwrap();
+        assert_eq!(e.copy().unwrap(), "one");
+    }
+}
+
+#[test]
+fn hook_text_is_not_output_after_the_output_is_discarded() {
+    use gmux_protocol::retention::{Limit, LimitMode, ScrollbackLimits};
+    for output in ["one\r\n", "one"] {
+        let mut e = terminal();
+        e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07");
+        e.write(format!("{output}\x1b]133;D;0\x07H1\r\nH2\r\nH3\r\n").as_bytes());
+        e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        e.set_scrollback_limits(ScrollbackLimits {
+            max_bytes: Limit::Count(0),
+            max_lines: Limit::Mode(LimitMode::Unlimited),
+        })
+        .unwrap();
+        assert!(e.text().unwrap().contains("H3"));
+        assert!(e.select_output(Some((0, 0))).is_err(), "{output:?}");
+        assert!(e.select_output(None).is_err());
+    }
+}
+
+#[test]
 fn first_output_line_keeps_its_tab_indentation() {
     let mut e = terminal();
     e.resize(20, 8, 0, 0).unwrap();
