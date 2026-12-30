@@ -16,7 +16,7 @@ use crate::{
 };
 use adw::prelude::*;
 use gmux_client::connections::ConfigurationRequest;
-use gmux_protocol::transport::Notification;
+use gmux_protocol::{control, transport::Notification};
 use gtk::{gdk, gio, glib, pango};
 use serde_json::{Value, json};
 use std::{
@@ -334,11 +334,18 @@ impl Windows {
             && !matches!(
                 body,
                 Request::Layout(_)
-                    | Request::Public(PublicRequest::Focus { .. } | PublicRequest::Launch { .. })
+                    | Request::Public(
+                        PublicRequest::Focus { .. }
+                            | PublicRequest::Launch { .. }
+                            | PublicRequest::Pane(
+                                control::PaneRequest::Read { .. }
+                                    | control::PaneRequest::Links { .. }
+                            )
+                    )
             )
         {
             let _ = request.reply.try_send(json!({
-                "error":"Connection selection supports tab commands and focus; use gmux --connection for other execution requests"
+                "error":"Connection selection supports tab commands, focus, read and links; use gmux --connection for other execution requests"
             }));
             return;
         }

@@ -81,6 +81,21 @@ pub fn call(body: impl serde::Serialize) -> anyhow::Result<Value> {
     gmux_client::connections::call(body)
 }
 
+/// Inspect a pane on this computer as the active window shows it, or through the
+/// daemon if GTK is closed or the window does not have the pane.
+pub fn inspect_local(body: Value) -> anyhow::Result<Value> {
+    use gmux_platform::unix::ipc::{RequestTimeout, call_if_running, companion_path};
+    let mut selected = body.clone();
+    selected["connection"] = "local".into();
+    match call_if_running(&companion_path(".ui"), selected, None) {
+        Ok(Some(reply)) => Ok(reply),
+        // The window may be showing the pane, so do not guess its view.
+        Err(error) if error.is::<RequestTimeout>() => Err(error),
+        // The daemon also has panes that the window does not. Its reply is final.
+        Ok(None) | Err(_) => ipc::Endpoint::local().call(body),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

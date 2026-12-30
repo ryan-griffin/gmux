@@ -102,3 +102,8 @@ with AppFixture(env={"GTK_A11Y": "none"}) as desktop, AppFixture() as server, Wa
     native.key(ord("h"), False)
     native.key(0xffeb, False)
     wait_for(lambda: local.bytes() == (visible + hidden) * 3)
+
+    # A minimized window stops painting, but its links must match the text that read reports.
+    local.write("\x1b[2J\x1b[H\x1b]8;;test:minimized\x07MINIMIZED\x1b]8;;\x07")
+    wait_for(lambda: desktop.rpc("read", pane=local.pane)["text"].strip() == "MINIMIZED")
+    assert desktop.rpc("links", pane=local.pane)["hyperlinks"]["targets"] == ["test:minimized"]

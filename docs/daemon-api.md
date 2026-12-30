@@ -196,7 +196,8 @@ A request runs on the daemon that receives it, so execution requests reject
 `gmux-gtk rpc` also accepts `connection`, a saved connection's name or `local`,
 and `window`, an ID returned by `windows`. Omitting `connection` selects the
 default destination; any other value that is not a string fails. With a window
-open, tab commands and tab or pane focus accept `connection`; pane requests do not.
+open, tab commands, tab or pane focus, `read`, and `links` accept `connection`;
+other pane requests do not.
 A request with `window` fails if GTK is not running. Without `window`, execution
 requests go to the local daemon or the named connection.
 
