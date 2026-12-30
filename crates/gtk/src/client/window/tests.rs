@@ -36,6 +36,8 @@ fn selection(tabs: &[TabState], active: Option<TabRef>) -> Selection {
     Selection {
         active,
         filter: TabFilter::All,
+        searching: false,
+        rows: tabs.iter().map(|t| t.id).collect(),
         tabs: tabs
             .iter()
             .map(|t| {

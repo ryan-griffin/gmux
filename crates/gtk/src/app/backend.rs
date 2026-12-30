@@ -13,6 +13,14 @@ impl Selection {
         Self {
             active: ui.active.get(),
             filter: ui.filter.get(),
+            searching: !ui.sidebar_search.text().trim().is_empty(),
+            rows: ui
+                .tabs
+                .borrow()
+                .iter()
+                .filter(|tab| Some(tab.id) == ui.active.get() || ui.tab_is_visible(tab))
+                .map(|tab| tab.id)
+                .collect(),
             tabs: ui
                 .tabs
                 .borrow()
@@ -321,12 +329,8 @@ impl Ui {
         for id in removed {
             self.close_pane(id)?;
         }
-        // Removing a selected tab/pane chooses its adjacent survivor locally.
+        // Removing a tab's selected pane chooses its adjacent survivor locally.
         // Use that choice instead of a different window's selection in the snapshot.
-        if current.active.is_some() && !state.tabs.iter().any(|tab| Some(tab.id) == current.active)
-        {
-            state.active = self.active.get();
-        }
         for saved in &mut state.tabs {
             if current
                 .tabs
