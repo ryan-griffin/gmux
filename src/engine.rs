@@ -1282,25 +1282,22 @@ impl Engine {
             self.find.pause();
             return false;
         }
-        if !self.find.pending {
-            let (mut cols, mut rows) = (0, 0);
-            if unsafe { gmux_engine_history_size(self.raw.as_ptr(), &mut cols, &mut rows) } != 0
-                || cols == 0
-            {
-                return false;
-            }
-            self.find.begin(rows as u64, cols as usize);
-            self.find.scan_origin = self.history_origin().0;
-            self.find_row.resize(cols as usize, Cell::default());
-            if rows == 0 {
-                self.find.finish();
-            }
+        let (mut cols, mut rows) = (0, 0);
+        if unsafe { gmux_engine_history_size(self.raw.as_ptr(), &mut cols, &mut rows) } != 0
+            || cols == 0
+        {
+            return false;
         }
-        // A scan keeps its row numbers if a hold starts or ends before it finishes.
         let (published, live) = self.history_origin();
+        if !self.find.pending {
+            self.find.begin(rows as u64, cols as usize);
+            self.find.scan_origin = published;
+            self.find_row.resize(cols as usize, Cell::default());
+        }
+        // A scan keeps its row numbers when frames prune rows before it finishes.
         let pruned = published.saturating_sub(self.find.scan_origin);
         self.find
-            .skip_to(live.saturating_sub(self.find.scan_origin));
+            .follow_pruning(pruned, live - published, rows as u64);
         for _ in 0..64 {
             if !self.find.pending {
                 break;

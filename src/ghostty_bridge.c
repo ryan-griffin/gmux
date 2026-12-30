@@ -703,6 +703,22 @@ static void end_render_hold(GmuxEngine *e) {
     }
 }
 
+static bool hold_history_point(GmuxEngine *e, GhosttyPointCoordinate *point) {
+    // The reference usually shares a page with the screen's first row. Counting back
+    // from there avoids walking every page of history.
+    GhosttyPoint active = {.tag = GHOSTTY_POINT_TAG_ACTIVE};
+    GhosttyGridRef ref = {0}, screen = {0};
+    size_t rows = 0;
+    if (!ghostty_tracked_grid_ref_snapshot(e->hold_history, &ref) &&
+        !ghostty_terminal_grid_ref(e->terminal, active, &screen) &&
+        !ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS, &rows) &&
+        ref.node == screen.node && ref.y < screen.y) {
+        *point = (GhosttyPointCoordinate){.x = ref.x, .y = (uint32_t)(rows - (screen.y - ref.y))};
+        return true;
+    }
+    return !ghostty_tracked_grid_ref_point(e->hold_history, GHOSTTY_POINT_TAG_SCREEN, point);
+}
+
 // Count rows pruned since the latest hold started. Fails if its history is gone.
 static bool update_pruned_rows(GmuxEngine *e) {
     if (!e->hold_history_rows) return true;
@@ -713,14 +729,14 @@ static bool update_pruned_rows(GmuxEngine *e) {
         ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen) ||
         screen != e->hold_screen ||
         ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_COLS, &cols) ||
-        ghostty_tracked_grid_ref_point(e->hold_history, GHOSTTY_POINT_TAG_SCREEN, &point) ||
-        point.x + 1 != cols || point.y >= e->hold_history_rows) return false;
+        !hold_history_point(e, &point) || point.x + 1 != cols || point.y >= e->hold_history_rows) return false;
     e->hold_pruned_rows = e->hold_history_rows - 1 - point.y;
     return true;
 }
 
 static void capture_hold_text(GmuxEngine *e, GhosttyTerminalScreen screen) {
-    update_pruned_rows(e);
+    bool tracked = update_pruned_rows(e);
+    size_t kept_rows = e->hold_history_rows - e->hold_pruned_rows;
     e->hold_origin += e->hold_pruned_rows;
     e->hold_serial++;
     e->hold_render = e->render;
@@ -730,6 +746,8 @@ static void capture_hold_text(GmuxEngine *e, GhosttyTerminalScreen screen) {
     uint16_t cols = 0;
     ghostty_render_state_get(e->render, GHOSTTY_RENDER_STATE_DATA_COLS, &cols);
     if (!e->hold_history_rows || !cols) return;
+    // Without new history, the reference is still on its last row.
+    if (tracked && kept_rows == e->hold_history_rows) return;
     // Erased history moves references to a row's first cell, so track the last one.
     GhosttyPoint point = {.tag = GHOSTTY_POINT_TAG_SCREEN,
         .value.coordinate = {cols - 1, (uint32_t)(e->hold_history_rows - 1)}};

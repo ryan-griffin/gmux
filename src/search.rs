@@ -198,12 +198,18 @@ pub(crate) struct HistorySearch {
     matches: MatchIndex,
     scanning: MatchIndex,
     current: usize,
+    /// The selected match, in cells from `origin`, while a scan that missed it is stale.
+    missed: Option<Range<usize>>,
     /// Rows pruned above row 0 of `matches`.
     pub(crate) origin: u64,
     /// Rows pruned above row 0 of `scanning`.
     pub(crate) scan_origin: u64,
     pub(crate) next: u64,
+    /// The row after the last one to scan.
     pub(crate) rows: u64,
+    began_rows: u64,
+    /// Rows left to read, even if pruned rows are replaced.
+    unread: u64,
     pub(crate) cols: usize,
     pub(crate) pending: bool,
     dirty: bool,
@@ -237,6 +243,7 @@ impl HistorySearch {
         self.dirty = false;
         self.resource_limited = true;
         self.current = 0;
+        self.missed = None;
     }
     pub(crate) fn set_query(&mut self, query: &str) {
         if query.len() > MAX_QUERY_BYTES {
@@ -284,6 +291,7 @@ impl HistorySearch {
         self.dirty = !self.query.is_empty();
         self.release_index();
         self.current = 0;
+        self.missed = None;
         self.pending = false;
     }
     pub(crate) fn begin(&mut self, rows: u64, cols: usize) {
@@ -291,6 +299,8 @@ impl HistorySearch {
             return;
         }
         self.rows = rows;
+        self.began_rows = rows;
+        self.unread = rows;
         self.cols = cols;
         self.next = 0;
         self.scanning.clear(&mut self.storage);
@@ -319,31 +329,48 @@ impl HistorySearch {
             return;
         }
         self.next += 1;
+        self.unread = self.unread.saturating_sub(1);
         if self.next >= self.rows {
             self.finish();
         }
     }
-    /// Pass over rows that were pruned before the scan read them.
-    pub(crate) fn skip_to(&mut self, row: u64) {
-        if self.pending && self.next < row {
+    /// Follow a frame of `rows` rows. Since the scan began, `pruned` rows above the frame
+    /// have gone, and its first `unreadable` rows can't be read. The scan moves down with
+    /// the frame, but still reads as many rows as it began with.
+    pub(crate) fn follow_pruning(&mut self, pruned: u64, unreadable: u64, rows: u64) {
+        if !self.pending {
+            return;
+        }
+        self.rows = pruned + rows.min(self.began_rows);
+        let next = (pruned + unreadable)
+            .max(self.rows.saturating_sub(self.unread))
+            .max(self.next);
+        if next != self.next {
             self.matcher.clear();
-            self.next = row;
-            if self.next >= self.rows {
-                self.finish();
-            }
+            self.next = next;
+        }
+        if self.next >= self.rows {
+            self.finish();
         }
     }
     pub(crate) fn finish(&mut self) {
         debug_assert!(self.next >= self.rows);
         let pruned = self.scan_origin.saturating_sub(self.origin) as usize * self.cols;
         self.origin = self.scan_origin;
-        let selected = self.matches.get(self.current).and_then(|range| {
-            Some(range.start.checked_sub(pruned)?..range.end.checked_sub(pruned)?)
-        });
+        let selected = self
+            .missed
+            .take()
+            .or_else(|| self.matches.get(self.current))
+            .and_then(|range| {
+                Some(range.start.checked_sub(pruned)?..range.end.checked_sub(pruned)?)
+            });
         std::mem::swap(&mut self.matches, &mut self.scanning);
-        self.current = selected
-            .and_then(|r| self.matches.position(&r))
-            .unwrap_or_else(|| self.current.min(self.matches.len().saturating_sub(1)));
+        let position = selected.as_ref().and_then(|r| self.matches.position(r));
+        self.current =
+            position.unwrap_or_else(|| self.current.min(self.matches.len().saturating_sub(1)));
+        if position.is_none() && self.dirty {
+            self.missed = selected;
+        }
         self.pending = false;
         let bytes = self.scanning.memory_size()
             + self.matcher.text.capacity()
@@ -363,6 +390,7 @@ impl HistorySearch {
         } else {
             (self.current + 1) % total
         };
+        self.missed = None;
         Some((self.matches.get(self.current).unwrap().start / self.cols) as u64)
     }
     fn highlights(&self, base: usize, cells: usize) -> Vec<(usize, usize, u8)> {

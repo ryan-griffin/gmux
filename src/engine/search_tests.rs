@@ -171,34 +171,53 @@ fn held_searches_read_history_that_the_next_frame_scrolls() {
 }
 
 #[test]
-fn searches_finish_while_every_frame_prunes_history() {
-    let mut engine = screen("", 80, 3);
-    engine
-        .set_scrollback_limits(ScrollbackLimits {
-            max_bytes: Limit::Mode(LimitMode::Unlimited),
-            max_lines: Limit::Count(2000),
-        })
-        .unwrap();
-    let lines = "needle\r\n".repeat(600);
-    for _ in 0..5 {
-        engine.write(lines.as_bytes());
-    }
-    let mut view = engine.new_view().unwrap();
-    engine
-        .with_view(&mut view, |view| view.find("needle"))
-        .unwrap();
-    // One batch per frame, always after the held output has pruned rows.
-    let finished = (0..400).any(|_| {
-        engine.write(format!("\x1b[?2026l\x1b[?2026h{lines}").as_bytes());
+fn searches_count_replaced_rows_while_every_frame_prunes_history() {
+    for (lines, release_first) in [(200, false), (200, true), (600, false), (600, true)] {
+        let mut engine = screen("", 80, 3);
         engine
-            .with_view(&mut view, |view| {
-                view.follow_find(true);
-                view.poll_find();
-                view.find_state().total != 0
+            .set_scrollback_limits(ScrollbackLimits {
+                max_bytes: Limit::Mode(LimitMode::Unlimited),
+                max_lines: Limit::Count(2000),
             })
-            .unwrap()
-    });
-    assert!(finished);
+            .unwrap();
+        let output = "needle\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\n".repeat(lines / 10);
+        for _ in 0..5000 / lines {
+            engine.write(output.as_bytes());
+        }
+        let mut view = engine.new_view().unwrap();
+        engine
+            .with_view(&mut view, |view| view.find("needle"))
+            .unwrap();
+        let mut frame_rows = Vec::new();
+        let mut totals = Vec::new();
+        for _ in 0..200 {
+            // The scan reads one batch per frame, during the hold or after its release.
+            let frame = if release_first {
+                format!("\x1b[?2026l\x1b[?2026h{output}")
+            } else {
+                format!("\x1b[?2026h{output}\x1b[?2026l")
+            };
+            engine.write(frame.as_bytes());
+            engine
+                .with_view(&mut view, |view| {
+                    view.follow_find(true);
+                    view.poll_find();
+                    view.snapshot().unwrap();
+                    frame_rows.push(view.frame().scrollback.total as usize);
+                    totals.push(view.find_state().total);
+                })
+                .unwrap();
+        }
+        totals.dedup();
+        assert!(totals.len() > 5, "{totals:?}");
+        // One row in ten matches. History shrinks by whole pages, so its size varies.
+        frame_rows.sort();
+        let expected = frame_rows[0] / 10..=frame_rows[frame_rows.len() - 1].div_ceil(10);
+        assert!(
+            totals[1..].iter().all(|total| expected.contains(total)),
+            "{lines} lines, release first {release_first}: {totals:?}, not {expected:?}"
+        );
+    }
 }
 
 /// Write held output until it prunes published history.
