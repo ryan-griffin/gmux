@@ -761,6 +761,91 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         local.rpc("connection-edit", connection="build-box", name="server", address=address)
         wait_for(lambda: any(t["connection"] == "server" for t in local.rpc("list")["tabs"]))
 
+    with scenario("saving an editor keeps newer values of the fields it did not change"):
+        changed_address = "localhost:" + address.rsplit(":", 1)[1]
+        def saved_remote():
+            return next(r for r in local.rpc("connection-list")["remotes"] if r["address"] in {address, changed_address})
+        open_manager()
+        click("server", "list item")
+        fill("Name", "build-box")
+        local.rpc("connection-edit", connection="server", address=changed_address)
+        save_enabled(True)
+        click("Save", "button")
+        wait_accessible(lambda: not find("Edit Connection", "dialog"))
+        assert (saved_remote()["name"], saved_remote()["address"]) == ("build-box", changed_address)
+        click("build-box", "list item")
+        fill("Address", address)
+        local.rpc("connection-edit", connection="build-box", name="server")
+        save_enabled(True)
+        click("Save", "button")
+        wait_accessible(lambda: not find("Edit Connection", "dialog"))
+        assert (saved_remote()["name"], saved_remote()["address"]) == ("server", address)
+        before = local.rpc("connection-list")["remote_access"]
+        click(hostname, "list item")
+        fill("Name", "desktop")
+        local.rpc("connection-edit", connection="local", remote_access=dict(
+            listen_address="127.0.0.1:34129", authentication=dict(mode="token", file=str(token))))
+        save_enabled(True)
+        click("Save", "button")
+        wait_accessible(lambda: not find("Local Connection", "dialog"))
+        listing = local.rpc("connection-list")
+        assert listing["local"]["name"] == "desktop"
+        assert listing["remote_access"] == dict(before, listen_address="127.0.0.1:34129",
+                                                authentication=dict(mode="token", file=str(token)))
+        click("desktop", "list item")
+        fill("Listening Address", before["listen_address"])
+        local.rpc("connection-edit", connection="local", name=None)
+        save_enabled(True)
+        click("Save", "button")
+        wait_accessible(lambda: not find("Local Connection", "dialog"))
+        local.rpc("connection-edit", connection="local", remote_access=dict(authentication=before["authentication"]))
+        listing = local.rpc("connection-list")
+        assert (listing["local"]["name"], listing["remote_access"]) == (hostname, before)
+        close_dialog("Connections")
+
+    with scenario("turning on remote access reviews settings that changed since the editor opened"):
+        before = local.rpc("connection-list")["remote_access"]
+        def set_access(**changes):
+            local.rpc("connection-edit", connection="local", remote_access=changes)
+        def refused(message):
+            save_enabled(True)
+            click("Save", "button")
+            wait_accessible(lambda: shown_error("were changed elsewhere") and shown_error(message))
+            assert not any(token.read_text().strip() in obj.get_name() for obj in objects())
+            assert not local.rpc("connection-list")["remote_access"]["enabled"]
+            assert local.rpc("status")["bound_address"] is None
+        set_access(enabled=False, listen_address="127.0.0.1:0", authentication=dict(mode="token", file=str(token)))
+        open_manager()
+        click(hostname, "list item")
+        widget("Token File", "text")
+        click("Allow Remote Connections", "switch")
+        set_access(authentication=dict(mode="none"))
+        refused("no authentication")
+        wait_accessible(lambda: not find("Token File", "text"))
+        screenshot("remote-access-conflict.png")
+        # An edited address stays in the form, and the untouched authentication still conflicts.
+        fill("Listening Address", "127.0.0.2:0")
+        set_access(authentication=dict(mode="token", file=str(token)))
+        refused(str(token))
+        assert Atspi.Text.get_text(widget("Token File", "text").get_text_iface(), 0, -1) == str(token)
+        assert Atspi.Text.get_text(widget("Listening Address", "text").get_text_iface(), 0, -1) == "127.0.0.2:0"
+        save_enabled(True)
+        click("Save", "button")
+        wait_accessible(lambda: not find("Local Connection", "dialog"))
+        assert local.rpc("connection-list")["remote_access"] == dict(
+            enabled=True, listen_address="127.0.0.2:0", authentication=dict(mode="token", file=str(token)))
+        # Turning access off still merges with newer settings.
+        click(hostname, "list item")
+        click("Allow Remote Connections", "switch")
+        set_access(listen_address="127.0.0.1:0")
+        save_enabled(True)
+        click("Save", "button")
+        wait_accessible(lambda: not find("Local Connection", "dialog"))
+        assert local.rpc("connection-list")["remote_access"] == dict(
+            enabled=False, listen_address="127.0.0.1:0", authentication=dict(mode="token", file=str(token)))
+        set_access(**before)
+        close_dialog("Connections")
+
     with scenario("token settings are prefilled and edited credentials are checked before saving"):
         open_manager()
         click("secured", "list item")
@@ -1124,8 +1209,9 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         screenshot("connections-reconnecting.png")
         # Retry while the server is still offline. After restarting it, automatic
         # recovery can connect first and correctly disable the retry button.
-        wait_accessible(lambda: retry.get_state_set().contains(Atspi.StateType.SENSITIVE))
-        activate(retry)
+        # Each automatic attempt also disables it briefly, which refuses the action.
+        wait_accessible(lambda: Atspi.Action.do_action(retry.get_action_iface(), 0),
+                        message="Retry did not accept a click while the server was offline")
         server.rpc("connection-edit", connection="local", remote_access=dict(
             enabled=True, listen_address=address, authentication=dict(mode="none")))
         server.start(daemon, "serve", stdout=log, stderr=log)

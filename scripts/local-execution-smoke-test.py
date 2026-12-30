@@ -175,6 +175,20 @@ with (artifacts / "local-execution-smoke.log").open("w") as log, \
         click("Cancel", "button")
         manager_page()
 
+    with scenario("starting the daemon does not start a listener whose settings changed since the editor opened"):
+        editor()
+        click("Local Daemon", "switch")
+        for changed in ("127.0.0.2:0", "127.0.0.1:0"):
+            local.rpc("connection-edit", connection="local", remote_access=dict(listen_address=changed))
+            click("Save", "button")
+            wait_accessible(lambda: any(obj.get_role_name() == "label" and changed in obj.get_name()
+                                        and "were changed elsewhere" in obj.get_name() for obj in objects()))
+            assert Atspi.Text.get_text(widget("Listening Address", "text").get_text_iface(), 0, -1) == changed
+            assert not saved_enabled()
+            no_execution_files()
+        click("Cancel", "button")
+        manager_page()
+
     settings_lock = local.settings_path.with_name(".settings.json.lock")
     with scenario("a preferences write failure preserves the draft and leaves the daemon disabled"):
         editor()

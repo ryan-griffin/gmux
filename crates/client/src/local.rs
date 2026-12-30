@@ -278,12 +278,13 @@ pub(crate) async fn stop(
             context,
         )
         .await?;
-    stop_after_hello(endpoint, hello, context).await
+    stop_after_hello(endpoint, hello, false, context).await
 }
 
 /// An absent local daemon is already stopped. Never retry after sending Hello.
 pub(crate) async fn stop_if_running(
     control: &Path,
+    if_idle: bool,
     context: &RequestContext,
 ) -> anyhow::Result<Option<gmux_protocol::control::StopReply>> {
     let Some(hello) = Endpoint::call_unix_if_running(
@@ -305,17 +306,21 @@ pub(crate) async fn stop_if_running(
         control.to_owned(),
         gmux_platform::unix::ipc::companion_at(control, ".stream"),
     );
-    stop_after_hello(&endpoint, hello, context).await.map(Some)
+    stop_after_hello(&endpoint, hello, if_idle, context)
+        .await
+        .map(Some)
 }
 
 async fn stop_after_hello(
     endpoint: &Endpoint,
     hello: serde_json::Value,
+    if_idle: bool,
     context: &RequestContext,
 ) -> anyhow::Result<gmux_protocol::control::StopReply> {
     stop_after_hello_with_timeout(
         endpoint,
         hello,
+        if_idle,
         context,
         gmux_protocol::network::CONTROL_TIMEOUT,
     )
@@ -325,6 +330,7 @@ async fn stop_after_hello(
 async fn stop_after_hello_with_timeout(
     endpoint: &Endpoint,
     hello: serde_json::Value,
+    if_idle: bool,
     context: &RequestContext,
     exit_timeout: Duration,
 ) -> anyhow::Result<gmux_protocol::control::StopReply> {
@@ -344,9 +350,12 @@ async fn stop_after_hello_with_timeout(
     // OwnedFd keeps the descriptor stable until its registration is dropped.
     let process = unsafe { tokio::io::unix::AsyncFd::register(OwnedFd::from_raw_fd(fd)) }?;
     let reply = endpoint
-        .execute_async(&ExecutionRequest::Stop, context)
+        .execute_async(&ExecutionRequest::Stop { if_idle }, context)
         .await?
         .into_stopped()?;
+    if !reply.ok {
+        return Ok(reply);
+    }
     if let Some(state) = &context.state {
         state.mark_forwarded_started(reply.warning.as_deref());
     }
@@ -548,7 +557,7 @@ mod tests {
                 process.kill().await.unwrap();
             });
             let mut stopping = runtime::spawn(async move {
-                stop_if_running(&control, &RequestContext::default()).await
+                stop_if_running(&control, false, &RequestContext::default()).await
             });
             tokio::time::timeout(Duration::from_secs(2), reply_received)
                 .await
@@ -620,6 +629,7 @@ mod tests {
             let err = stop_after_hello_with_timeout(
                 &endpoint,
                 serde_json::json!({"pid": pid}),
+                false,
                 &context,
                 Duration::from_millis(50),
             )
@@ -651,7 +661,7 @@ mod tests {
         runtime::block_on(async {
             let control = fixture.0.join("control");
             assert!(
-                stop_if_running(&control, &RequestContext::default())
+                stop_if_running(&control, false, &RequestContext::default())
                     .await
                     .unwrap()
                     .is_none()
@@ -675,7 +685,9 @@ mod tests {
                 cancellation: None,
                 state: Some(queued.state),
             };
-            let error = stop_if_running(&control, &context).await.unwrap_err();
+            let error = stop_if_running(&control, false, &context)
+                .await
+                .unwrap_err();
             assert_eq!(
                 error
                     .downcast_ref::<gmux_platform::unix::ipc::RequestTimeout>()
@@ -693,7 +705,7 @@ mod tests {
             );
             drop(listener);
             assert!(
-                stop_if_running(&control, &RequestContext::default())
+                stop_if_running(&control, false, &RequestContext::default())
                     .await
                     .unwrap()
                     .is_none()
@@ -721,6 +733,7 @@ mod tests {
                     Duration::from_secs(2),
                     stop_if_running(
                         &control,
+                        false,
                         &RequestContext::from_cancellation(Some(&cancellation)),
                     ),
                 )

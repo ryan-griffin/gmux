@@ -95,8 +95,14 @@ impl TerminalCommand {
     pub fn request(self) -> anyhow::Result<Value> {
         Ok(match self {
             Self::Split { pane, down } => serde_json::to_value(TabCommand::Split { pane, down })?,
-            Self::Close { pane } => serde_json::to_value(TabCommand::Close { pane })?,
-            Self::CloseTab { tab } => serde_json::to_value(TabCommand::CloseTab { tab })?,
+            Self::Close { pane } => serde_json::to_value(TabCommand::Close {
+                pane,
+                if_idle: false,
+            })?,
+            Self::CloseTab { tab } => serde_json::to_value(TabCommand::CloseTab {
+                tab,
+                if_idle: false,
+            })?,
             Self::Rename { tab, name } => serde_json::to_value(TabCommand::Rename { tab, name })?,
             Self::ResetName { tab } => serde_json::to_value(TabCommand::ResetName { tab })?,
             Self::Send { text, pane, enter } => serde_json::to_value(PaneRequest::Send {

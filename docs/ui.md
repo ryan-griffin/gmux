@@ -129,7 +129,9 @@ terminal sequence and rejects the alternate screen used by full-screen apps. Use
 Automatic Tab Name restores the active pane's automatic title.
 
 Closing a window detaches it. Close Pane, Close Tab, and Quit ask for
-confirmation when their affected panes have busy processes.
+confirmation when their affected panes have busy processes. The daemon checks
+again as it closes them, so Quit covers every local pane, including those the
+window does not show yet.
 
 ## Dialogs and accessibility
 
@@ -195,7 +197,12 @@ another window or the CLI changes workspace definitions, connection names,
 incoming connection settings, or saved remote connections. Renames update tab
 captions and filters in all windows.
 Connection editors enable Save when the form has a valid change. Reverting all
-values to their saved settings disables Save again.
+values to their saved settings disables Save again. Saving submits only the edited
+fields, so changes made elsewhere to other fields while the editor was open are kept.
+Saving that turns on Allow Remote Connections, or turns on Local Daemon while
+remote access is on, is refused if those settings changed since the editor loaded
+them. The form then shows the current values, keeping edited fields, and describes
+them in an error so they can be reviewed before saving again.
 
 Dialogs use libadwaita widgets. Startup errors use a parentless `AdwAlertDialog`
 registered with the application, since initialization can fail before a window

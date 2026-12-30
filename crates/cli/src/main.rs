@@ -328,24 +328,14 @@ fn run() -> anyhow::Result<()> {
                         "Use --listen-address for the local daemon's incoming address"
                     );
                     request["connection"] = json!("local");
-                    if remote_access.is_some()
-                        || listen_address.is_some()
-                        || authentication.is_some()
-                    {
-                        let current =
-                            gmux_client::connections::call(json!({"method":"remote-access-get"}))?;
-                        let mut config: gmux_protocol::network::RemoteAccess =
-                            serde_json::from_value(current["remote_access"].clone())?;
-                        if let Some(enabled) = remote_access {
-                            config.enabled = enabled;
-                        }
-                        if let Some(address) = listen_address {
-                            config.listen_address = address;
-                        }
-                        if let Some(authentication) = authentication {
-                            config.authentication = authentication;
-                        }
-                        request["remote_access"] = serde_json::to_value(config)?;
+                    let changes = gmux_protocol::network::RemoteAccessChanges {
+                        enabled: remote_access,
+                        listen_address,
+                        authentication,
+                        expected: None,
+                    };
+                    if !changes.is_empty() {
+                        request["remote_access"] = serde_json::to_value(changes)?;
                     }
                 } else {
                     anyhow::ensure!(

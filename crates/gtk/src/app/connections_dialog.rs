@@ -596,9 +596,13 @@ impl Ui {
                 ConfigurationRequest::ConnectionEdit {
                     connection: remote.name.clone(),
                     daemon: Some(remote.daemon),
-                    name: Some(Some(name.text().trim().to_owned())),
-                    address: Some(address.text().trim().to_owned()),
-                    authentication: Some(authentication),
+                    name: (name.text().trim() != remote.name)
+                        .then(|| Some(name.text().trim().to_owned())),
+                    address: (gmux_protocol::network::with_default_port(address.text().trim())
+                        != remote.address)
+                        .then(|| address.text().trim().to_owned()),
+                    authentication: (authentication != remote.authentication)
+                        .then_some(authentication),
                     remote_access: None,
                 }
             } else {
@@ -684,7 +688,6 @@ impl Ui {
         let (credentials, authentication, token, token_path) =
             authentication_fields(self, &remote_access.authentication);
         page.add(&credentials);
-        let original_address = remote_access.listen_address;
         let fields = LocalConnectionFields {
             connection: ConnectionFields {
                 name: name.downgrade(),
@@ -701,8 +704,9 @@ impl Ui {
         };
         let hostname = hostname.to_owned();
         let default_name = hostname.clone();
-        let original_name = current.to_owned();
-        let original_remote_access = remote_access.clone();
+        // The values the form's edits are relative to.
+        let original = Rc::new(RefCell::new((current.to_owned(), remote_access.clone())));
+        let saved = original.clone();
         let original_execution = self.settings.borrow().local_daemon_enabled;
         let validate_path = token_path.clone();
         let validate = Rc::new(move || {
@@ -734,6 +738,8 @@ impl Ui {
                 let address =
                     gmux_protocol::network::parse_listen_address(address.text().trim()).ok();
                 let token = token.text();
+                let original = original.borrow();
+                let (original_name, original_remote_access) = &*original;
                 let changed = execution.is_active() != original_execution
                     || name.trim() != original_name
                     || enabled.is_active() != original_remote_access.enabled
@@ -776,35 +782,82 @@ impl Ui {
         let default_button = save.downgrade();
         let weak = Rc::downgrade(self);
         let editor = management::EditorRequest::new(&dialog, &view, &save, &error);
+        let selector = authentication;
         save.connect_clicked(move |_| {
             let Some(ui) = weak.upgrade() else { return };
-            let authentication = match token_path.authentication(authentication.selected(), &token.text()) {
+            let authentication = match token_path.authentication(selector.selected(), &token.text()) {
                 Ok(value) => value,
                 Err(message) => { show_error(&error, message); return; }
             };
             editor.begin(Some("Saving…"));
-            let value = name.text();
-            let value = (value.trim() != hostname).then(|| value.trim().to_owned());
+            let (original_name, original_remote_access) = saved.borrow().clone();
+            let value = name.text().trim().to_owned();
+            let name = (value != original_name).then(|| (value != hostname).then(|| value.clone()));
             let abort = editor.clone();
             let editor = editor.clone();
             let finish = move |_: &Rc<Ui>, result| editor.finish(result);
-            let remote_access = gmux_protocol::network::RemoteAccess {
-                enabled: enabled.is_active(),
-                listen_address: gmux_protocol::network::parse_listen_address(address.text().trim()).unwrap_or(original_address),
-                authentication,
+            let changes = gmux_protocol::network::RemoteAccessChanges {
+                enabled: (enabled.is_active() != original_remote_access.enabled).then_some(enabled.is_active()),
+                listen_address: gmux_protocol::network::parse_listen_address(address.text().trim())
+                    .ok()
+                    .filter(|address| *address != original_remote_access.listen_address),
+                authentication: (authentication != original_remote_access.authentication).then_some(authentication),
+                expected: None,
             };
             let execution = local_connection.is_active();
             let execution_changed = execution != original_execution;
+            // Starting the listener, directly or with the daemon, needs the settings shown here.
+            let starts_listener = changes.enabled == Some(true) || (execution_changed && execution);
+            let request = gmux_protocol::network::RemoteAccessChanges {
+                expected: starts_listener.then_some(original_remote_access),
+                ..changes.clone()
+            };
+            let remote_access = (request != Default::default()).then_some(request);
+            let saved = saved.clone();
+            let rebase = {
+                let (enabled, address, authentication, token, token_path) =
+                    (enabled.clone(), address.clone(), selector.clone(), token.clone(), token_path.clone());
+                let (saved, changes, validate) = (saved.clone(), changes.clone(), validate.clone());
+                // Show the values saved elsewhere, except in fields with an unsaved edit.
+                move |current: &gmux_protocol::network::RemoteAccess| {
+                    saved.borrow_mut().1 = current.clone();
+                    if changes.enabled.is_none() {
+                        enabled.set_active(current.enabled);
+                    }
+                    if changes.listen_address.is_none() {
+                        address.set_text(display_address(&current.listen_address.to_string()));
+                    }
+                    if changes.authentication.is_none() {
+                        if let Authentication::Token { file } = &current.authentication {
+                            token_path.set(&token, file);
+                        }
+                        authentication.set_selected((current.authentication != Authentication::None).into());
+                    }
+                    validate();
+                }
+            };
             let confirm_stop = execution_changed && !execution && ui.settings.borrow().local_daemon_enabled;
             let apply = move |ui: &Rc<Ui>| {
                 ui.request_configuration(
-                    ConfigurationRequest::ConnectionEdit { connection: "local".into(), daemon: None, name: Some(value), address: None, authentication: None, remote_access: Some(remote_access) },
-                    move |ui, result| match result {
-                        Ok(_) if execution_changed && execution != ui.settings.borrow().local_daemon_enabled => {
-                            ui.set_local_daemon_enabled(execution, finish);
+                    ConfigurationRequest::ConnectionEdit { connection: "local".into(), daemon: None, name, address: None, authentication: None, remote_access },
+                    move |ui, result| {
+                        if let Err(mut error) = result {
+                            if let Some(conflict) = error.downcast_ref::<gmux_protocol::network::RemoteAccessConflict>() {
+                                rebase(&conflict.current);
+                                error = anyhow::anyhow!("{conflict}. Review the settings below before saving any changes");
+                            }
+                            return finish(ui, Err(error));
                         }
-                        Ok(_) => finish(ui, Ok(())),
-                        Err(error) => finish(ui, Err(error)),
+                        if execution_changed && execution != ui.settings.borrow().local_daemon_enabled {
+                            // The editor stays open if this fails, and could undo what is now saved.
+                            let mut saved = saved.borrow_mut();
+                            saved.0 = value;
+                            changes.apply(&mut saved.1);
+                            drop(saved);
+                            ui.set_local_daemon_enabled(execution, finish);
+                        } else {
+                            finish(ui, Ok(()));
+                        }
                     },
                 );
             };

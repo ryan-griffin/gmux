@@ -616,12 +616,18 @@ impl Daemon {
                 let directory = self.sessions[&target].directory().to_path_buf();
                 return self.launch(pane, tab, directory, Creation::Split { target, down });
             }
-            ExecutionRequest::Close { pane } => {
+            ExecutionRequest::Close { pane, if_idle } => {
+                if if_idle && self.any_busy(&[pane]) {
+                    return Ok(Self::refused_close());
+                }
                 self.close(pane);
                 return Ok(self.completed_mutation());
             }
-            ExecutionRequest::CloseTab { tab } => {
+            ExecutionRequest::CloseTab { tab, if_idle } => {
                 let panes = find_tab(&mut self.state.tabs, tab)?.layout.ids();
+                if if_idle && self.any_busy(&panes) {
+                    return Ok(Self::refused_close());
+                }
                 for pane in panes {
                     self.close(pane);
                 }
@@ -716,14 +722,9 @@ impl Daemon {
                     "git": self.git.as_ref().map_or_else(crate::branch::Stats::default, crate::branch::Service::stats),
                 }))))
             }
-            ExecutionRequest::Busy { panes: ids } => {
-                let busy = ids.into_iter().any(|id| {
-                    self.sessions
-                        .get_mut(&id)
-                        .is_some_and(TerminalSession::busy_for_close)
-                });
+            ExecutionRequest::Busy { panes } => {
                 Ok(ControlValue::Execution(ExecutionReply::Busy(BusyReply {
-                    busy,
+                    busy: self.any_busy(&panes),
                 })))
             }
             ExecutionRequest::State => {
@@ -796,7 +797,16 @@ impl Daemon {
                     .read(ansi, start, end)?
                     .into(),
             ))),
-            ExecutionRequest::Stop => {
+            ExecutionRequest::Stop { if_idle } => {
+                let panes: Vec<_> = self.sessions.keys().copied().collect();
+                if if_idle && self.any_busy(&panes) {
+                    return Ok(ControlStep::Done(Mutation::unchanged(
+                        ControlValue::Execution(ExecutionReply::Stopped(StopReply {
+                            ok: false,
+                            warning: None,
+                        })),
+                    )));
+                }
                 let Mutation { value, effects } = self.shutdown();
                 return Ok(ControlStep::Done(Mutation {
                     value: ControlValue::Execution(ExecutionReply::Stopped(value)),
@@ -835,6 +845,18 @@ impl Daemon {
             }
         };
         Ok(ControlStep::Done(Mutation::unchanged(value?)))
+    }
+    fn any_busy(&mut self, panes: &[u64]) -> bool {
+        panes.iter().any(|id| {
+            self.sessions
+                .get_mut(id)
+                .is_some_and(TerminalSession::busy_for_close)
+        })
+    }
+    fn refused_close() -> ControlStep {
+        ControlStep::Done(Mutation::unchanged(ControlValue::Command(
+            CommandOutput::Done { ok: false }.into(),
+        )))
     }
     fn completed_mutation(&mut self) -> ControlStep {
         ControlStep::Done(self.execution_mutation(ControlValue::Command(

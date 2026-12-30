@@ -166,10 +166,11 @@ impl Ui {
     pub(super) fn request_stop(
         self: &Rc<Self>,
         state: Option<gmux_platform::unix::ipc::RequestState>,
+        if_idle: bool,
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<gmux_protocol::control::StopReply>) + 'static,
     ) {
         self.request_reply(
-            ConfigurationRequest::LocalDaemonStop,
+            ConfigurationRequest::LocalDaemonStop { if_idle },
             state,
             move |ui, result| {
                 callback(
@@ -256,7 +257,7 @@ impl Ui {
                 ui.start_local(finish);
             } else {
                 ui.save_session();
-                ui.request_stop(None, move |ui, result| {
+                ui.request_stop(None, false, move |ui, result| {
                     let result = result.map(|_| {
                         ui.each_window(|window| {
                             window.sessions.borrow_mut().disable_local();

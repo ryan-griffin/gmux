@@ -26,7 +26,7 @@ struct State {
     dispatch: Option<server::Dispatch>,
 }
 struct Update {
-    config: gmux_protocol::network::RemoteAccess,
+    changes: gmux_protocol::network::RemoteAccessChanges,
     reply: mpsc::SyncSender<Value>,
     state: gmux_platform::unix::ipc::RequestState,
 }
@@ -39,7 +39,7 @@ struct Worker {
 enum Request {
     RemoteAccessGet,
     RemoteAccessSet {
-        remote_access: gmux_protocol::network::RemoteAccess,
+        remote_access: gmux_protocol::network::RemoteAccessChanges,
     },
 }
 impl Default for RemoteAccess {
@@ -104,7 +104,7 @@ impl RemoteAccess {
                         .as_ref()
                         .unwrap()
                         .try_send(Update {
-                            config: remote_access,
+                            changes: remote_access,
                             reply: request.reply.clone(),
                             state: request.state,
                         })
@@ -234,11 +234,26 @@ impl Worker {
                 if !update.state.begin() {
                     continue;
                 }
-                let result = state.set(update.config, daemon, &save);
+                // Merge here, after every earlier update has been applied.
+                let check_only = update.changes.is_empty();
+                let config = match update.changes.merge(&state.config) {
+                    Ok(config) => config,
+                    Err(conflict) => {
+                        let _ = update
+                            .reply
+                            .try_send(json!({"daemon":daemon,"conflict":conflict.current}));
+                        continue;
+                    }
+                };
+                let result = if check_only {
+                    Ok(())
+                } else {
+                    state.set(config, daemon, &save)
+                };
                 *status.lock().unwrap() = state.status();
                 let response = match result {
-                    Ok(()) => json!({"ok":true,"daemon":daemon}),
-                    Err(error) => json!({"error":error.to_string()}),
+                    Ok(()) => json!({"ok":true,"daemon":daemon,"remote_access":state.config}),
+                    Err(error) => json!({"error":format!("{error:#}")}),
                 };
                 let _ = update.reply.try_send(response);
             }
@@ -283,10 +298,9 @@ mod tests {
                 }
                 Ok(())
             });
-        let config = |port| gmux_protocol::network::RemoteAccess {
-            enabled: false,
-            listen_address: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-            authentication: gmux_protocol::network::Authentication::None,
+        let changes = |port| gmux_protocol::network::RemoteAccessChanges {
+            listen_address: Some(std::net::SocketAddr::from(([127, 0, 0, 1], port))),
+            ..Default::default()
         };
         let (first_reply, first_rx) = mpsc::sync_channel(1);
         let (expired_reply, expired_rx) = mpsc::sync_channel(1);
@@ -300,7 +314,7 @@ mod tests {
         ] {
             sender
                 .send(Update {
-                    config: config(port),
+                    changes: changes(port),
                     reply,
                     state: gmux_platform::unix::ipc::RequestState::with_deadline(state_deadline),
                 })

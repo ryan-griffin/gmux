@@ -107,13 +107,14 @@ pub enum ConfigurationRequest {
     ConnectionList,
     RemoteAccessGet,
     RemoteAccessSet {
-        remote_access: gmux_protocol::network::RemoteAccess,
+        remote_access: gmux_protocol::network::RemoteAccessChanges,
     },
     ConnectionAdd {
         name: Option<String>,
         address: String,
         authentication: Authentication,
     },
+    /// Omitted fields keep their saved values.
     ConnectionEdit {
         connection: String,
         daemon: Option<DaemonId>,
@@ -121,14 +122,18 @@ pub enum ConfigurationRequest {
         name: Option<Option<String>>,
         address: Option<String>,
         authentication: Option<Authentication>,
-        remote_access: Option<gmux_protocol::network::RemoteAccess>,
+        remote_access: Option<gmux_protocol::network::RemoteAccessChanges>,
     },
     ConnectionRemove {
         connection: String,
         daemon: Option<DaemonId>,
     },
     LocalDaemonStart,
-    LocalDaemonStop,
+    LocalDaemonStop {
+        /// Keep the daemon running, and reply with `ok` false, if any pane is busy.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        if_idle: bool,
+    },
 }
 
 // JSON forwarding exists only at the CLI/RPC boundary, never in typed work queues.
@@ -272,10 +277,13 @@ pub async fn request_async(
             }
             Ok(Reply::Configuration(state))
         }
-        ConfigurationRequest::LocalDaemonStop => {
-            let stopped =
-                crate::local::stop_if_running(&gmux_platform::unix::ipc::socket_path(), &context)
-                    .await?;
+        ConfigurationRequest::LocalDaemonStop { if_idle } => {
+            let stopped = crate::local::stop_if_running(
+                &gmux_platform::unix::ipc::socket_path(),
+                if_idle,
+                &context,
+            )
+            .await?;
             Ok(Reply::Execution(match stopped {
                 Some(reply) => gmux_protocol::control::ExecutionReply::Stopped(reply),
                 None => gmux_protocol::control::ExecutionReply::Done(
@@ -359,10 +367,9 @@ fn configure(
         }
         ConfigurationRequest::RemoteAccessGet => remote_access_status(cancellation)?,
         ConfigurationRequest::RemoteAccessSet { remote_access } => {
-            set_remote_access(&remote_access, cancellation)?;
-            json!({"remote_access":remote_access})
+            json!({"remote_access":set_remote_access(remote_access, cancellation)?})
         }
-        ConfigurationRequest::LocalDaemonStart | ConfigurationRequest::LocalDaemonStop => {
+        ConfigurationRequest::LocalDaemonStart | ConfigurationRequest::LocalDaemonStop { .. } => {
             unreachable!("Local lifecycle requests are routed asynchronously")
         }
         ConfigurationRequest::ConnectionAdd {
@@ -449,7 +456,16 @@ fn configure(
             authentication,
             remote_access,
         } => {
-            if Catalog::selects_local(&connection)? {
+            // An editor pins the daemon, which finds a connection renamed since it opened
+            // and tells a remote apart from this computer when they share a name.
+            let pinned = match daemon {
+                Some(daemon) if connection != "local" => Catalog::load()?
+                    .remotes
+                    .into_iter()
+                    .find(|r| r.daemon == daemon),
+                _ => None,
+            };
+            if pinned.is_none() && Catalog::selects_local(&connection)? {
                 anyhow::ensure!(daemon.is_none(), "Remote connection identity changed");
                 anyhow::ensure!(
                     address.is_none() && authentication.is_none(),
@@ -477,18 +493,15 @@ fn configure(
                         || {
                             // Both inputs and the catalog's file write are prepared
                             // before changing the daemon; publish the name last.
-                            if let Some(remote_access) = &remote_access {
-                                set_remote_access(remote_access, cancellation)?;
+                            if let Some(changes) = remote_access {
+                                result["remote_access"] = set_remote_access(changes, cancellation)?;
                             }
                             Ok(())
                         },
                     )?;
                     result["name"] = json!(name);
-                } else if let Some(remote_access) = &remote_access {
-                    set_remote_access(remote_access, cancellation)?;
-                }
-                if let Some(remote_access) = remote_access {
-                    result["remote_access"] = serde_json::to_value(remote_access)?;
+                } else if let Some(changes) = remote_access {
+                    result["remote_access"] = set_remote_access(changes, cancellation)?;
                 }
                 result
             } else {
@@ -496,23 +509,29 @@ fn configure(
                     remote_access.is_none(),
                     "Remote access settings belong to the local connection"
                 );
-                let original = Catalog::load()?.remote(&connection, daemon)?.clone();
-                let mut remote = original.clone();
-                if let Some(name) = name {
-                    remote.name =
-                        name.context("Only the local connection can use this computer's hostname")?;
+                let original = match pinned {
+                    Some(remote) => remote,
+                    None => Catalog::load()?.remote(&connection, daemon)?.clone(),
+                };
+                let name = name
+                    .map(|name| {
+                        name.context("Only the local connection can use this computer's hostname")
+                    })
+                    .transpose()?;
+                if let Some(name) = &name {
+                    validate_name(name)?;
                 }
+                let mut remote = original.clone();
                 if let Some(a) = address {
                     remote.address = gmux_protocol::network::with_default_port(&a).into_owned();
                 }
                 if let Some(a) = authentication {
                     remote.authentication = a;
                 }
-                validate_name(&remote.name)?;
                 validate_address(&remote.address)?;
-                if remote.address != original.address
-                    || remote.authentication != original.authentication
-                {
+                let reconnect = remote.address != original.address
+                    || remote.authentication != original.authentication;
+                if reconnect {
                     let client = network::Client::connect_cancellable(
                         &remote.address,
                         &crate::network::credentials(&remote.authentication)?,
@@ -525,27 +544,37 @@ fn configure(
                     c.check()?;
                 }
                 Catalog::edit(|catalog| {
-                    anyhow::ensure!(
-                        remote.name != "local"
-                            && remote.name != catalog.local_name()
-                            && !catalog
-                                .remotes
-                                .iter()
-                                .any(|r| r.daemon != remote.daemon && r.name == remote.name),
-                        "Connection name is already in use"
-                    );
+                    if let Some(name) = &name {
+                        anyhow::ensure!(
+                            name != "local"
+                                && name != catalog.local_name()
+                                && !catalog
+                                    .remotes
+                                    .iter()
+                                    .any(|r| r.daemon != original.daemon && r.name == *name),
+                            "Connection name is already in use"
+                        );
+                    }
                     let saved = catalog
                         .remotes
                         .iter_mut()
                         .find(|r| r.daemon == original.daemon)
                         .context("Connection was removed while editing")?;
-                    anyhow::ensure!(
-                        *saved == original,
-                        "Connection changed while editing; reopen its editor"
-                    );
-                    let result = json!({"name":remote.name,"daemon":remote.daemon});
-                    *saved = remote;
-                    Ok(result)
+                    if let Some(name) = name {
+                        saved.name = name;
+                    }
+                    if reconnect {
+                        // The address and authentication were only checked together.
+                        anyhow::ensure!(
+                            saved.address == original.address
+                                && saved.authentication == original.authentication,
+                            "Connection changed while it was being checked. Try again"
+                        );
+                        saved.address = remote.address;
+                        saved.authentication = remote.authentication;
+                        saved.machine_kind = remote.machine_kind;
+                    }
+                    Ok(json!({"name":saved.name,"daemon":saved.daemon}))
                 })?
             }
         }
@@ -588,34 +617,44 @@ fn remote_access_status(
     Ok(result)
 }
 
+/// Merge the changes where saves are serialized: in the daemon, or under its
+/// state lock while it is stopped. Returns the saved configuration.
 fn set_remote_access(
-    remote_access: &gmux_protocol::network::RemoteAccess,
+    changes: gmux_protocol::network::RemoteAccessChanges,
     cancellation: Option<&gmux_platform::unix::ipc::Cancellation>,
-) -> anyhow::Result<()> {
-    if remote_access.enabled {
-        gmux_platform::unix::network::token(&remote_access.authentication)?;
-    }
-    if gmux_platform::unix::ipc::call_if_running(
+) -> anyhow::Result<Value> {
+    if let Some(mut reply) = gmux_platform::unix::ipc::call_if_running(
         &gmux_platform::unix::ipc::socket_path(),
-        json!({"method":"remote-access-set","remote_access":remote_access}),
+        json!({"method":"remote-access-set","remote_access":changes}),
         cancellation,
-    )?
-    .is_none()
-    {
-        storage::with_state_lock("remote-access.json", |path| {
-            let directory = storage::config_dir();
-            let state = storage::try_lock_daemon_state(&directory)?.context(
-                "The daemon state is in use. Check GMUX_SOCKET before changing remote access.",
-            )?;
-            // Save through the locked directory unless a symlink leads elsewhere.
-            if path == directory.join("remote-access.json") {
-                storage::save_locked_at(&state.path().join("remote-access.json"), remote_access)
-            } else {
-                storage::save_locked_at(path, remote_access)
-            }
-        })?;
+    )? {
+        if let Some(current) = reply.get_mut("conflict") {
+            let current = serde_json::from_value(current.take())?;
+            return Err(gmux_protocol::network::RemoteAccessConflict { current }.into());
+        }
+        return Ok(reply["remote_access"].take());
     }
-    Ok(())
+    storage::with_state_lock("remote-access.json", |path| {
+        let directory = storage::config_dir();
+        let state = storage::try_lock_daemon_state(&directory)?.context(
+            "The daemon state is in use. Check GMUX_SOCKET before changing remote access.",
+        )?;
+        // Save through the locked directory unless a symlink leads elsewhere.
+        let path = if path == directory.join("remote-access.json") {
+            state.path().join("remote-access.json")
+        } else {
+            path.to_owned()
+        };
+        let check_only = changes.is_empty();
+        let config = changes.merge(&storage::load_at(&path)?)?;
+        if !check_only {
+            if config.enabled {
+                gmux_platform::unix::network::token(&config.authentication)?;
+            }
+            storage::save_locked_at(&path, &config)?;
+        }
+        Ok(serde_json::to_value(config)?)
+    })
 }
 
 fn check_not_local(remote: DaemonId, identity_path: &std::path::Path) -> anyhow::Result<()> {
