@@ -1011,10 +1011,30 @@ fn state_from_another_daemon_stops_recovery_without_replacing_the_local_view() {
 #[test]
 fn exits_arrive_for_unattached_panes_and_survive_update_coalescing() {
     let (mut manager, sender, session) = manager();
-    for (id, exited) in [(2, false), (2, true), (1, true), (1, false)] {
+    let result = gmux_protocol::program_status::Summary {
+        record: gmux_protocol::program_status::Record {
+            id: String::new(),
+            state: gmux_protocol::program_status::State::Done,
+            kind: None,
+            progress: None,
+            app: None,
+            title: String::new(),
+            message: String::new(),
+        },
+        count: 1,
+    };
+    for (id, exited, result) in [
+        (2, false, None),
+        (2, true, None),
+        (1, true, None),
+        (1, false, None),
+        // The daemon keeps this pane, so its exit does not close it.
+        (3, true, Some(result)),
+    ] {
         let mut meta = session.borrow().viewport.meta.clone();
         meta.id = id;
         meta.exited = exited;
+        meta.program_status = result;
         send_pane(
             &sender,
             PaneHeader {
@@ -1026,8 +1046,8 @@ fn exits_arrive_for_unattached_panes_and_survive_update_coalescing() {
     }
     let updates = manager.poll();
     assert_eq!(updates.len(), 2);
-    assert!(updates[&1].exited);
-    assert!(updates[&2].exited);
+    assert!(updates[&1].closed);
+    assert!(updates[&2].closed);
     assert!(!manager.sessions.contains_key(&2));
     assert!(!manager.metadata.contains_key(&2));
     assert!(manager.poll().is_empty());
@@ -1067,7 +1087,7 @@ fn unattached_notifications_arrive_in_order_without_empty_metadata_updates() {
             Notification::new("Job", "second")
         ]
     );
-    assert!(updates[&2].exited);
+    assert!(updates[&2].closed);
     assert!(!manager.sessions.contains_key(&2));
     assert!(!manager.metadata.contains_key(&2));
     assert!(manager.poll().is_empty());
@@ -1868,6 +1888,7 @@ fn key_actions_survive_the_frontend_command_queue() {
                     physical: 2,
                     unshifted: 49,
                     consumed_mods: 1,
+                    modifier: false,
                 },
                 33,
                 action,

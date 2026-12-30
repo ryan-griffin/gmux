@@ -3885,6 +3885,7 @@ mod tests {
                 physical,
                 unshifted: unshifted as u32,
                 consumed_mods: mods & 1,
+                modifier: false,
             };
             assert_eq!(engine.key("", layout, mods, Press, text), press.as_bytes());
             assert_eq!(
@@ -3896,6 +3897,7 @@ mod tests {
             physical: 46,
             unshifted: 'с' as u32,
             consumed_mods: 0,
+            modifier: false,
         };
         assert_eq!(
             engine.key("", russian, 0, Release, ""),

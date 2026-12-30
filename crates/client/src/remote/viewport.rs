@@ -178,7 +178,7 @@ impl Viewport {
             false
         };
         let mut update = SessionUpdate {
-            exited: packet.header.meta.exited,
+            closed: packet.header.meta.closed(),
             notifications: packet.header.notifications,
             directory_changed: self.meta.directory != packet.header.meta.directory,
             progress_changed: self.meta.progress != packet.header.meta.progress,

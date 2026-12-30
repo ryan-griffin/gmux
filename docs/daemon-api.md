@@ -101,10 +101,10 @@ port. Omitting the port uses `network::DEFAULT_PORT`, which is `7331`. Use
 
 TCP listening is opt-in. The connection begins with one newline-terminated JSON
 handshake. The request limit is 4 KiB and the reply limit is 32 KiB, including
-the newline. The current protocol version is 57.
+the newline. The current protocol version is 58.
 
 ```json
-{"version":57,"channel":"control","token":"shared-token","daemon":"expected-identity"}
+{"version":58,"channel":"control","token":"shared-token","daemon":"expected-identity"}
 ```
 
 Choose `control` or `stream` for `channel`. Omit `token` for a listener configured
@@ -258,7 +258,7 @@ when no daemon is running, so local execution can be disabled after a failed sta
 Send this after the TCP stream handshake, or alongside it:
 
 ```json
-{"method":"attach","version":57,"daemon":"returned-identity"}
+{"method":"attach","version":58,"daemon":"returned-identity"}
 {"method":"subscribe","panes":[2]}
 {"method":"resize","pane":2,"cols":80,"rows":24}
 ```
@@ -279,6 +279,9 @@ potentially visible if any such window subscribes to it, regardless of focus.
 
 Use `input` with a byte array to write terminal input, or `key`, `mouse`, and
 `paste` for terminal-aware input. `focused` declares the connection's focus.
+`focus-report` tells a pane's program that the pane gained or lost keyboard focus,
+as `{"method":"focus-report","pane":2,"focused":true}`. The daemon forwards it only
+if the program requested focus reports.
 Each `key` requires `action`: `"press"`, `"repeat"`, or `"release"`, alongside
 optional `name`, `physical`, `unshifted`, `consumed_mods`, `mods`, and `text`.
 `physical` is a Linux evdev keycode, independent of the layout. `unshifted` is
@@ -293,7 +296,10 @@ Modifier bits are Shift `1`, Control `2`, Alt `4`, Super `8`, Caps Lock `16`,
 and Num Lock `32`. `consumed_mods` uses the same bits for modifiers used to
 produce text. Lock bits describe the active state, including on subsequent keys.
 Callers without a native event should omit physical/layout information they
-cannot supply. A text-only commit uses `name: ""`, zero modifiers and layout
+cannot supply. Set `modifier` to `true` for a key that only changes modifier or
+lock state, so that pressing it does not
+[acknowledge a program's result](program-status.md#lifetime-and-limits). It defaults
+to `false`. A text-only commit uses `name: ""`, zero modifiers and layout
 fields, and `action: "press"`. Gmux does not guess a US physical key or lowercase
 produced text. See [keyboard input](keyboard.md) for platform limits.
 
@@ -663,7 +669,7 @@ start as zeros in each record.
 Length zero represents an empty cell. Lengths above 260, malformed UTF-8,
 embedded NUL, unknown kinds, empty runs, and runs beyond the record's cell count
 are rejected, as are truncated and trailing cell data. This is stream protocol
-version 57. Clients must match the daemon's version.
+version 58. Clients must match the daemon's version.
 
 Flag bits 0-5 mean bold, italic, faint, blink, strike, and invisible.
 Bits 6 and 7 mark wide-character spacer tails and heads. These native layout

@@ -273,5 +273,5 @@ fn a_started_session_is_polled_without_an_event() {
     // The background process keeps the terminal open, so the exit is not a hangup.
     let mut session = start(1, &directory.0, "trap '' HUP; sleep 5 & exit 0");
     assert!(session.needs_output_poll());
-    wait_for(|| session.poll().exited);
+    wait_for(|| session.poll().closed);
 }

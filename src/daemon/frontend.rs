@@ -1271,9 +1271,11 @@ impl Daemon {
         }
         let session = self.sessions.get_mut(&id).unwrap();
         // Only an interaction delivered by a viewing frontend acknowledges a
-        // result. Focus/read synchronization and CLI sends do not consume it.
+        // result. Modifiers, focus/read synchronization and CLI sends do not consume it.
         let interaction = match &command {
-            StreamCommand::Key { action, .. } => *action != KeyAction::Release,
+            StreamCommand::Key { action, layout, .. } => {
+                *action != KeyAction::Release && !layout.modifier
+            }
             StreamCommand::Input { bytes } => !bytes.is_empty(),
             StreamCommand::Paste { text, .. } => !text.is_empty(),
             _ => false,
@@ -1284,7 +1286,15 @@ impl Daemon {
                 self.acknowledged_exits.push(id);
             }
         }
-        if interaction && session.exited() {
+        if session.exited()
+            && matches!(
+                command,
+                StreamCommand::Key { .. }
+                    | StreamCommand::Input { .. }
+                    | StreamCommand::Paste { .. }
+                    | StreamCommand::FocusReport { .. }
+            )
+        {
             return Ok(());
         }
         let pane = frontend.panes.entry(id).or_default();
@@ -1303,6 +1313,11 @@ impl Daemon {
         let mut copy = None;
         match command {
             StreamCommand::Input { bytes } => session.send(&bytes)?,
+            StreamCommand::FocusReport { focused } => {
+                if session.mode(1004) {
+                    session.send(if focused { b"\x1b[I" } else { b"\x1b[O" })?;
+                }
+            }
             StreamCommand::Paste { text, options } => {
                 anyhow::ensure!(
                     text.len() <= transport::MAX_PASTE,

@@ -282,7 +282,7 @@ fn stream_loss_updates_local_and_remote_status_without_discarding_cached_executi
                 if host != 0 {
                     let pane = PaneRef { daemon, id: 2 };
                     assert!(!updates[&pane].errors.is_empty());
-                    assert!(!updates[&pane].exited);
+                    assert!(!updates[&pane].closed);
                 }
                 break;
             }

@@ -978,7 +978,7 @@ impl TerminalSession {
         }
         update.progress_changed = self.engine.take_progress_changed();
         update.program_status_changed = self.engine.program_status_mut().take_changed();
-        update.exited = self.exited;
+        update.closed = self.exited && !self.retain_exited();
         update
     }
 
@@ -1418,7 +1418,7 @@ mod tests {
                 .is_some()
         });
         // An expired deadline forces a yield after the first read, before EAGAIN.
-        assert!(!session.poll_until(Instant::now()).exited);
+        assert!(!session.poll_until(Instant::now()).closed);
         assert!(session.needs_output_poll());
         let (fd, events) = session.poll_fd().unwrap();
         let mut ready = libc::pollfd {
@@ -1427,7 +1427,7 @@ mod tests {
             revents: 0,
         };
         assert_eq!(unsafe { libc::poll(&mut ready, 1, 0) }, 0);
-        assert!(session.poll_until(Instant::now()).exited);
+        assert!(session.poll_until(Instant::now()).closed);
         assert!(!session.needs_output_poll());
         assert!(session.pty.is_none());
         assert!(session.text().unwrap().contains("FINAL"));
@@ -1444,7 +1444,7 @@ mod tests {
         });
         assert!(!session.output_tail.is_empty());
         assert!(session.take_read_request().is_some());
-        wait_for(|| session.poll().exited);
+        wait_for(|| session.poll().closed);
         assert_eq!(session.read_pending(), 0);
         assert!(session.text().unwrap().contains("TAIL"));
     }
@@ -1549,7 +1549,7 @@ mod tests {
             session.progress().active()
         });
         session.send_text("exit", true).unwrap();
-        wait_for(|| session.poll().exited);
+        wait_for(|| session.poll().closed);
         assert_eq!(session.progress(), Default::default());
         assert!(session.progress_deadline().is_none());
     }
@@ -1567,13 +1567,16 @@ mod tests {
             session.program_status().is_some_and(|s| s.count == 1)
         });
         session.send_text("exit", true).unwrap();
-        wait_for(|| session.poll().exited);
+        wait_for(|| {
+            assert!(!session.poll().closed);
+            session.exited()
+        });
         assert!(session.retain_exited());
         assert!(session.poll_fd().is_none());
         assert_eq!(session.program_status().unwrap().record.id, "result");
         assert_eq!(session.program_status().unwrap().count, 1);
         assert!(session.acknowledge_program_status());
-        assert!(!session.retain_exited());
+        assert!(session.poll().closed);
         assert!(session.program_status().is_none());
     }
 
@@ -1592,8 +1595,8 @@ mod tests {
         session.send_text("exit", true).unwrap();
         wait_for(|| {
             let update = session.poll();
-            assert!(update.changed || !update.exited);
-            update.exited
+            assert!(update.changed || !session.exited());
+            session.exited()
         });
     }
 

@@ -584,7 +584,9 @@ impl Terminal {
             .set_enabled(self.selection.borrow().is_some());
         let formats = self.area.clipboard().formats();
         self.paste_action.set_enabled(
-            formats.contains_type(String::static_type()) || !formats.mime_types().is_empty(),
+            !self.exited()
+                && (formats.contains_type(String::static_type())
+                    || !formats.mime_types().is_empty()),
         );
         self.context_menu.set_pointing_to(Some(&gdk::Rectangle::new(
             x.round().clamp(0.0, self.area.width().max(1) as f64 - 1.0) as i32,
@@ -594,9 +596,6 @@ impl Terminal {
         )));
         self.context_menu.popup();
         self.refresh_link_hover();
-    }
-    pub fn send(&self, bytes: &[u8]) -> anyhow::Result<()> {
-        self.session.borrow().send(bytes)
     }
     fn key_input(&self, name: &str, layout: KeyLayout, mods: u16, action: KeyAction, text: &str) {
         if action != KeyAction::Release {
@@ -753,6 +752,9 @@ impl Terminal {
             };
             self.sync_chrome(frame);
             let exited = self.exited();
+            if exited {
+                self.paste_action.set_enabled(false);
+            }
             let password_input = frame.cursor_password_input && !exited;
             if self.password_input.replace(password_input) != password_input {
                 let (purpose, hints) = if password_input {
@@ -984,6 +986,10 @@ impl Terminal {
         }
     }
     fn paste_from(self: &Rc<Self>, clipboard: &gdk::Clipboard) {
+        // A retained pane keeps its view and result, and has no program to paste into.
+        if self.exited() {
+            return;
+        }
         self.stop_selection_drag();
         self.selection.borrow_mut().take();
         let _ = self.session.borrow().clear_selection();
