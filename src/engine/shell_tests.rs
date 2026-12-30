@@ -285,6 +285,22 @@ fn clear_screen_keeps_input_at_a_secondary_prompt_after_a_pasted_command_ran() {
 }
 
 #[test]
+fn clear_screen_keeps_text_from_prompt_hooks_out_of_the_next_output() {
+    let mut e = terminal();
+    let hook = b"\x1b]133;D;0\x07hook\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07";
+    e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07old\r\n\x1b]133;C\x07out\r\n");
+    e.write(hook);
+    e.write(b"ne");
+    e.clear_screen().unwrap();
+    assert_eq!(e.text().unwrap(), "$ ne");
+    // A redraw of the kept prompt, then a command.
+    e.write(b"\r\x1b]133;P;k=i\x07$ \x1b]133;B\x07new\r\n\x1b]133;C\x07new\r\n");
+    e.write(hook);
+    e.select_output(None).unwrap();
+    assert_eq!(e.copy().unwrap(), "new");
+}
+
+#[test]
 fn clear_screen_keeps_only_the_cursor_line_without_an_open_prompt() {
     let mut e = terminal();
     e.write(b"old\r\nold\r\nold\r\n$ 1234567890abcdef");
