@@ -1742,11 +1742,12 @@ finally:
             for focused, query, expected in [
                 (pane, "apple", {(pane, "a")}),
                 (other, "pear", {(other, "p")}),
-                (pane, "pear", {(pane, "p"), (other, "p")}),
+                (pane, None, {(pane, "p"), (other, "p")}),
                 (other, "", set()),
             ]:
                 rpc("focus", pane=focused)
-                assert Atspi.EditableText.set_text_contents(search_entry.get_editable_text_iface(), query)
+                if query is not None:
+                    assert Atspi.EditableText.set_text_contents(search_entry.get_editable_text_iface(), query)
                 wait_for(lambda: matches() == expected, message=f"Find {query!r} left other matches highlighted")
             rpc("action", name="find")
             assert rpc("status")["local_clients"] and app.poll() is None
