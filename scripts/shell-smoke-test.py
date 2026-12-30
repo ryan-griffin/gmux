@@ -200,6 +200,84 @@ for shell, options in [("bash", {}), ("bash", dict(array=True)),
     shell_fixture(shell, **options)
 
 
+def busy_state(shell, integration):
+    """Closing a pane asks for confirmation exactly when `_busy` reports true."""
+    executable = shutil.which(shell)
+    assert executable, f"Install {shell} to run the shell integration suite"
+    label = f"{shell}, integration={integration}:"
+    with AppFixture(prefix=f"gmux-{shell}-busy-") as f:
+        f.env.update(SHELL=executable, ZDOTDIR=str(f.home), GMUX_RESOURCES_DIR=str(root / "data"),
+                     GMUX_SHELL_INTEGRATION=str(int(integration)))
+        startup = f.home / (".zshrc" if shell == "zsh" else ".bashrc")
+        prompt = "PS1='GMUX-PROMPT> '\n"
+        startup.write_text(prompt)
+        (f.home / ".bash_profile").write_text(". ~/.bashrc\n")
+        (f.home / "wait.sh").write_text("echo READY\nsleep 100\n")
+        f.start(binary, "serve", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait_for(lambda: f.rpc("status"))
+        busy = lambda: f.rpc("_busy", panes=[pane])["busy"]
+        shows = lambda text: text in f.rpc("read", pane=pane)["text"].splitlines()
+
+        at_prompt = lambda: f.rpc("read", pane=pane)["text"].rstrip().endswith("GMUX-PROMPT>")
+
+        def send(text, enter=True):
+            f.rpc("send", pane=pane, text=text, enter=enter)
+
+        # The program itself reports that it is ready for keys such as Ctrl+Z.
+        foreground = "sh -c 'echo READY; exec sleep 100'"
+        pane = f.rpc("new", directory=str(f.home))["pane"]
+        wait_for(at_prompt)
+        with scenario(f"{label} background and suspended jobs are busy until they end"):
+            assert not busy()
+            send("sleep 100 &")
+            wait_for(busy)
+            assert f.rpc("metadata", pane=pane)["meta"]["busy"]
+            send("kill %1")
+            wait_for(lambda: not busy())
+            send(foreground)
+            wait_for(lambda: shows("READY"))
+            send("\x1a", enter=False)
+            wait_for(at_prompt)
+            assert busy()
+            send("kill %1")
+            wait_for(lambda: not busy())
+        with scenario(f"{label} processes that outlive the pane are not jobs"):
+            send("nohup sleep 100 > nohup.log 2>&1 & echo $! > pid; (sleep 100 & echo $! >> pid)")
+            pids = wait_for(lambda: len(p := (f.home / "pid").read_text().split()) == 2 and p)
+            try:
+                wait_for(lambda: not busy())
+            finally:
+                subprocess.run(["kill", *pids], check=True)
+        with scenario(f"{label} a restarted shell is idle at its prompt"):
+            for restart in (shell, f"{shell} -l"):
+                startup.write_text(f"echo STARTING; read -r answer\n{prompt}")
+                send(f"clear; exec {restart}")
+                wait_for(lambda: shows("STARTING"))
+                assert busy(), "Startup files still run"
+                send("")
+                wait_for(lambda: not busy())
+                send(foreground)
+                wait_for(lambda: shows("READY"))
+                assert busy()
+                send("\x03", enter=False)
+                wait_for(lambda: at_prompt() and not busy())
+        startup.write_text(prompt)
+        for command in (f"{shell} -c 'echo READY; read -r answer'", f"{shell} -ic 'echo READY; read -r answer'",
+                        f"{shell} < wait.sh", f"{shell} wait.sh"):
+            with scenario(f"{label} exec {command} is busy"):
+                pane = f.rpc("new", directory=str(f.home))["pane"]
+                wait_for(at_prompt)
+                send(f"clear; exec {command}")
+                wait_for(lambda: shows("READY"))
+                assert busy()
+                f.rpc("close", pane=pane)
+
+
+for shell in ("bash", "zsh"):
+    for integration in (True, False):
+        busy_state(shell, integration)
+
+
 def bash_prompt_hooks():
     """Existing prompt commands keep working beside Gmux's hook, whatever their syntax."""
     executable = shutil.which("bash")

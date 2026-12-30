@@ -59,8 +59,17 @@ shell sends it, with a 4 KiB UTF-8 bound. The packaged hooks currently omit it.
 The last exit code is `null` until reported and after a command finishes without
 a status. A prompt following an unfinished command clears its unknown exit
 status. Empty input and prompt redraws in the packaged hooks preserve the last
-reported status. `meta.busy` combines semantic command-start information with
-the existing foreground-process check.
+reported status.
+
+`meta.busy` tells whether closing the pane would interrupt something:
+
+- The hooks report a running command, or another process group is in the foreground.
+- The shell has a background or suspended job. Processes that ignore the hangup, such
+  as those of `nohup`, do not count. Gmux cannot tell that a job was disowned, so it
+  counts until it ends.
+- Another program replaced the shell with `exec`. An interactive shell started this
+  way is idle once it shows its prompt. Scripts, commands, and shells started with
+  options that Gmux does not recognize stay busy.
 
 `gmux list` includes command state and busy status for each pane.
 `command-output` prints output without changing another frontend's selection.
