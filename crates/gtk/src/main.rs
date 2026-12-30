@@ -21,7 +21,7 @@ type LayoutCommand = crate::client::control::Command<u64, u64>;
 use crate::client::model;
 use clap::{Parser, Subcommand, parser::ValueSource};
 use gmux_client::{
-    cli::{TerminalCommand, print_response},
+    cli::{TerminalCommand, View, print_response},
     ipc,
 };
 use gmux_protocol::{control::pane_method, directory::Directory, theme};
@@ -42,6 +42,9 @@ struct Cli {
     /// Select a connection by name, or local for this computer.
     #[arg(long, global = true)]
     connection: Option<String>,
+    /// Print JSON for scripts. Without it, output is meant for people and may change.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Option<Command>,
     /// Open a new tab in this directory.
@@ -53,7 +56,7 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// List tabs, panes, working directories, program status, progress, and unread indicators.
+    /// List tabs, panes, working directories, program status, and progress. Marks unread panes with *.
     ///
     /// With GTK open and no --connection, include all connections in the active window.
     List,
@@ -108,8 +111,27 @@ enum Command {
     ///
     /// Remote terminals keep running. Requires a running GTK app. Omit --connection.
     Quit,
-    /// Send a JSON request to the app, or directly to a daemon with --connection.
+    /// Send a JSON request to the app, or directly to a daemon with --connection, and print the JSON reply.
     Rpc { request: String },
+}
+impl Command {
+    fn view(&self, local: bool) -> View {
+        match self {
+            Self::Rpc { .. } => View::Json,
+            Self::List => View::List {
+                home: local.then(gmux_platform::unix::paths::home),
+            },
+            Self::New { .. } => View::Created(&["tab", "pane"]),
+            Self::Workspace {
+                command: WorkspaceCommand::Add { .. },
+            } => View::Created(&["workspace"]),
+            Self::Terminal(command) => command.view(),
+            Self::Screenshot { path } => View::Saved(path.clone()),
+            Self::Workspace { .. } | Self::Move { .. } | Self::Focus { .. } | Self::Quit => {
+                View::Quiet
+            }
+        }
+    }
 }
 #[derive(Subcommand)]
 enum WorkspaceCommand {
@@ -251,7 +273,11 @@ fn main() -> anyhow::Result<()> {
         cli.connection = Some("local".into());
     }
     if let Some(command) = cli.command {
-        let plain_text = matches!(&command, Command::Terminal(TerminalCommand::Read { .. }));
+        let view = if cli.json {
+            View::Json
+        } else {
+            command.view(cli.connection.as_deref().is_none_or(|name| name == "local"))
+        };
         let rpc = matches!(&command, Command::Rpc { .. });
         anyhow::ensure!(
             cli.connection.is_none()
@@ -380,8 +406,9 @@ fn main() -> anyhow::Result<()> {
         } else {
             call(request)?
         };
-        return print_response(response, plain_text);
+        return print_response(response, view);
     }
+    anyhow::ensure!(!cli.json, "--json requires a command");
     if launch_in_running_app(&cli)? {
         return Ok(());
     }

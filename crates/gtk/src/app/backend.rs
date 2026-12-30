@@ -602,6 +602,7 @@ impl Ui {
                     "tabs": tabs.iter().map(|tab| json!({
                         "id": tab.id.id, "created_at": tab.created_at, "name": tab.name, "workspace": tab.workspace,
                         "connection":self.sessions.borrow().connection_name(tab.id),
+                        "home_directory":self.sessions.borrow().home_directory(tab.id.daemon).map(gmux_protocol::directory::Directory),
                         "machine_kind":self.sessions.borrow().machine_kind(tab.id),
                         "branch": tab.branch_label.text().to_string(),
                         "connected":self.sessions.borrow().connected(tab.id.daemon),
@@ -614,7 +615,7 @@ impl Ui {
                         "panes": tab.layout.borrow().ids().iter().filter_map(|id| tab.panes.get(id))
                             .map(|pane| json!({"id": pane.id.id, "title": pane.title.text().to_string(),
                                 "reference": pane.id,
-                                "directory": gmux_protocol::directory::Directory(pane.directory()), "exited": pane.exited(),
+                                "directory": gmux_protocol::directory::Directory(pane.directory()), "exited": pane.exited(), "busy": pane.busy(),
                                 "progress": pane.progress(),
                                 "program_status": pane.program_status().as_deref(),
                                 "unread": tab.unread.contains(&pane.id)})).collect::<Vec<_>>()

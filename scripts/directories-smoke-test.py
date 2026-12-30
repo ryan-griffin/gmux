@@ -35,7 +35,7 @@ with (artifacts / "directories-smoke.log").open("w") as log, AppFixture() as ser
     remote.rpc("connection-add", name="owner", address=address, authentication={"mode": "none"})
 
     def cli(*args, local=False):
-        command = [gmux] if local else [gmux, "--connection", "owner"]
+        command = [gmux, "--json"] if local else [gmux, "--json", "--connection", "owner"]
         env = server.env if local else remote.env
         return json.loads(subprocess.check_output([*command, *args], env=env, timeout=10))
 
@@ -60,7 +60,7 @@ with (artifacts / "directories-smoke.log").open("w") as log, AppFixture() as ser
 
     with scenario("local CLI and RPC directories resolve from the caller, which needs its own only for relative paths"):
         def new(directory):
-            yield [gmux, "new", "--directory", directory]
+            yield [gmux, "--json", "new", "--directory", directory]
             yield [gmux, "rpc", json.dumps(dict(method="new", directory=directory_value(directory)))]
 
         def opened(command, **options):

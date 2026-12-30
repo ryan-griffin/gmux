@@ -112,6 +112,9 @@ gmux command-output
 gmux notify --title 'Tests finished' 'All 32 tests passed'
 ```
 
+Commands print readable text. For scripts, add `--json` to any management command,
+as in `gmux new --json`, to get its complete reply with IDs. The text layout may change.
+
 Use `gmux read --ansi` to save the visible screen with colors and text styles,
 or `gmux read --start 0 --ansi > pane.ansi` to include retained scrollback.
 `gmux command-output --ansi` exports the latest command's output.

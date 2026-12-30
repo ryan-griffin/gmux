@@ -168,7 +168,7 @@ Local and TCP control connections support these methods:
 - `read` returns a pane's visible terminal contents in `text`. Optional `start`,
   `end`, and `ansi` fields control [terminal export](#terminal-export).
 - `links` returns `frame` and `hyperlinks` for the daemon's default viewport.
-  `gmux links --pane ID` prints the same JSON. This inspection does not select
+  `gmux links --pane ID` lists each target with its zero-based viewport row and column. This inspection does not select
   a frontend's scrolled view; use its stream snapshot or `gmux-gtk links` for that.
 - `notify` delivers `message` with an optional `title` to clients viewing `pane`
   and records an unread alert.
@@ -188,9 +188,15 @@ private. Stream state packets use the same reply shape.
 The Rust control helper unwraps those results for CLI-style requests.
 GTK's separate client API uses `session` for its assembled window view.
 
-The `rpc` subcommand in both binaries prints the complete JSON reply, including
-the `text` field returned by `read` and `copy`. The ordinary `read` subcommand
-prints terminal text directly.
+The `rpc` subcommand in both binaries always prints the complete JSON reply. Other
+subcommands print readable text, whether or not output goes to a terminal, and
+print the reply as JSON with `--json`. On a terminal, wide tables shorten long
+text to fit. `read` and `command-output` print terminal text directly. Commands
+that change something print the IDs they create, a short confirmation, or
+nothing. Warnings and errors go to standard error, except that `--json` keeps
+warnings in the reply. Text output removes or escapes control and invisible
+characters in titles, paths, and other metadata. The text layout can change, so
+scripts should use `--json`.
 
 A request runs on the daemon that receives it, so execution requests reject
 `connection` and `window` fields. Select a saved connection with

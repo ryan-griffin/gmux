@@ -63,9 +63,9 @@ with (artifacts / "program-status-smoke.log").open("w") as log, AppFixture() as 
             assert tab["program_status"] == dict(pane=pane, status=status)
             full = metadata()["program_status_records"]
             assert full[1]["app"] is None and full[1]["message"] == "Login?", full
-            remote = json.loads(subprocess.check_output([str(binary), "--connection", "owner", "metadata", "--pane", str(pane)], env=receiver.env))
+            remote = json.loads(subprocess.check_output([str(binary), "--json", "--connection", "owner", "metadata", "--pane", str(pane)], env=receiver.env))
             assert remote["program_status_records"] == full, remote
-            cli = json.loads(subprocess.check_output([str(binary), "metadata", "--pane", str(pane)], env=owner.env))
+            cli = json.loads(subprocess.check_output([str(binary), "--json", "metadata", "--pane", str(pane)], env=owner.env))
             assert cli["program_status_records"] == full
             probe.write(osc("working", id="region/test"))
             status = expected("working", "region/test", 2)

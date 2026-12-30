@@ -235,14 +235,14 @@ impl Connections {
     pub fn machine_kind(&self, id: TabRef) -> MachineKind {
         self.kind(id.daemon)
     }
+    pub fn home_directory(&self, daemon: DaemonId) -> Option<&Path> {
+        self.origins.get(&daemon)?.home_directory.as_deref()
+    }
     pub fn display_directory(&self, daemon: DaemonId, path: &Path) -> String {
-        self.origins
-            .get(&daemon)
-            .and_then(|origin| origin.home_directory.as_ref())
-            .map_or_else(
-                || path.display().to_string(),
-                |home| gmux_platform::paths::display_path(path, home),
-            )
+        self.home_directory(daemon).map_or_else(
+            || path.display().to_string(),
+            |home| gmux_platform::paths::display_path(path, home),
+        )
     }
     pub fn kind(&self, daemon: DaemonId) -> MachineKind {
         self.origins

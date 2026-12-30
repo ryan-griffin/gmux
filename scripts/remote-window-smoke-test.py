@@ -40,7 +40,8 @@ def type_line(native, text):
 
 def command(fixture, *args, check=True, cwd=None, env=None):
     binary = daemon if args[0] == "connection" else cli
-    result = subprocess.run([str(binary), *map(str, args)], env=env or fixture.env, cwd=cwd,
+    output = ["--json"] if check else []
+    result = subprocess.run([str(binary), *output, *map(str, args)], env=env or fixture.env, cwd=cwd,
                             text=True, capture_output=True, timeout=10)
     assert (result.returncode == 0) == check, result.stderr or result.stdout
     return json.loads(result.stdout) if check else result.stderr
@@ -553,7 +554,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
     def check_caller_directories():
         """CLI and RPC paths resolve from the caller, which needs its own directory only for relative ones."""
         def new(directory):
-            yield [cli, "new", "--directory", directory]
+            yield [cli, "--json", "new", "--directory", directory]
             yield [cli, "rpc", json.dumps(dict(method="new", directory=str(directory)))]
 
         def run(command, **options):
@@ -1101,7 +1102,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         for window in (first, second):
             wait_for(lambda: tab(identities[0], own[0]["tab"], window)["connection"] == "desktop")
         for binary in (daemon, cli):
-            listed = subprocess.check_output([str(binary), "list", "--connection", "desktop"],
+            listed = subprocess.check_output([str(binary), "list", "--json", "--connection", "desktop"],
                                              env=a.env, text=True, timeout=10)
             assert json.loads(listed)["daemon"] == identities[0]
         assert [view(window)["active_reference"] for window in (first, second)] == selections

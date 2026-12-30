@@ -33,7 +33,7 @@ def launch(fixture, *args, status=0, background=True, timeout=12):
 
 
 def incoming(fixture, *args):
-    result = subprocess.run([str(binary), "connection", "edit", "local", *map(str, args)],
+    result = subprocess.run([str(binary), "--json", "connection", "edit", "local", *map(str, args)],
                             env=fixture.env, cwd=fixture.path, capture_output=True, text=True, timeout=12)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
@@ -94,7 +94,7 @@ with AppFixture() as fixture, scenario("running out of descriptors delays new cl
         assert fixture.rpc("status")["pid"] == daemon.pid
 
 
-with AppFixture(shell_script="#!/bin/sh\ngmux status > status.json && exec sleep 20\n") as fixture, scenario("pane CLI resolves relative daemon socket"):
+with AppFixture(shell_script="#!/bin/sh\ngmux status --json > status.json && exec sleep 20\n") as fixture, scenario("pane CLI resolves relative daemon socket"):
     deep = fixture.path / ("d" * 110)
     deep.mkdir()
     socket_name = "s" * 99
@@ -196,7 +196,7 @@ with AppFixture(env={"DISPLAY": "", "WAYLAND_DISPLAY": ""}) as fixture, AppFixtu
         log = fixture.config / "daemon.log"
         assert Path(f"/proc/{pid}/fd/2").readlink() == log
         assert log.stat().st_mode & 0o777 == 0o600
-        tab = subprocess.check_output([str(binary), "new", "--name", "Background job"], env=fixture.env, text=True)
+        tab = subprocess.check_output([str(binary), "--json", "new", "--name", "Background job"], env=fixture.env, text=True)
         tab = json.loads(tab)
         assert fixture.rpc("list")["tabs"][0]["id"] == tab["tab"]
 
@@ -263,7 +263,7 @@ with AppFixture(env={"DISPLAY": "", "WAYLAND_DISPLAY": ""}) as fixture, AppFixtu
         assert fixture.rpc("status")["pid"] == restarted["pid"]
 
     with scenario("stop waits for shutdown so another socket can immediately restart execution"):
-        stopped = subprocess.run([str(binary), "stop"], env=fixture.env,
+        stopped = subprocess.run([str(binary), "--json", "stop"], env=fixture.env,
                                  capture_output=True, text=True, timeout=12, check=True)
         assert json.loads(stopped.stdout)["ok"]
         assert not Path(fixture.env["GMUX_SOCKET"]).exists()
@@ -313,7 +313,7 @@ with AppFixture(env={"DISPLAY": "", "WAYLAND_DISPLAY": ""}) as fixture, AppFixtu
         subprocess.run([str(binary), "connection", "add", address, "--name", "server", "--auth", "token",
                         "--token-file", str(token)], env=client.env,
                        capture_output=True, text=True, timeout=12, check=True)
-        result = subprocess.run([str(binary), "--connection", "server", "list"], env=client.env,
+        result = subprocess.run([str(binary), "--json", "--connection", "server", "list"], env=client.env,
                                 capture_output=True, text=True, timeout=12, check=True)
         assert json.loads(result.stdout)["daemon"] == info["daemon"]
         assert len(json.loads(result.stdout)["tabs"]) == 1
@@ -327,7 +327,7 @@ with AppFixture(env={"DISPLAY": "", "WAYLAND_DISPLAY": ""}) as fixture, AppFixtu
             address = f"127.0.0.1:{occupied.getsockname()[1]}"
             incoming(fixture, "--remote-access", "true", "--listen-address", address, "--auth", "none")
             launch(fixture)
-            status = subprocess.run([str(binary), "connection", "list"], env=fixture.env,
+            status = subprocess.run([str(binary), "--json", "connection", "list"], env=fixture.env,
                                     capture_output=True, text=True, timeout=12, check=True)
             assert "Address already in use" in json.loads(status.stdout)["remote_access_error"], status.stdout
             assert fixture.rpc("status")["bound_address"] is None
@@ -423,7 +423,7 @@ with AppFixture(env={"DISPLAY": "", "WAYLAND_DISPLAY": ""}) as fixture, AppFixtu
                 assert saved() == changed
                 if running:
                     assert fixture.rpc("status")["bound_address"] is None
-            listing = subprocess.run([str(binary), "connection", "list"], env=fixture.env,
+            listing = subprocess.run([str(binary), "--json", "connection", "list"], env=fixture.env,
                                      capture_output=True, text=True, timeout=12, check=True)
             assert json.loads(listing.stdout)["local"]["name"] != "unsaved"
             # Nothing can connect while access stays off, and matching settings turn it on.

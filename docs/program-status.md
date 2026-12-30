@@ -103,17 +103,18 @@ changes their lifetime.
 
 ## Inspect reports
 
-`gmux list` and `gmux-gtk list` include `program_status` on panes and tabs. Pane
+`gmux list` and `gmux-gtk list` show the selected report in each pane's status.
+With `--json`, they include `program_status` on panes and tabs. Pane
 summaries contain a selected `record` and `count`; tab summaries also contain the
 source `pane`. Absent status is `null`. The selected record's `app` includes
 ancestor inheritance.
 
 ```sh
 gmux metadata --pane 2
-gmux --connection server metadata --pane 2
+gmux --connection server metadata --pane 2 --json
 ```
 
-Metadata replies include `meta.program_status` and `program_status_records`, an
+`metadata` lists every retained report. Its JSON reply includes `meta.program_status` and `program_status_records`, an
 ID-sorted array of the complete retained reports with their original, uninherited
 `app` values. The array preserves decoded report text; consumers displaying it
 outside the terminal should disarm invisible formatting too. The normal stream,

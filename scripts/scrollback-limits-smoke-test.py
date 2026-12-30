@@ -22,7 +22,7 @@ DEFAULTS = dict(max_bytes=10_000_000, max_lines="unlimited")
 
 
 def command(binary, fixture, *args, check=True):
-    result = subprocess.run([str(binary), *map(str, args)], env=fixture.env,
+    result = subprocess.run([str(binary), "--json", *map(str, args)], env=fixture.env,
                             capture_output=True, text=True, timeout=20)
     assert (result.returncode == 0) == check, result.stderr or result.stdout
     return json.loads(result.stdout) if check else result.stderr

@@ -64,7 +64,7 @@ change that rule. Each visible pane still shows its own progress, independent
 of whether pane titles are enabled. The `list` response identifies the selected
 source pane.
 
-`gmux list`, `gmux-gtk list`, and their socket equivalents include each pane's
+`gmux list --json`, `gmux-gtk list --json`, and their socket equivalents include each pane's
 `progress` object, for example `{"state":"determinate","percentage":42}`.
 An inactive pane has `{"state":"inactive","percentage":0}`. A tab's `progress`
 is null when no pane reports progress, or

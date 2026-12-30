@@ -13,6 +13,7 @@ from cargo_test_support import cargo_binary
 from stream_test_support import Client, clipboard_value, decode_cells
 from test_support import AppFixture, cpu_ticks, wait_for as shared_wait_for
 import select
+import re
 import shlex
 import socket
 import subprocess
@@ -39,7 +40,8 @@ with AppFixture(prefix="gmux-execution-", env={"GTK_A11Y": "none"}) as fixture:
     rpc = fixture.rpc
 
     def cli(*arguments, text=False):
-        result = subprocess.check_output([str(cargo_binary("gmux")), *map(str, arguments)],
+        output = [] if text else ["--json"]
+        result = subprocess.check_output([str(cargo_binary("gmux")), *output, *map(str, arguments)],
                                          env=dict(env, DISPLAY="", WAYLAND_DISPLAY=""), text=True)
         return result if text else json.loads(result)
 
@@ -132,6 +134,23 @@ with AppFixture(prefix="gmux-execution-", env={"GTK_A11Y": "none"}) as fixture:
         time.sleep(0.1)
         cli("send", "--pane", pane, "printf '\\033[2J\\033[HHEADLESS_READY'", "--enter")
         wait_for(lambda: "HEADLESS_READY" in cli("read", "--pane", pane, text=True))
+        # Without --json, replies are readable text on stdout with nothing on stderr.
+        extra = cli("split", "--pane", pane, text=True)
+        assert re.fullmatch(r"Created pane \d+\n", extra), extra
+        extra = extra.split()[-1]
+        for arguments, expected in [
+            (("list",), rf"(?s)TAB .*\n {{5,}}{extra} +(Idle|Running) .*"),
+            (("status",), rf"(?s)Host .*\nProcess ID +{daemon.pid}\n.*"),
+            (("metadata", "--pane", extra), rf"(?s)Pane +{extra}\n.*"),
+            (("links", "--pane", extra), r"No links\n"),
+            (("scrollback",), r"Maximum bytes +\d+\nMaximum lines +unlimited\n"),
+            (("connection", "list"), r"(?s)This computer .*\nDaemon +Running\n.*No saved remote connections\n"),
+            (("connection", "edit", "local", "--use-hostname"), r"Saved settings for this computer\n"),
+            (("close", "--pane", extra), r""),
+        ]:
+            plain = subprocess.run([str(cargo_binary("gmux")), *arguments], env=env, capture_output=True,
+                                   text=True, timeout=10)
+            assert plain.returncode == 0 and not plain.stderr and re.fullmatch(expected, plain.stdout), plain
         # A closed pipe, as in `gmux read | head -1`, ends output quietly.
         for arguments in (("read", "--pane", str(pane)), ()):
             reader, writer = os.pipe()
@@ -278,7 +297,7 @@ with AppFixture(prefix="gmux-execution-", env={"GTK_A11Y": "none"}) as fixture:
             wait_for(lambda: not Path(f"/proc/{command_pid}").exists())
             wait_for(lambda: not Path(f"/proc/{original_pid}").exists())
         else:
-            cli("stop")
+            assert cli("stop", text=True) == "Stopped the daemon\n"
             assert daemon.wait(timeout=8) == 0
             daemon = None
         assert not (temp / "socket").exists() and not (temp / "socket.stream").exists()

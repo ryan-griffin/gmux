@@ -1,4 +1,7 @@
-//! Commands accepted by both Gmux executables.
+//! Commands accepted by both Gmux executables, and how they print replies.
+mod output;
+pub use output::{View, print_response};
+
 use clap::parser::ValueSource;
 use gmux_protocol::control::{PaneRequest, pane_method};
 use serde_json::Value;
@@ -49,7 +52,7 @@ pub enum TerminalCommand {
         #[arg(long)]
         end: Option<u32>,
     },
-    /// Read OSC 8 targets and cell ranges in the terminal viewport.
+    /// List OSC 8 targets and where they start in the terminal viewport. Add --json for cell ranges.
     Links {
         #[arg(long, env = "GMUX_PANE")]
         pane: Option<u64>,
@@ -91,6 +94,19 @@ pub enum TerminalCommand {
 }
 
 impl TerminalCommand {
+    pub fn view(&self) -> View {
+        match self {
+            Self::Read { .. } => View::Text,
+            Self::Links { .. } => View::Links,
+            Self::Split { .. } => View::Created(&["pane"]),
+            Self::Send { .. }
+            | Self::Notify { .. }
+            | Self::Close { .. }
+            | Self::CloseTab { .. }
+            | Self::Rename { .. }
+            | Self::ResetName { .. } => View::Quiet,
+        }
+    }
     #[inline]
     pub fn request(self) -> anyhow::Result<Value> {
         Ok(match self {
@@ -134,17 +150,6 @@ impl TerminalCommand {
             })?,
         })
     }
-}
-
-pub fn print_response(response: Value, plain_text: bool) -> anyhow::Result<()> {
-    use std::io::Write;
-    let mut output = std::io::stdout().lock();
-    let result = if plain_text && let Some(text) = response.get("text").and_then(|v| v.as_str()) {
-        writeln!(output, "{text}")
-    } else {
-        writeln!(output, "{}", serde_json::to_string_pretty(&response)?)
-    };
-    finish_output(result)
 }
 
 /// A reader that closes the pipe has what it needs, as in `gmux read | head -1`.

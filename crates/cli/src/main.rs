@@ -1,7 +1,7 @@
 use anyhow::Context as _;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum, parser::ValueSource};
 use gmux_client::{
-    cli::{TerminalCommand, print_response},
+    cli::{TerminalCommand, View, print_response},
     ipc,
 };
 use gmux_protocol::control::{
@@ -20,6 +20,9 @@ struct Cli {
     /// Select a connection by name, or local for this computer.
     #[arg(long, global = true)]
     connection: Option<String>,
+    /// Print JSON for scripts. Without it, output is meant for people and may change.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -39,7 +42,7 @@ enum Command {
         #[arg(long)]
         max_lines: Option<gmux_protocol::retention::Limit>,
     },
-    /// List tabs, panes, working directories, program status, progress, and unread indicators.
+    /// List tabs, panes, working directories, program status, and progress. Marks unread panes with *.
     List,
     /// Create a terminal tab.
     New {
@@ -67,7 +70,7 @@ enum Command {
         /// Zero-based row in retained history, including the active screen.
         #[arg(long, requires = "column")]
         row: Option<u32>,
-        /// Return JSON with plain text and optional styled HTML.
+        /// Include styled HTML when available. Requires --json.
         #[arg(long)]
         html: bool,
         /// Include ANSI colors and text attributes.
@@ -81,8 +84,39 @@ enum Command {
         #[command(subcommand)]
         command: ConnectionCommand,
     },
-    /// Send a JSON request through the selected daemon's public control API.
+    /// Send a JSON request through the selected daemon's public control API and print its JSON reply.
     Rpc { request: String },
+}
+
+impl Command {
+    fn view(&self, remote: bool) -> anyhow::Result<View> {
+        let home = || (!remote).then(gmux_platform::unix::paths::home);
+        Ok(match self {
+            Self::Serve(_) | Self::Rpc { .. } => View::Json,
+            Self::Status => View::Status,
+            Self::Scrollback { .. } => View::Scrollback,
+            Self::List => View::List { home: home() },
+            Self::New { .. } => View::Created(&["tab", "pane"]),
+            Self::Terminal(command) => command.view(),
+            Self::Metadata { .. } => View::Metadata { home: home() },
+            Self::Output { .. } => View::Text,
+            Self::Stop => View::Message("Stopped the daemon".into()),
+            Self::Connection { command } => match command {
+                ConnectionCommand::List => View::Connections,
+                ConnectionCommand::Add { .. } => View::Connection("Added connection"),
+                ConnectionCommand::Remove { target } => {
+                    View::Message(format!("Removed connection {target}"))
+                }
+                ConnectionCommand::Edit { target, .. } => {
+                    if gmux_client::connections::Catalog::selects_local(target)? {
+                        View::Message("Saved settings for this computer".into())
+                    } else {
+                        View::Connection("Saved connection")
+                    }
+                }
+            },
+        })
+    }
 }
 
 #[derive(Subcommand)]
@@ -245,10 +279,15 @@ fn run() -> anyhow::Result<()> {
     }
     let rpc = matches!(cli.command, Command::Rpc { .. });
     let stop = matches!(&cli.command, Command::Stop);
-    let plain_text = matches!(
-        &cli.command,
-        Command::Terminal(TerminalCommand::Read { .. }) | Command::Output { html: false, .. }
+    anyhow::ensure!(
+        cli.json || !matches!(cli.command, Command::Output { html: true, .. }),
+        "--html requires --json"
     );
+    let view = if cli.json {
+        View::Json
+    } else {
+        cli.command.view(remote)?
+    };
     let request = match cli.command {
         Command::Serve(_) => unreachable!(),
         Command::Scrollback {
@@ -387,5 +426,5 @@ fn run() -> anyhow::Result<()> {
     } else {
         gmux_client::connections::call(request)?
     };
-    print_response(response, plain_text)
+    print_response(response, view)
 }
