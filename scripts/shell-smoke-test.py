@@ -213,6 +213,7 @@ def busy_state(shell, integration):
         startup.write_text(prompt)
         (f.home / ".bash_profile").write_text(". ~/.bashrc\n")
         (f.home / "wait.sh").write_text("echo READY\nsleep 100\n")
+        (f.home / "raw.sh").write_text("stty raw </dev/tty\nprintf '\\r\\nREADY\\r\\n'\nread -r answer </dev/tty\n")
         f.start(binary, "serve", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait_for(lambda: f.rpc("status"))
         busy = lambda: f.rpc("_busy", panes=[pane])["busy"]
@@ -269,7 +270,9 @@ def busy_state(shell, integration):
                 wait_for(lambda: at_prompt() and not busy())
         startup.write_text(prompt)
         for command in (f"{shell} -c 'echo READY; read -r answer'", f"{shell} -ic 'echo READY; read -r answer'",
-                        f"{shell} < wait.sh", f"{shell} wait.sh"):
+                        f"{shell} < wait.sh", f"{shell} wait.sh",
+                        # Zsh ignores this input and shows its prompt.
+                        *(["bash -i < raw.sh"] if shell == "bash" else [])):
             with scenario(f"{label} exec {command} is busy"):
                 pane = f.rpc("new", directory=str(f.home))["pane"]
                 wait_for(at_prompt)

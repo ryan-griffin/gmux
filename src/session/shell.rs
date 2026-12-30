@@ -30,11 +30,15 @@ impl Image {
 fn seed_address(pid: u32) -> Option<usize> {
     const WORD: usize = size_of::<usize>();
     let vector = std::fs::read(format!("/proc/{pid}/auxv")).ok()?;
-    vector.chunks_exact(2 * WORD).find_map(|entry| {
-        let (key, value) = entry.split_at(WORD);
-        (key == (libc::AT_RANDOM as usize).to_ne_bytes())
-            .then(|| usize::from_ne_bytes(value.try_into().unwrap()))
-    })
+    vector
+        .as_chunks::<{ 2 * WORD }>()
+        .0
+        .iter()
+        .find_map(|entry| {
+            let (key, value) = entry.split_at(WORD);
+            (key == (libc::AT_RANDOM as usize).to_ne_bytes())
+                .then(|| usize::from_ne_bytes(value.try_into().unwrap()))
+        })
 }
 
 pub(super) struct ShellTracker {
@@ -164,9 +168,12 @@ pub(super) fn shows_prompt(pid: u32, line_editor: impl FnOnce() -> bool) -> bool
         // they arrive on standard input and take the terminal back later.
         && ignores(pid, libc::SIGTSTP)
         && !waits_for_command(&proc)
+        // Scripts on standard input can open /dev/tty in its place, but a pane's shell
+        // has the terminal's own name there. tcsh uses another descriptor.
+        && (name == Some("tcsh") || opens(&proc.join("fd/0"), "/dev/pts"))
         // Check this last. A command that has just ended may have set up the terminal.
         && if basic {
-            reads_commands_from_terminal(&proc)
+            !reads_startup_file(&proc)
         } else {
             line_editor()
         }
@@ -183,20 +190,19 @@ fn waits_for_command(proc: &Path) -> bool {
     })
 }
 
-/// Whether a shell without a line editor takes its commands from the terminal. While
-/// it runs a startup file, it keeps that file open on a descriptor of its own, from 10 on.
-fn reads_commands_from_terminal(proc: &Path) -> bool {
-    let is_terminal = |descriptor: &Path| {
-        std::fs::read_link(descriptor)
-            .is_ok_and(|file| file.starts_with("/dev/pts") || file == Path::new("/dev/tty"))
-    };
-    let Ok(descriptors) = std::fs::read_dir(proc.join("fd")) else {
-        return false;
-    };
-    is_terminal(&proc.join("fd/0"))
-        && descriptors
-            .flatten()
-            .all(|entry| entry.file_name().len() == 1 || is_terminal(&entry.path()))
+/// Whether a shell without a line editor still runs a startup file. It keeps that file
+/// open on a descriptor of its own, from 10 on.
+fn reads_startup_file(proc: &Path) -> bool {
+    std::fs::read_dir(proc.join("fd")).is_ok_and(|descriptors| {
+        descriptors.flatten().any(|entry| {
+            let path = entry.path();
+            entry.file_name().len() > 1 && !opens(&path, "/dev/pts") && !opens(&path, "/dev/tty")
+        })
+    })
+}
+
+fn opens(descriptor: &Path, location: &str) -> bool {
+    std::fs::read_link(descriptor).is_ok_and(|file| file.starts_with(location))
 }
 
 fn plain_command_line(proc: &Path) -> bool {
