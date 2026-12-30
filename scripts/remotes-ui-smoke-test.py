@@ -1202,8 +1202,9 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         screenshot("connections-reconnecting.png")
         # Retry while the server is still offline. After restarting it, automatic
         # recovery can connect first and correctly disable the retry button.
-        wait_accessible(lambda: retry.get_state_set().contains(Atspi.StateType.SENSITIVE))
-        activate(retry)
+        # Each automatic attempt also disables it briefly, which refuses the action.
+        wait_accessible(lambda: Atspi.Action.do_action(retry.get_action_iface(), 0),
+                        message="Retry did not accept a click while the server was offline")
         server.rpc("connection-edit", connection="local", remote_access=dict(
             enabled=True, listen_address=address, authentication=dict(mode="none")))
         server.start(daemon, "serve", stdout=log, stderr=log)
