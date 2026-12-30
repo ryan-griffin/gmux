@@ -7,8 +7,9 @@ to local and remote panes, keyboard shortcuts, and context menus.
 
 HTML copies preserve explicit OSC 8 links to HTTP, HTTPS, and mailto
 destinations. A link can point somewhere different from its displayed text.
-Unsupported schemes, invalid UTF-8, control characters, whitespace, backslashes,
-and targets longer than 16 KiB leave the label unlinked. Mailto links also
+Bytes other than printable ASCII are percent-encoded in the target.
+Unsupported schemes, malformed URLs, backslashes, and encoded targets longer
+than 16 KiB leave the label unlinked. Mailto links also
 reject malformed percent escapes and encoded NULs. Encoded line breaks are
 allowed only as CRLF pairs in the message body. Plain text and ANSI exports
 include only the displayed text of links.
@@ -204,7 +205,7 @@ Malformed native protocol requests can be ignored before admission. Per-pane
 and per-window rate limits, a maximum of 16 pending reads, bounded staging
 memory, and existing transport queues limit malicious bursts.
 
-The [pinned callback contract](https://github.com/ghostty-org/ghostty/blob/0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec/include/ghostty/vt/terminal.h)
+The [pinned callback contract](https://github.com/ghostty-org/ghostty/blob/58deb5fb92503433c9da25047f9e7932b0ef1a2c/include/ghostty/vt/terminal.h)
 defines borrowing, atomicity, and protocol replies. GDK documents
 [byte providers](https://docs.gtk.org/gdk4/ctor.ContentProvider.new_for_bytes.html),
 [union ordering](https://docs.gtk.org/gdk4/ctor.ContentProvider.new_union.html), and

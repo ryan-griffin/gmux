@@ -27,7 +27,7 @@ unsafe impl Send for Request {}
 unsafe impl Sync for Request {}
 
 impl Request {
-    fn read(&self) -> Option<Loaded> {
+    pub(super) fn read(&self) -> Option<Loaded> {
         NonNull::new(unsafe { gmux_engine_read_kitty_media(self.0.as_ptr()) }).map(Loaded)
     }
 

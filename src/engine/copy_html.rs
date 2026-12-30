@@ -33,7 +33,7 @@ pub(super) fn normalize(raw: &str, plain: &str, colors: &GmuxCopyColors) -> Opti
     let mut cell_style = None;
     let mut span_open = false;
     let mut link = None;
-    let mut uri = Vec::new();
+    let mut uri = String::new();
     // After a failed batch match, inspect that run only once. Repeated scans
     // would make a long run with trimmed trailing whitespace quadratic.
     let mut literal_remaining = 0usize;
@@ -168,35 +168,30 @@ fn entity(rest: &str) -> Option<(char, &str)> {
     Some((character, &rest[..end + 1]))
 }
 
-// The formatter escapes each URI byte as a codepoint. Recover UTF-8 before
-// validating, then escape the original destination for a quoted attribute.
-fn open_link(output: &mut String, mut href: &str, bytes: &mut Vec<u8>) -> Option<bool> {
+// The formatter percent-encodes URI bytes other than printable ASCII, and writes
+// "#" for schemes it refuses. Resolve its entities to validate the destination,
+// then escape it again for a quoted attribute.
+fn open_link(output: &mut String, mut href: &str, uri: &mut String) -> Option<bool> {
     use gmux_protocol::hyperlinks::MAX_URI_BYTES;
-    if !href.is_ascii() {
-        return None;
-    }
-    bytes.clear();
-    bytes.try_reserve(href.len().min(MAX_URI_BYTES)).ok()?;
-    while !href.is_empty() {
-        if bytes.len() == MAX_URI_BYTES {
+    uri.clear();
+    uri.try_reserve(href.len().min(MAX_URI_BYTES)).ok()?;
+    while let Some(first) = href.chars().next() {
+        if uri.len() == MAX_URI_BYTES {
             return Some(false);
         }
-        if href.starts_with('&') {
-            let (ch, token) = entity(href)?;
-            bytes.push(u8::try_from(ch).ok()?);
-            href = &href[token.len()..];
+        let (character, length) = if first == '&' {
+            let (character, token) = entity(href)?;
+            (character, token.len())
         } else {
-            bytes.push(href.as_bytes()[0]);
-            href = &href[1..];
+            (first, first.len_utf8())
+        };
+        if !character.is_ascii_graphic() {
+            return None;
         }
+        uri.push(character);
+        href = &href[length..];
     }
-    let Ok(uri) = std::str::from_utf8(bytes) else {
-        return Some(false);
-    };
-    if uri
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
-    {
+    if uri.contains('\\') {
         return Some(false);
     }
     let Some((scheme, rest)) = uri.split_once(':') else {
@@ -313,16 +308,14 @@ mod tests {
         };
         for href in [
             "",
+            "#",
             "//host/path",
             "file:///etc/passwd",
             "data:text/html,x",
             "JaVaScRiPt:alert(1)",
             "https://",
             "https://[bad",
-            "https://host/&#255;",
-            "https://host/&#10;",
-            "https://host/&#194;&#128;",
-            "https://host/a b",
+            r"https://host\path",
             "mailto:a%ZZ@example.test",
             "mailto:a@example.test?subject=bad%",
             "mailto:a@example.test?body=bad%a",
@@ -353,7 +346,7 @@ mod tests {
     fn mailto_preserves_escaped_subject_and_multiline_body() {
         let href = "MailTo:a+tag@example.test?subject=Hello%20there%21&amp;BODY=one%0d%0Atwo%25";
         let mut html = String::new();
-        assert_eq!(open_link(&mut html, href, &mut Vec::new()), Some(true));
+        assert_eq!(open_link(&mut html, href, &mut String::new()), Some(true));
         assert!(html.starts_with(&format!(r#"<a href="{href}""#)));
     }
 
@@ -388,6 +381,10 @@ mod tests {
             ("<script>x</script>", "x"),
             (r#"<div style=""><a href="https://host">x</div>"#, "x"),
             (r#"<div style="">x</a></div>"#, "x"),
+            (
+                r#"<div style=""><a href="https://host/a b">x</a></div>"#,
+                "x",
+            ),
             ("<div style=\"\">&#128;</div>", "\u{80}"),
             ("<div style=\"\">before\rafter</div>", "before\rafter"),
             ("<div style=\"\">x", "x"),

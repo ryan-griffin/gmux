@@ -223,7 +223,7 @@ with (artifacts / "clipboard-smoke.log").open("w") as log, AppFixture() as fixtu
                     writes = take(peer)
                     assert len(writes) == 1, writes
                     parsed = check_html(writes[0]["content"], expected)
-                    assert parsed.links == [(uri, label) for label in labels], parsed.links
+                    assert parsed.links == [(uri.replace("界", "%E7%95%8C"), label) for label in labels], parsed.links
                     if expected == "xABy":
                         colors = [styles[-1] for _, styles in parsed.runs]
                         assert colors[0] == colors[1] != colors[2] == colors[3], parsed.runs
