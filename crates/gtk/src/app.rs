@@ -706,8 +706,17 @@ impl Ui {
         self.refresh_workspace_ui();
     }
     pub(super) fn refresh_search(&self) {
-        if let Some(pane) = self.active_pane() {
-            pane.search(&self.search_entry.text());
+        let query = self.search_entry.text();
+        let active = self.active_pane().map(|pane| pane.id);
+        for tab in self.tabs.borrow().iter() {
+            for pane in tab.panes.values() {
+                if Some(pane.id) == active {
+                    pane.search(&query);
+                } else if pane.search_differs(&query) {
+                    // Other panes keep matches for this query, never for an older one.
+                    pane.search("");
+                }
+            }
         }
         self.update_search_count();
     }

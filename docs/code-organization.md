@@ -111,7 +111,10 @@ client library and has no engine dependency.
 `src/search.rs` and its private `search/index.rs` own history matching, retained
 match indexes, storage admission, and per-view and aggregate search limits.
 `EngineView` retains each search, and `ViewResources` shares its admission pool
-across frontend views. The protocol keeps `FindState`, `FindStatus`, and the query
+across frontend views. During synchronized output, a search reads the frame published
+at the hold's start: its captured screen, and the history above it in the live terminal.
+If the program clears that history or switches screens, the search waits for the hold
+to end. The protocol keeps `FindState`, `FindStatus`, and the query
 size limit. Clients and GTK consume these shared values without depending on
 the search implementation.
 

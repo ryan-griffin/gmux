@@ -175,6 +175,13 @@ struct GmuxEngine {
     GhosttyTerminalScreen selection_screen;
     uint64_t text_generation;
     uint64_t hold_started_ms;
+    // Find reads the frame published at the hold's start. The capture has its
+    // screen rows; history rows stay live while hold_history still marks their end.
+    uint64_t hold_serial;
+    GhosttyRenderState hold_render;
+    GhosttyTrackedGridRef hold_history;
+    GhosttyTerminalScreen hold_screen;
+    size_t hold_history_rows;
     GmuxView *views;
     bool view_held;
     Links links, held_links;
@@ -694,6 +701,23 @@ static void end_render_hold(GmuxEngine *e) {
     }
 }
 
+static void capture_hold_text(GmuxEngine *e, GhosttyTerminalScreen screen) {
+    e->hold_serial++;
+    e->hold_render = e->render;
+    e->hold_screen = screen;
+    e->hold_history_rows = e->scrollbar.total - e->scrollbar.len;
+    uint16_t cols = 0;
+    ghostty_render_state_get(e->render, GHOSTTY_RENDER_STATE_DATA_COLS, &cols);
+    if (!e->hold_history_rows || !cols) return;
+    // Erased history moves references to a row's first cell, so track the last one.
+    GhosttyPoint point = {.tag = GHOSTTY_POINT_TAG_SCREEN,
+        .value.coordinate = {cols - 1, (uint32_t)(e->hold_history_rows - 1)}};
+    if (e->hold_history ? ghostty_tracked_grid_ref_set(e->hold_history, e->terminal, point) :
+        ghostty_terminal_grid_ref_track(e->terminal, point, &e->hold_history)) {
+        ghostty_tracked_grid_ref_free(e->hold_history); e->hold_history = NULL;
+    }
+}
+
 static void render_hold(GhosttyTerminal terminal, void *ud, bool held) {
     GmuxEngine *e = ud;
     if (held) {
@@ -717,6 +741,7 @@ static void render_hold(GhosttyTerminal terminal, void *ud, bool held) {
         if (e->glyph_hold) e->glyph_hold(e->userdata, e, true);
         e->links.valid=false;
         ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &e->scrollbar);
+        capture_hold_text(e, screen);
         links_capture(terminal, e->render, e->iterator, &e->held_links, &e->link_scratch, ++e->link_revision, false);
         for (GmuxView *v=e->views; v; v=v->next) {
             if (!v->active || v->failed) continue;
@@ -1025,6 +1050,7 @@ void gmux_engine_free(GmuxEngine *e) {
     ghostty_tracked_grid_ref_free(e->history.anchor);
     ghostty_tracked_grid_ref_free(e->history.previous);
     ghostty_tracked_grid_ref_free(e->checkpoint_row);
+    ghostty_tracked_grid_ref_free(e->hold_history);
     shell_clear(e);
     ghostty_key_event_free(e->key);
     ghostty_mouse_event_free(e->mouse);
@@ -2086,7 +2112,27 @@ size_t gmux_engine_mouse(GmuxEngine *e, float x, float y, uint32_t cw, uint32_t 
     return written;
 }
 
+uint64_t gmux_engine_hold(const GmuxEngine *e) { return e->held ? e->hold_serial : 0; }
+bool gmux_engine_history_readable(GmuxEngine *e) {
+    if (!e->held || !e->hold_history_rows) return true;
+    GhosttyTerminalScreen screen;
+    GhosttyPointCoordinate point;
+    uint16_t cols = 0;
+    return e->hold_history &&
+        !ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen) &&
+        screen == e->hold_screen &&
+        !ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_COLS, &cols) &&
+        !ghostty_tracked_grid_ref_point(e->hold_history, GHOSTTY_POINT_TAG_SCREEN, &point) &&
+        point.x + 1 == cols && point.y + 1 == e->hold_history_rows;
+}
 int gmux_engine_history_size(GmuxEngine *e, uint16_t *cols, size_t *rows) {
+    if (e->held) {
+        uint16_t screen_rows = 0;
+        if (ghostty_render_state_get(e->hold_render, GHOSTTY_RENDER_STATE_DATA_COLS, cols) ||
+            ghostty_render_state_get(e->hold_render, GHOSTTY_RENDER_STATE_DATA_ROWS, &screen_rows)) return -1;
+        *rows = e->hold_history_rows + screen_rows;
+        return 0;
+    }
     return ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_COLS, cols) ||
         ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_TOTAL_ROWS, rows);
 }
@@ -2158,7 +2204,33 @@ int gmux_engine_styled_rows(GmuxEngine *e, uint32_t start, size_t rows,
     }
     return 0;
 }
+static int captured_row(GmuxEngine *e, size_t y, GmuxCellFn write, void *userdata, size_t cols, bool *wrapped) {
+    GhosttyRow row;
+    if (ghostty_render_state_get(e->hold_render, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &e->iterator)) return -1;
+    for (size_t i=0; i<=y; i++)
+        if (!ghostty_render_state_row_iterator_next(e->iterator)) return -1;
+    if (ghostty_render_state_row_get(e->iterator, GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &row) ||
+        ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP, wrapped) ||
+        ghostty_render_state_row_get(e->iterator, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &e->cells)) return -1;
+    size_t x = 0;
+    for (; x<cols && ghostty_render_state_row_cells_next(e->cells); x++) {
+        GhosttyCell raw;
+        GhosttyCellWide wide = GHOSTTY_CELL_WIDE_NARROW;
+        if (ghostty_render_state_row_cells_get(e->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &raw)) return -1;
+        ghostty_cell_get(raw, GHOSTTY_CELL_DATA_WIDE, &wide);
+        uint8_t text[GMUX_GRAPHEME_MAX_BYTES];
+        GhosttyBuffer buffer = {.ptr = text, .cap = sizeof(text)};
+        if (ghostty_render_state_row_cells_get(e->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8, &buffer)) return -1;
+        GmuxCell cell = {.text = text, .text_len = buffer.len};
+        if (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL) cell.flags = 64;
+        if (wide == GHOSTTY_CELL_WIDE_SPACER_HEAD) cell.flags = 128;
+        if (!write(userdata, x, &cell)) return -1;
+    }
+    return x == cols ? 0 : -1;
+}
 int gmux_engine_history_row(GmuxEngine *e, uint32_t y, GmuxCellFn write, void *userdata, size_t cols, bool *wrapped) {
+    if (e->held && y >= e->hold_history_rows)
+        return captured_row(e, y - e->hold_history_rows, write, userdata, cols, wrapped);
     GhosttyGridRef ref = {0};
     GhosttyPoint point = {.tag = GHOSTTY_POINT_TAG_SCREEN, .value.coordinate = {.x=0, .y=y}};
     if (ghostty_terminal_grid_ref(e->terminal, point, &ref)) return -1;

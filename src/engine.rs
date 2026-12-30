@@ -534,10 +534,7 @@ impl EngineView {
         Ok(())
     }
     pub(crate) fn find_pending(&self) -> bool {
-        self.find.pending || self.find.dirty
-    }
-    pub(crate) fn invalidate(&mut self) {
-        self.find.invalidate();
+        self.find.runnable()
     }
     pub(crate) fn restart_find(&mut self) {
         self.find.restart();
@@ -1275,10 +1272,15 @@ impl Engine {
         }
     }
     fn find_pending(&self) -> bool {
-        self.find.pending || self.find.dirty
+        self.find.runnable()
     }
     fn poll_find(&mut self) -> bool {
         if !self.find_pending() {
+            return false;
+        }
+        if !unsafe { gmux_engine_history_readable(self.raw.as_ptr()) } {
+            self.find.pause();
+            self.find_row = Vec::new();
             return false;
         }
         if !self.find.pending {
@@ -1716,6 +1718,11 @@ impl ActiveView<'_> {
     }
     pub(crate) fn find_pending(&self) -> bool {
         self.engine.find_pending()
+    }
+    /// Search the text of the frame this view publishes.
+    pub(crate) fn follow_find(&mut self, output: bool) {
+        let hold = unsafe { gmux_engine_hold(self.engine.raw.as_ptr()) };
+        self.engine.find.follow(hold, output);
     }
     pub(crate) fn poll_find(&mut self) -> bool {
         self.engine.poll_find()
@@ -2232,8 +2239,8 @@ mod tests {
             })
             .unwrap();
         engine.write(b"\r\nsix");
-        first.invalidate();
-        second.invalidate();
+        first.find.invalidate();
+        second.find.invalidate();
         // A normal snapshot can consume Ghostty's dirty flags before either client.
         assert!(engine.text().unwrap().contains("six"));
         engine

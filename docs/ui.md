@@ -234,7 +234,8 @@ relations and announcements expose the current selection and empty results.
 A pane or tab command runs only if the pane or tab that was active when the palette
 opened still is. Otherwise a toast reports that the command did not run.
 
-Find combines a text field, match count, and clear button. Preferences apply
+Find combines a text field, match count, and clear button. It searches the active pane.
+Other panes keep their highlights only while the query is unchanged. Preferences apply
 font, cursor, color scheme, and pane-title changes to existing panes. Each window keeps
 its own sidebar visibility and zoom.
 

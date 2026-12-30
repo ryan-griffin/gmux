@@ -322,6 +322,10 @@ int gmux_engine_checkpoint(GmuxEngine *engine, GmuxWriterFn write, void *userdat
 int gmux_engine_restore(const uint8_t *data, size_t len, const GmuxRetentionLimits *limits,
     void *userdata, GmuxEventFn callback, GmuxEngine **out, uint16_t *cols, uint16_t *rows);
 int gmux_engine_prepare_shell(GmuxEngine *engine, uint32_t cw, uint32_t ch);
+// The current synchronized-output hold, or 0. Until it ends, history size and rows
+// describe the frame published at its start. Rows can be read only while readable.
+uint64_t gmux_engine_hold(const GmuxEngine *engine);
+bool gmux_engine_history_readable(GmuxEngine *engine);
 int gmux_engine_history_size(GmuxEngine *engine, uint16_t *cols, size_t *rows);
 int gmux_engine_history_row(GmuxEngine *engine, uint32_t row, GmuxCellFn write, void *userdata,
     size_t cols, bool *wrapped);

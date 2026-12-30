@@ -202,7 +202,11 @@ pub(crate) struct HistorySearch {
     pub(crate) rows: u64,
     pub(crate) cols: usize,
     pub(crate) pending: bool,
-    pub(crate) dirty: bool,
+    dirty: bool,
+    /// The published text is unreadable until the synchronized-output hold ends.
+    paused: bool,
+    /// The hold whose frame this search reads, or 0 for the live terminal.
+    hold: u64,
 }
 impl HistorySearch {
     pub(crate) fn with_budget(budget: SearchBudget) -> Self {
@@ -242,6 +246,7 @@ impl HistorySearch {
             return;
         }
         self.restart();
+        self.paused = false;
         self.query = Vec::new();
         self.storage.release(self.storage.used);
         if self.storage.grow(&mut self.query, query.len()).is_err() {
@@ -254,6 +259,24 @@ impl HistorySearch {
     }
     pub(crate) fn invalidate(&mut self) {
         self.dirty |= !self.query.is_empty() && !self.resource_limited;
+        self.paused = false;
+    }
+    /// Rescan when the published text may have changed. A hold keeps one frame published.
+    pub(crate) fn follow(&mut self, hold: u64, output: bool) {
+        if self.hold != hold || (hold == 0 && output) {
+            self.invalidate();
+        }
+        self.hold = hold;
+    }
+    /// Keep the last complete index until the published text can be read again.
+    pub(crate) fn pause(&mut self) {
+        self.pending = false;
+        self.dirty = true;
+        self.paused = true;
+    }
+    /// Whether a scan can make progress now.
+    pub(crate) fn runnable(&self) -> bool {
+        (self.pending || self.dirty) && !self.paused
     }
     pub(crate) fn restart(&mut self) {
         self.dirty = !self.query.is_empty();

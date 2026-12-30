@@ -1,5 +1,5 @@
-use crate::engine::Engine;
-use gmux_protocol::{search::*, theme::Theme};
+use crate::engine::{Engine, EngineView};
+use gmux_protocol::{cells::viewport_text, search::*, theme::Theme};
 
 fn screen(text: &str, cols: u16, rows: u16) -> Engine {
     let mut engine = Engine::new().unwrap();
@@ -103,4 +103,90 @@ fn highlights_follow_navigation_query_changes_and_viewport_updates() {
     assert_eq!(history_find(&mut engine, "one").highlights, vec![(4, 7, 2)]);
     assert!(history_find(&mut engine, "").highlights.is_empty());
     assert_eq!(history_find(&mut engine, "xxx").highlights, vec![(0, 3, 2)]);
+}
+
+fn published_find(engine: &mut Engine, view: &mut EngineView, output: bool) -> (String, FindState) {
+    engine
+        .with_view(view, |view| {
+            view.follow_find(output);
+            for _ in 0..1000 {
+                if !view.find_pending() {
+                    break;
+                }
+                view.poll_find();
+            }
+            assert!(!view.find_pending());
+            view.snapshot().unwrap();
+            (viewport_text(view.frame(), view.cells()), view.find_state())
+        })
+        .unwrap()
+}
+
+#[test]
+fn held_searches_match_the_published_frame() {
+    let mut engine = screen("abc  old", 12, 4);
+    let mut view = engine.new_view().unwrap();
+    engine
+        .with_view(&mut view, |view| view.find("new"))
+        .unwrap();
+    let mut publish = |output: &str| {
+        engine.write(output.as_bytes());
+        published_find(&mut engine, &mut view, true)
+    };
+    assert_eq!(publish("").1.total, 0);
+    let (text, find) = publish("\x1b[?2026h\rnew     ");
+    assert_eq!((text.as_str(), find.total), ("abc  old", 0));
+    assert!(!find.pending);
+    // One read can publish a frame and hold the next. Search the published one.
+    let (text, find) = publish("\r  new   \x1b[?2026l\x1b[?2026h\rnew new ");
+    assert_eq!(text, "  new");
+    assert_eq!(find.highlights, [(2, 5, 2)]);
+    let (_, find) = publish("\rnew new new");
+    assert_eq!((find.total, find.pending), (1, false));
+    let (text, find) = publish("\rfinal      \x1b[?2026l");
+    assert_eq!((text.as_str(), find.total), ("final", 0));
+}
+
+#[test]
+fn held_searches_read_history_that_the_next_frame_scrolls() {
+    let mut engine = screen("new 0\r\nabc\r\nx界new\r\nabcdefghne", 10, 3);
+    let mut view = engine.new_view().unwrap();
+    // The published frame ends at a soft wrap. Everything after it is held.
+    engine.write(b"w\x1b[?2026h\x1b[H\x1b[2Knew new\x1b[3;1H\r\nnew\r\nnew\r\nnew\r\nnew");
+    engine
+        .with_view(&mut view, |view| view.find("new"))
+        .unwrap();
+    let (text, find) = published_find(&mut engine, &mut view, true);
+    assert_eq!(text, "x界new\nabcdefghne\nw");
+    assert_eq!((find.total, find.pending), (3, false));
+    assert_eq!(find.highlights, [(3, 6, 1), (18, 21, 1)]);
+    engine.write(b"\x1b[?2026l");
+    let (_, find) = published_find(&mut engine, &mut view, true);
+    assert_eq!((find.total, find.pending), (8, false));
+}
+
+#[test]
+fn searches_wait_for_release_when_a_hold_hides_published_history() {
+    for hide in ["\x1b[3J", "\x1b[?1049h"] {
+        let mut engine = screen("new\r\nnew\r\nabc\r\nabc", 10, 3);
+        let mut view = engine.new_view().unwrap();
+        engine
+            .with_view(&mut view, |view| view.find("new"))
+            .unwrap();
+        assert_eq!(published_find(&mut engine, &mut view, true).1.total, 2);
+        // The published index stays. Only the scan of this frame waits.
+        engine.write(format!("\x1b[?2026h{hide}new new new").as_bytes());
+        let (_, find) = published_find(&mut engine, &mut view, true);
+        assert_eq!((find.total, find.pending), (2, true), "{hide:?}");
+        engine
+            .with_view(&mut view, |view| view.find("abc"))
+            .unwrap();
+        let (_, find) = published_find(&mut engine, &mut view, true);
+        assert_eq!((find.total, find.pending), (0, true), "{hide:?}");
+        engine.write(b"\r\x1b[2K\x1b[?2026l");
+        // Release alone must resume the scan, such as when a hold times out.
+        let (text, find) = published_find(&mut engine, &mut view, false);
+        assert!(!find.pending);
+        assert_eq!(find.total, text.matches("abc").count(), "{hide:?}");
+    }
 }

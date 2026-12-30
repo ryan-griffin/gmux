@@ -1014,15 +1014,22 @@ impl Terminal {
         let adjustment = self.scroller.vadjustment();
         adjustment.set_value(adjustment.value() + delta as f64 * self.metrics.get().1);
     }
+    pub fn search_differs(&self, query: &str) -> bool {
+        *self.search_query.borrow() != query
+    }
     pub fn search(&self, query: &str) {
-        if *self.search_query.borrow() == query {
+        if !self.search_differs(query) {
             return;
         }
-        if let Err(error) = self.session.borrow().find(query) {
+        let result = self.session.borrow().find(query);
+        // Without a query, matches stop painting now, even if the daemon is slow or gone.
+        *self.search_query.borrow_mut() = if result.is_ok() { query } else { "" }.to_owned();
+        self.area.queue_draw();
+        if let Err(error) = result
+            && !query.is_empty()
+        {
             self.report_error("Could not search", &error.to_string());
-            return;
         }
-        *self.search_query.borrow_mut() = query.to_owned();
     }
     pub fn search_advance(&self, previous: bool) {
         let session = self.session.borrow();
@@ -1154,8 +1161,12 @@ impl Terminal {
         let e = session.snapshot();
         let bidi = self.bidi_layout(&e);
         let mut search = self.search.borrow_mut();
-        let find = session.find_state();
-        let matches = search.update(e.cells.len(), &find.highlights);
+        let highlights: &[_] = if self.search_differs("") {
+            &session.find_state().highlights
+        } else {
+            &[]
+        };
+        let matches = search.update(e.cells.len(), highlights);
         let selection = self.selection.borrow().and_then(|selection| {
             selection.viewport(e.frame.scrollback.offset, e.frame.cols, e.cells.len())
         });

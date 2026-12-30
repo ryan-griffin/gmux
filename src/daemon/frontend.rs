@@ -1919,10 +1919,8 @@ impl Daemon {
                 let presentation =
                     pane.presentation(session, &self.view_resources, frontend.graphics)?;
                 let view = &mut presentation.view;
-                if terminal_changed {
-                    view.invalidate();
-                }
                 session.with_view(view, |active| -> anyhow::Result<_> {
+                    active.follow_find(terminal_changed);
                     // Search scans bounded batches even when its visible state
                     // is unchanged. Keep those batches paced instead of spinning.
                     frame_activity |= active.find_pending();
@@ -2809,6 +2807,37 @@ mod tests {
         let second = header.find.unwrap();
         assert!(second.status() == first.status());
         assert!(second.highlights.is_empty());
+    }
+
+    #[test]
+    fn a_search_that_must_wait_for_a_hold_does_not_schedule_frames() {
+        let mut daemon = Daemon::empty_for_test();
+        let mut session = session(1);
+        session.resize((10, 2), (8, 16), (80, 32), None).unwrap();
+        session.feed(b"abc\r\nabc\r\nabc\x1b[?2026h\x1b[?1049habc");
+        daemon.sessions.insert(1, session);
+        let (mut frontend, peer) = client((10, 2, 8, 16, 80, 32));
+        let mut peer = reader(peer);
+        send(
+            &mut daemon,
+            1,
+            &mut frontend,
+            1,
+            StreamCommand::Find {
+                query: "abc".into(),
+            },
+        );
+        update(&mut daemon, &mut frontend, false);
+        let state = read_pane(&mut peer).header.find.unwrap();
+        assert_eq!((state.total, state.pending), (0, true));
+        assert!(!frontend.panes[&1].pending());
+
+        let session = daemon.sessions.get_mut(&1).unwrap();
+        session.feed(b"\x1b[?1049l\x1b[?2026l");
+        frontend.panes.get_mut(&1).unwrap().terminal_changed = true;
+        update(&mut daemon, &mut frontend, false);
+        let state = read_pane(&mut peer).header.find.unwrap();
+        assert_eq!((state.total, state.pending), (3, false));
     }
 
     #[test]
