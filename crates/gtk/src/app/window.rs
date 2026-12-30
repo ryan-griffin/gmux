@@ -377,6 +377,18 @@ impl Ui {
         });
         let weak = Rc::downgrade(&ui);
         ui.window.connect_visible_dialog_notify(move |window| {
+            if let Some(ui) = weak.upgrade() {
+                let dialogs = window
+                    .dialogs()
+                    .iter::<adw::Dialog>()
+                    .flatten()
+                    .filter(|dialog| !dialog.is::<adw::AlertDialog>())
+                    .count();
+                let alert = window
+                    .visible_dialog()
+                    .is_some_and(|dialog| dialog.is::<adw::AlertDialog>());
+                ui.controller.borrow_mut().dialog_changed(dialogs, alert);
+            }
             // Libadwaita has already returned focus to the widget that had it before the
             // dialog opened. If that widget is gone, focus is still in the closed dialog.
             if window.visible_dialog().is_none()
@@ -388,6 +400,7 @@ impl Ui {
                 ui.restore_focus(None);
             }
         });
+        ui.track_focus();
         ui.install_actions();
         let weak = Rc::downgrade(&ui);
         crate::terminal::KeyboardState::install(&ui.window, ui.keyboard.clone(), move |active| {
@@ -406,7 +419,7 @@ impl Ui {
                 let visible = split.shows_sidebar();
                 if visible && split.is_collapsed() {
                     // The user opened it over the terminal.
-                    ui.controller.borrow_mut().focus_moved();
+                    ui.focus_moved();
                 }
                 // A collapsed sidebar is a temporary overlay, not a layout choice.
                 if split.is_collapsed() || ui.wide_sidebar.replace(visible) == visible {

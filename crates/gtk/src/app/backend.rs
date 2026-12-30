@@ -53,6 +53,43 @@ impl Ui {
             self.controller.borrow_mut().navigated();
         }
     }
+    pub(super) fn focus_moved(&self) {
+        if !self.presenting.get() && !self.changing.get() {
+            self.controller.borrow_mut().focus_moved();
+        }
+    }
+    /// Notice when the user moves keyboard focus to another terminal or search field.
+    /// The window keeps its focus widget while another window is active, so returning
+    /// to it changes nothing.
+    pub(super) fn track_focus(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        let last = RefCell::new(None::<glib::WeakRef<gtk::Widget>>);
+        self.window.connect_focus_widget_notify(move |_| {
+            let Some(ui) = weak.upgrade() else { return };
+            // GTK moves focus around while the window crosses the sidebar breakpoint.
+            if ui.crossing_focus.borrow().is_some() {
+                return;
+            }
+            // Closing a menu or dialog returns focus to where it was.
+            let Some(widget) = ui.focus_widget().filter(|widget| {
+                widget.ancestor(gtk::Popover::static_type()).is_none()
+                    && widget.ancestor(adw::Dialog::static_type()).is_none()
+            }) else {
+                return;
+            };
+            let Some(last) = last.replace(Some(widget.downgrade())) else {
+                return;
+            };
+            if last.upgrade().as_ref() == Some(&widget) {
+                return;
+            }
+            if widget.is::<crate::terminal_canvas::TerminalCanvas>() {
+                ui.navigated();
+            } else if widget == ui.search_entry || widget.is_ancestor(&ui.sidebar_search) {
+                ui.focus_moved();
+            }
+        });
+    }
     pub(super) fn request_busy(
         self: &Rc<Self>,
         body: impl Into<crate::client::request::Request>,
@@ -113,22 +150,23 @@ impl Ui {
             Err(error) => callback(self, Err(error)),
         }
     }
-    /// Run a tab command that the user chose in this window.
-    pub(super) fn run_command(self: &Rc<Self>, command: Command) {
-        self.run_command_since(self.focus_serial(), command);
-    }
-    /// Run a command that the user chose at `focus_serial`. It returns to the terminal
+    /// Run a tab command that the user chose in this window. It returns to the terminal
     /// unless they moved elsewhere since. Creating a pane counts as moving, since that
     /// command reveals its pane itself.
-    pub(super) fn run_command_since(self: &Rc<Self>, focus_serial: u64, command: Command) {
+    pub(super) fn run_command(self: &Rc<Self>, command: Command) {
+        let focus = self.focus_serial();
         self.command(command, move |ui, result| match result {
-            Ok(_) if ui.focus_serial() == focus_serial => ui.return_to_terminal(),
+            Ok(_) if ui.unmoved_since(focus) => ui.return_to_terminal(),
             Ok(_) => {}
             Err(error) => ui.message(&error.to_string()),
         });
     }
     pub(super) fn focus_serial(&self) -> u64 {
         self.controller.borrow().focus_serial()
+    }
+    /// Whether a reply may still change the view. Check before closing the request's dialog.
+    pub(super) fn unmoved_since(&self, focus_serial: u64) -> bool {
+        self.controller.borrow().unmoved_since(focus_serial)
     }
     /// Leave an open sidebar that covers the terminal once the user's tab command is
     /// done. Changes from elsewhere keep it open, as does a filter hiding the active tab.
@@ -143,6 +181,8 @@ impl Ui {
             .find(|tab| Some(tab.id) == self.active.get() && self.tab_is_visible(tab))
             .map(|tab| tab.id);
         if let Some(id) = shown {
+            // The user did not navigate, so other pending commands can still reveal.
+            let _presenting = self.presenting();
             self.switch(id);
         }
     }

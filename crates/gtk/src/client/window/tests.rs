@@ -177,6 +177,33 @@ fn navigation_during_creation_cancels_reveal_even_after_navigating_back() {
 }
 
 #[test]
+fn an_alert_holds_replies_back_only_while_open_but_other_dialogs_are_navigation() {
+    let mut c = Controller::new(0);
+    // Each step is the count of other dialogs, and whether an alert is on top.
+    let mut unmoved_after = |steps: &[(usize, bool)]| {
+        let serial = c.focus_serial();
+        for &(dialogs, alert) in steps {
+            c.dialog_changed(dialogs, alert);
+        }
+        c.unmoved_since(serial)
+    };
+    assert!(!unmoved_after(&[(0, true)]));
+    assert!(unmoved_after(&[(0, false)]));
+    assert!(!unmoved_after(&[(1, false)]));
+    // An alert over a dialog that stays open.
+    assert!(unmoved_after(&[(1, true), (1, false)]));
+    // The user dismisses the dialog before its reply.
+    assert!(!unmoved_after(&[(0, false)]));
+    // A dialog opens and closes over an alert.
+    assert!(!unmoved_after(&[
+        (0, true),
+        (1, false),
+        (0, true),
+        (0, false)
+    ]));
+}
+
+#[test]
 fn exits_before_attachment_survive_streams_and_other_outstanding_commands() {
     let mut c = Controller::new(0);
     let local = vec![saved(1, 1)];

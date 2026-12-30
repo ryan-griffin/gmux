@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check native window creation, shared layouts, local navigation, and detach."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import os
 import fcntl
 import json
@@ -673,6 +674,157 @@ app.run()
         resize(original_size)
         assert received.read_bytes() == b"", "An early key reached the terminal behind a dialog"
         fixture.rpc("send", window=first, pane=pane, text="\x03")
+
+    with scenario("a late reply changes the view only if the user has not navigated"), WaylandInput() as native:
+        def shown(target):
+            return next(t for t in state(first)["tabs"] if t["id"] == target)
+        def has(target):
+            return any(p["id"] == target for t in state(first)["tabs"] for p in t["panes"])
+        def daemon_panes():
+            return {p["id"] for t in fixture.rpc("list", client=False)["tabs"] for p in t["panes"]}
+        def window_active():
+            return fixture.rpc("renderer-info", window=first)["window_active"]
+        def act(name):
+            fixture.rpc("action", window=first, name=name)
+        def press(symbol, *modifiers):
+            for modifier in modifiers:
+                native.key(modifier, True)
+            native.tap(symbol)
+            for modifier in reversed(modifiers):
+                native.key(modifier, False)
+        @contextmanager
+        def held_save():
+            with execution_lock.open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                yield
+        def open_find():
+            act("find")
+            wait_for(lambda: not focused(pane), message="Find did not take focus")
+            type_text("loc")
+        def open_search():
+            act("search-tabs")
+            wait_for(lambda: not focused(pane), message="Search Tabs did not take focus")
+            type_text("loc")
+            wait_for(lambda: state(first)["tab_search"] == "loc")
+        def open_palette():
+            act("palette")
+            wait_for(lambda: not focused(pane), message="The command palette did not take focus")
+        def visit_palette():
+            open_palette()
+            native.tap(0xff1b)  # Escape
+            wait_for(lambda: focused(pane))
+        def reactivate():
+            taker = start_focus_taker()
+            wait_for(lambda: not window_active(), message="The other window did not take focus")
+            stop_process(taker)
+            wait_for(lambda: window_active() and focused(pane), message="The window did not regain focus")
+
+        fixture.rpc("focus", window=first, pane=pane)
+        wait_for(lambda: focused(pane) and window_active())
+        for shortcut, key in (("New Tab", Gdk.KEY_t), ("Split Right", Gdk.KEY_d)):
+            for how, navigate, reveals in (("nothing else happened", lambda: None, True),
+                                           ("the window was reactivated", reactivate, True),
+                                           ("Find was opened", open_find, False),
+                                           ("Search Tabs was opened", open_search, False),
+                                           ("the palette was opened", open_palette, False),
+                                           ("the palette was opened and closed", visit_palette, False)):
+                case = f"{shortcut}, when {how}"
+                before, tabs = daemon_panes(), len(state(first)["tabs"])
+                with held_save():
+                    press(key, Gdk.KEY_Control_L, Gdk.KEY_Shift_L)
+                    created = wait_for(lambda: daemon_panes() - before, message=f"{case}: not created").pop()
+                    navigate()
+                wait_for(lambda: has(created), message=f"{case}: the new pane did not appear")
+                # The window answers this after it has handled its earlier commands.
+                fixture.rpc("rename", window=first, tab=tab, name="Original")
+                view = state(first)
+                active = next(t for t in view["tabs"] if t["id"] == view["active_tab"])["active_pane"]
+                assert active == (created if reveals else pane), f"{case}: the wrong pane is selected"
+                in_terminal = navigate not in (open_find, open_search, open_palette)
+                wait_for(lambda: focused(active) == in_terminal,
+                         message=f"{case}: keyboard focus is in the wrong place")
+                if navigate is open_search:
+                    type_text("x")
+                    wait_for(lambda: state(first)["tab_search"] == "locx", message=f"{case}: the search lost its input")
+                fixture.rpc("close", client=False, pane=created)
+                wait_for(lambda: len(state(first)["tabs"]) == tabs and len(shown(tab)["panes"]) == 1)
+                if in_terminal:
+                    fixture.rpc("focus", window=first, pane=pane)  # Closing a tab selects its neighbor
+                else:
+                    native.tap(0xff1b)  # Close Find or the palette, or clear the tab search
+                wait_for(lambda: focused(pane), message=f"{case}: focus did not return to the terminal")
+
+        # Menus and the palette return focus to Find as they close. That is not a later choice.
+        def choose_in_palette():
+            open_palette()
+            type_text("new tab")
+            native.tap(0xff0d)  # Return
+        def choose_in_menu():
+            native.tap(Gdk.KEY_F10)
+            time.sleep(.3)
+            native.tap(Gdk.KEY_n)
+        for choose in (choose_in_palette, choose_in_menu):
+            open_find()
+            before = daemon_panes()
+            with held_save():
+                choose()
+                created = wait_for(lambda: daemon_panes() - before, message=f"{choose.__name__}: no tab").pop()
+                time.sleep(.3)  # The menu or palette finishes closing
+            wait_for(lambda: has(created), message=f"{choose.__name__}: the new tab did not appear")
+            wait_for(lambda: focused(created), message=f"{choose.__name__}: the new tab did not receive focus")
+            fixture.rpc("close", window=first, pane=created)
+            fixture.rpc("focus", window=first, pane=pane)
+            act("find")
+            wait_for(lambda: focused(pane))
+
+        # A rename closes its dialog and leaves the narrow sidebar, unless it was dismissed.
+        size = fixture.rpc("renderer-info", window=first)["window_size"]
+        fixture.rpc("resize", window=first, width=500, height=600)
+        wait_for(lambda: state(first)["sidebar_collapsed"])
+        time.sleep(.3)  # Crossing the breakpoint hides the content for a frame
+        for dismissed in (False, True):
+            act("search-tabs")
+            wait_for(lambda: state(first)["sidebar_visible"] and not focused(pane))
+            act("rename")
+            time.sleep(.5)  # Let the dialog open
+            name = f"Renamed {dismissed}"
+            press(Gdk.KEY_a, Gdk.KEY_Control_L)
+            type_text(name)
+            with held_save():
+                native.tap(0xff0d)
+                wait_for(lambda: any(t["name"] == name for t in fixture.rpc("list", client=False)["tabs"]))
+                if dismissed:
+                    native.tap(0xff1b)
+                    time.sleep(.5)
+                    type_text("ren")
+                    wait_for(lambda: state(first)["tab_search"] == "ren", message="Escape did not dismiss the dialog")
+            if dismissed:
+                wait_for(lambda: shown(tab)["name"] == name)
+                fixture.rpc("rename", window=first, tab=tab, name=name)  # Later replies arrive in order
+                assert state(first)["sidebar_visible"], "A dismissed rename closed the sidebar"
+                type_text("a")
+                wait_for(lambda: state(first)["tab_search"] == "rena", message="A dismissed rename took keyboard focus")
+                fixture.rpc("search-tabs", window=first, query="")
+                fixture.rpc("focus", window=first, pane=pane)
+            else:
+                wait_for(lambda: focused(pane) and not state(first)["sidebar_visible"],
+                         message="A rename did not return to the terminal")
+        # Confirming a command in an alert still returns to the terminal.
+        busy = fixture.rpc("split", window=first, pane=pane)["pane"]
+        fixture.rpc("send", pane=busy, text="exec sleep 1000", enter=True)
+        wait_for(lambda: fixture.rpc("_busy", client=False, panes=[busy])["busy"])
+        act("search-tabs")
+        wait_for(lambda: state(first)["sidebar_visible"])
+        act("close")
+        time.sleep(.5)
+        press(Gdk.KEY_Tab, Gdk.KEY_Shift_L)
+        native.tap(0xff0d)
+        wait_for(lambda: len(shown(tab)["panes"]) == 1, message="The alert did not close the busy pane")
+        wait_for(lambda: focused(pane) and not state(first)["sidebar_visible"],
+                 message="A confirmed close did not return to the terminal")
+        fixture.rpc("resize", window=first, width=size[0], height=size[1])
+        wait_for(lambda: not state(first)["sidebar_collapsed"])
+        fixture.rpc("focus", window=first, pane=pane)
 
     with scenario("split topology syncs while the selected pane and zoom stay local"):
         split = fixture.rpc("split", window=first, pane=pane)

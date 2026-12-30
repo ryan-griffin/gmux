@@ -643,8 +643,9 @@ impl Ui {
             };
             editor.begin(None);
             let editor = editor.clone();
+            let focus = ui.focus_serial();
             ui.command(command, move |ui, result| {
-                let moved = tab.is_some() && result.is_ok();
+                let moved = tab.is_some() && result.is_ok() && ui.unmoved_since(focus);
                 editor.finish(result.map(|_| ()));
                 if moved {
                     ui.return_to_terminal();

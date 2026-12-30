@@ -808,6 +808,7 @@ impl Ui {
     }
     pub(super) fn jump_to_pane(self: &Rc<Self>, id: PaneRef) {
         if let Ok(p) = self.pane(Some(id)) {
+            self.navigated();
             self.focus_pane(id);
             self.window.present();
             p.area.grab_focus();
