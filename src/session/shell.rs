@@ -7,12 +7,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// One executed program image. Every exec places the stack at another random
+/// One executed program image. Every exec places its random seed at another random
 /// address, so running the same executable again gives a different image.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Image {
     executable: (u64, u64),
-    stack: u64,
+    seed: usize,
 }
 
 impl Image {
@@ -20,9 +20,21 @@ impl Image {
         let metadata = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
         Some(Self {
             executable: (metadata.dev(), metadata.ino()),
-            stack: Stat::read(pid)?.field(28)?.parse().ok()?,
+            seed: seed_address(pid)?,
         })
     }
+}
+
+/// Return the address from the auxiliary vector, which is empty until the exec is
+/// complete. Other traces of an exec appear earlier.
+fn seed_address(pid: u32) -> Option<usize> {
+    const WORD: usize = size_of::<usize>();
+    let vector = std::fs::read(format!("/proc/{pid}/auxv")).ok()?;
+    vector.chunks_exact(2 * WORD).find_map(|entry| {
+        let (key, value) = entry.split_at(WORD);
+        (key == (libc::AT_RANDOM as usize).to_ne_bytes())
+            .then(|| usize::from_ne_bytes(value.try_into().unwrap()))
+    })
 }
 
 pub(super) struct ShellTracker {
@@ -58,11 +70,12 @@ impl ShellTracker {
     }
 
     pub(super) fn observe(&mut self, pid: u32) {
-        let current = Image::read(pid);
-        if current.is_some() && self.image.is_some() && current != self.image {
-            self.image = current;
-            self.replaced = true;
-        }
+        let Some(current) = Image::read(pid) else {
+            return;
+        };
+        // The launch can report success just before its image is complete.
+        let previous = self.image.replace(current);
+        self.replaced |= previous.is_some_and(|image| image != current);
     }
 
     /// Accept the replacement as the pane's shell, now that it shows its prompt.
@@ -146,14 +159,17 @@ pub(super) fn shows_prompt(pid: u32, line_editor: impl FnOnce() -> bool) -> bool
     // These can prompt without a line editor.
     let basic = matches!(name, Some("sh" | "dash"));
     (basic || matches!(name, Some("bash" | "zsh" | "ksh" | "fish" | "nu" | "tcsh")))
-        && reads_terminal(&proc)
         && plain_command_line(&proc)
         // Job control makes interactive shells ignore this. Scripts do not, even when
         // they arrive on standard input and take the terminal back later.
         && ignores(pid, libc::SIGTSTP)
         && !waits_for_command(&proc)
         // Check this last. A command that has just ended may have set up the terminal.
-        && (basic || line_editor())
+        && if basic {
+            reads_commands_from_terminal(&proc)
+        } else {
+            line_editor()
+        }
 }
 
 /// Whether the shell sleeps until a child changes or writes to a pipe. Startup files
@@ -167,9 +183,20 @@ fn waits_for_command(proc: &Path) -> bool {
     })
 }
 
-fn reads_terminal(proc: &Path) -> bool {
-    std::fs::read_link(proc.join("fd/0"))
-        .is_ok_and(|input| input.starts_with("/dev/pts") || input == Path::new("/dev/tty"))
+/// Whether a shell without a line editor takes its commands from the terminal. While
+/// it runs a startup file, it keeps that file open on a descriptor of its own, from 10 on.
+fn reads_commands_from_terminal(proc: &Path) -> bool {
+    let is_terminal = |descriptor: &Path| {
+        std::fs::read_link(descriptor)
+            .is_ok_and(|file| file.starts_with("/dev/pts") || file == Path::new("/dev/tty"))
+    };
+    let Ok(descriptors) = std::fs::read_dir(proc.join("fd")) else {
+        return false;
+    };
+    is_terminal(&proc.join("fd/0"))
+        && descriptors
+            .flatten()
+            .all(|entry| entry.file_name().len() == 1 || is_terminal(&entry.path()))
 }
 
 fn plain_command_line(proc: &Path) -> bool {
