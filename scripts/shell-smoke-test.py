@@ -501,11 +501,18 @@ for args in [
 with scenario("Zsh Clear Screen keeps earlier input lines when a theme replaces the marked prompt"):
     with AppFixture(prefix="gmux-zsh-theme-") as f:
         f.env.update(SHELL=shutil.which("zsh"), ZDOTDIR=str(f.home), GMUX_RESOURCES_DIR=str(root / "data"))
-        (f.home / ".zshrc").write_text("PS2='continued> '\ntheme() { PS1='THEME> ' }\nzle -N zle-line-init theme\n")
+        (f.home / ".zshrc").write_text(
+            "PS2='continued> '\ntheme() { PS1=$'TOP\\nTHEME> ' }\nredraw() { zle reset-prompt }\n"
+            "zle -N zle-line-init theme\nzle -N redraw\nbindkey '^X' redraw\n")
         f.start_server(binary, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         pane = f.rpc("new", directory=str(f.home))["pane"]
         client = Client(f, pane)
         text = lambda: f.rpc("read", pane=pane)["text"]
+        def check(*expected):
+            wait_for(lambda: expected[-1] in text())
+            client.send("clear-screen")
+            client.barrier("cleared")
+            assert all(line in text() for line in expected), text()
         try:
             wait_for(lambda: f.rpc("metadata", pane=pane)["meta"]["command"]["phase"] == "input")
             f.rpc("send", pane=pane, text=":", enter=True)
@@ -513,10 +520,11 @@ with scenario("Zsh Clear Screen keeps earlier input lines when a theme replaces 
             f.rpc("send", pane=pane, text="touch marker; for i in 1 2", enter=True)
             wait_for(lambda: "continued>" in text())
             f.rpc("send", pane=pane, text="do echo $i")
-            wait_for(lambda: "do echo $i" in text())
-            client.send("clear-screen")
-            client.barrier("cleared")
-            assert "touch marker" in text() and "do echo $i" in text(), text()
+            check("touch marker", "do echo $i")
+            f.rpc("send", pane=pane, text="; done", enter=True)
+            wait_for(lambda: text().rstrip().endswith("THEME>"))
+            client.send("input", bytes=list(b"\x1b[200~touch marker\necho two\necho three\x1b[201~\x18"))
+            check("touch marker", "echo two", "echo three")
         finally:
             client.close()
 

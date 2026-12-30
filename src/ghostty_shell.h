@@ -99,30 +99,53 @@ static void shell_clear(GmuxEngine *e) {
     e->auxiliary_prompt = e->output_open = e->prompt_executed = false;
 }
 
-// Find the first screen row of input that the terminal still shows: the open
-// prompt, or without one, the cursor's line as far up as the screen reaches.
+typedef struct { bool wrapped, prompt, input; } InputRow;
+
+static InputRow shell_row(GmuxEngine *e, uint32_t y) {
+    GhosttyPoint point = {.tag = GHOSTTY_POINT_TAG_SCREEN, .value.coordinate = {0, y}};
+    GhosttyGridRef ref = {0};
+    GhosttyRow row;
+    GhosttyCell cell;
+    GhosttyRowSemanticPrompt kind = GHOSTTY_ROW_SEMANTIC_NONE;
+    GhosttyCellSemanticContent content = GHOSTTY_CELL_SEMANTIC_OUTPUT;
+    InputRow result = {0};
+    if (ghostty_terminal_grid_ref(e->terminal, point, &ref) || ghostty_grid_ref_row(&ref, &row) ||
+        ghostty_grid_ref_cell(&ref, &cell)) return result;
+    ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP_CONTINUATION, &result.wrapped);
+    ghostty_row_get(row, GHOSTTY_ROW_DATA_SEMANTIC_PROMPT, &kind);
+    ghostty_cell_get(cell, GHOSTTY_CELL_DATA_SEMANTIC_CONTENT, &content);
+    result.prompt = kind == GHOSTTY_ROW_SEMANTIC_PROMPT;
+    result.input = kind != GHOSTTY_ROW_SEMANTIC_NONE || content != GHOSTTY_CELL_SEMANTIC_OUTPUT;
+    return result;
+}
+
+// Find the first screen row of input that a program may still hold, and whether
+// it is the newest prompt in the index.
 static uint32_t shell_input_row(GmuxEngine *e, bool *prompt) {
-    uint16_t y = 0;
+    uint16_t cursor = 0;
     size_t history = 0;
-    ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &y);
+    ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &cursor);
     ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS, &history);
-    if (e->prompt_count && !e->prompt_executed) {
+    uint32_t y = history + cursor;
+    bool open = !e->prompt_executed;
+    if (open && e->prompt_count) {
         GhosttyTrackedGridRef anchor = shell_prompt(e, e->prompt_count - 1)->point;
         GhosttyPointCoordinate start;
         *prompt = shell_prompt_valid(anchor) &&
-            !ghostty_tracked_grid_ref_point(anchor, GHOSTTY_POINT_TAG_SCREEN, &start) &&
-            start.y <= history + y;
+            !ghostty_tracked_grid_ref_point(anchor, GHOSTTY_POINT_TAG_SCREEN, &start) && start.y <= y;
         if (*prompt) return start.y;
     }
-    for (; y; y--) {
-        GhosttyPoint point = {.tag = GHOSTTY_POINT_TAG_ACTIVE, .value.coordinate = {0, y}};
-        GhosttyGridRef ref = {0};
-        GhosttyRow row;
-        bool wrapped = false;
-        if (ghostty_terminal_grid_ref(e->terminal, point, &ref) || ghostty_grid_ref_row(&ref, &row) ||
-            ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP_CONTINUATION, &wrapped) || !wrapped) break;
+    // A redraw or a retention limit can discard the row that starts the prompt.
+    // The rows after it still belong to the prompt. Otherwise, only the cursor's
+    // line can hold input. Output can make that line long, so stop at the screen.
+    InputRow row = shell_row(e, y);
+    while (y && !(open && row.prompt)) {
+        InputRow above = shell_row(e, y - 1);
+        if (!(open && above.input) && !(row.wrapped && y > history)) break;
+        row = above;
+        y--;
     }
-    return history + y;
+    return y;
 }
 
 // Forget every command except an open prompt that stays on screen.

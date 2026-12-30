@@ -1,4 +1,5 @@
 use super::*;
+use gmux_protocol::retention::{Limit, LimitMode, ScrollbackLimits};
 use gmux_protocol::shell::CommandPhase::*;
 
 fn terminal() -> Engine {
@@ -238,6 +239,33 @@ fn clear_screen_keeps_input_taller_than_the_screen_and_below_the_cursor() {
     assert_eq!(e.frame.scrollback.total, 5);
     e.scroll_to(0);
     assert_eq!(e.text().unwrap(), "$ 1\n2\n3");
+}
+
+#[test]
+fn clear_screen_keeps_input_after_the_row_that_starts_the_prompt_is_lost() {
+    // A redraw replaces the first prompt row without repeating its marker.
+    let mut e = terminal();
+    e.resize(12, 8, 0, 0).unwrap();
+    command(&mut e, "old");
+    e.write(b"\x1b]133;A\x07top\r\n$ \x1b]133;B\x071\r\n\r\n3");
+    e.write(b"\x1b[3A\r\x1b[J\x1b]133;P;k=s\x07$ \x1b]133;B\x071\r\n\r\n3");
+    for _ in 0..2 {
+        e.clear_screen().unwrap();
+        assert_eq!(e.text().unwrap(), "$ 1\n\n3");
+    }
+    // Retention discards the first rows of long input.
+    let mut e = terminal();
+    e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+    e.write("line\r\n".repeat(5000).as_bytes());
+    e.set_scrollback_limits(ScrollbackLimits {
+        max_bytes: Limit::Mode(LimitMode::Unlimited),
+        max_lines: Limit::Count(5),
+    })
+    .unwrap();
+    e.write(b"last");
+    let before = e.text().unwrap();
+    e.clear_screen().unwrap();
+    assert_eq!(e.text().unwrap(), before);
 }
 
 #[test]
