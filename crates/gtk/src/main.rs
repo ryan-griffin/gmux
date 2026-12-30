@@ -167,10 +167,15 @@ fn workspace_directories(
                 .filter(|path| !path.is_empty())
                 .context("Expected CONNECTION=PATH")?,
         );
+        let local = gmux_client::connections::Catalog::selects_local(name)?;
         let connection = choices
             .iter()
             .find(|connection| {
-                connection["name"] == name || (name == "local" && connection["local"] == true)
+                if local {
+                    connection["local"] == true
+                } else {
+                    connection["name"] == name
+                }
             })
             .with_context(|| format!("Connection {name} is not configured"))?;
         directories.insert(
@@ -210,8 +215,7 @@ fn launch_in_running_app(cli: &Cli) -> anyhow::Result<bool> {
 fn main() -> anyhow::Result<()> {
     let (mut cli, source) = gmux_client::cli::parse::<Cli>()?;
     if let Some(name) = &cli.connection
-        && name != "local"
-        && gmux_client::connections::Catalog::load()?.is_local(name)
+        && gmux_client::connections::Catalog::selects_local(name)?
     {
         cli.connection = Some("local".into());
     }
@@ -304,6 +308,10 @@ fn main() -> anyhow::Result<()> {
             Command::Rpc { request } => gmux_protocol::json::parse(request.as_bytes())?,
         };
         let response = if let Some(connection) = cli.connection {
+            anyhow::ensure!(
+                request.get("connection").is_none(),
+                "Select a connection with either --connection or the connection field, not both"
+            );
             if connection != "local" {
                 let method = request["method"].as_str().unwrap_or("");
                 if rpc {

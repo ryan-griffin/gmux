@@ -101,6 +101,7 @@ pub enum PublicRequest {
     Quit,
     List,
     Launch {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         connection: Option<String>,
         #[serde(default, with = "directory::optional")]
         directory: Option<PathBuf>,
@@ -110,6 +111,7 @@ pub enum PublicRequest {
         new_window: bool,
     },
     Focus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         connection: Option<String>,
         pane: Option<u64>,
         tab: Option<u64>,
@@ -187,6 +189,11 @@ impl Request {
         let method = value["method"]
             .as_str()
             .context("Request requires a method")?;
+        // Only an omitted selector means the default connection.
+        anyhow::ensure!(
+            value.get("connection").is_none_or(|name| name.is_string()),
+            "Invalid connection name"
+        );
         Ok(if Command::<u64, u64>::supports(method) {
             if let Some(fields) = value.as_object_mut() {
                 fields.remove("window");
@@ -533,6 +540,10 @@ mod tests {
             json!({"method":"screenshot"}),
             json!({"method":"search-tabs","query":null}),
             json!({"method":"action","name":7}),
+            json!({"method":"rename","tab":1,"name":"Changed","connection":22}),
+            json!({"method":"rename","tab":1,"name":"Changed","connection":["server"]}),
+            json!({"method":"rename","tab":1,"name":"Changed","connection":null}),
+            json!({"method":"focus","tab":1,"connection":null}),
         ] {
             assert!(Request::decode(wire).is_err());
         }
@@ -542,10 +553,9 @@ mod tests {
     fn focus_requests_require_a_single_target() {
         for wire in [
             json!({"method":"focus","pane":2}),
-            json!({"method":"focus","connection":null,"pane":2,"tab":null,"workspace":null}),
+            json!({"method":"focus","pane":2,"tab":null,"workspace":null}),
             json!({"method":"focus","tab":3,"connection":"server"}),
             json!({"method":"focus","workspace":1}),
-            json!({"method":"focus","workspace":1,"connection":null}),
         ] {
             assert!(Request::decode(wire.clone()).is_ok(), "{wire}");
         }

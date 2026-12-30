@@ -62,7 +62,7 @@ pub struct Connections {
     local: Option<DaemonId>,
     local_enabled: bool,
     preferred: Option<String>,
-    definitions: Vec<gmux_client::connections::Remote>,
+    definitions: gmux_client::connections::Catalog,
     watcher: gmux_client::unix::Watch,
     store: Arc<Store>,
     client_revision: u64,
@@ -107,7 +107,7 @@ impl Connections {
             local: None,
             local_enabled,
             preferred,
-            definitions: catalog.remotes,
+            definitions: catalog,
             watcher,
             store: store.clone(),
             client_revision,
@@ -174,7 +174,7 @@ impl Connections {
             self.local
         } else {
             self.local
-                .or_else(|| self.definitions.first().map(|remote| remote.daemon))
+                .or_else(|| self.definitions.remotes.first().map(|remote| remote.daemon))
         }
     }
     pub fn snapshot(&mut self) -> CommandReply {
@@ -246,7 +246,7 @@ impl Connections {
             .map_or(MachineKind::Unknown, |origin| origin.machine.machine_kind)
     }
     pub fn connection_id(&self, name: &str) -> anyhow::Result<DaemonId> {
-        if name == "local" {
+        if self.definitions.is_local(name)? {
             return self.local.context("Local execution is not enabled");
         }
         self.origins
@@ -382,7 +382,11 @@ impl Connections {
         self.attached.retain(|pane| keep.contains(&pane.daemon));
         let mut reconnect = Vec::new();
         for remote in &catalog.remotes {
-            let previous = self.definitions.iter().find(|r| r.daemon == remote.daemon);
+            let previous = self
+                .definitions
+                .remotes
+                .iter()
+                .find(|r| r.daemon == remote.daemon);
             let connection_changed = previous.is_none_or(|old| {
                 old.address != remote.address || old.authentication != remote.authentication
             });
@@ -418,7 +422,7 @@ impl Connections {
         if let Some(local) = self.local {
             self.origins.get_mut(&local).unwrap().machine.name = catalog.local_name().into();
         }
-        self.definitions = catalog.remotes;
+        self.definitions = catalog;
         if self
             .primary
             .is_none_or(|id| !self.origins.contains_key(&id))

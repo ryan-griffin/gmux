@@ -170,6 +170,53 @@ with (artifacts / "remote-smoke.log").open("w") as log, \
         assert catalog_path.stat().st_mode & 0o777 == 0o600
         assert not (server.config / "connections.json").exists()
 
+    with scenario("JSON destination fields fail instead of running a command on the local daemon"), \
+            AppFixture(prefix="gmux-local-") as local:
+        process = local.start(binary, "serve", stdout=log, stderr=log)
+        wait_for(lambda: local.rpc("status")["pid"] == process.pid)
+        command(local, "connection", "add", address, "--name", "server", "--auth", "token", "--token-file", token_file)
+        tab = local.rpc("new", name="Local")
+        before = local.rpc("_state")["execution"]
+        for request in (dict(method="send", pane=tab["pane"], text="echo DO_NOT_SEND", enter=True),
+                        dict(method="split", pane=tab["pane"]), dict(method="new"), dict(method="stop"),
+                        dict(method="status"), dict(method="local-daemon-stop"), dict(method="remote-access-get")):
+            for selector in ("server", None, 22):
+                error = command(local, "rpc", json.dumps(dict(request, connection=selector)), check=False)
+                assert "--connection" in error, error
+            assert "window field" in command(local, "rpc", json.dumps(dict(request, window=1)), check=False)
+        # The daemon also protects clients that write to its socket.
+        assert "connection field" in local.rpc("stop", connection="server", check=False)["error"]
+        assert process.poll() is None and local.rpc("_state")["execution"] == before
+        assert "DO_NOT_SEND" not in local.rpc("read", pane=tab["pane"])["text"]
+        assert command(local, "--connection", "server", "rpc", '{"method":"status"}')["daemon"] == identity
+        forwarded = dict(method="_connection-call", connection="server", request=dict(method="status"))
+        assert command(local, "rpc", json.dumps(forwarded))["daemon"] == identity
+
+    with scenario("a name shared by this computer and a saved remote selects neither"), \
+            AppFixture(prefix="gmux-renamed-") as renamed:
+        process = renamed.start(binary, "serve", stdout=log, stderr=log)
+        wait_for(lambda: renamed.rpc("status")["pid"] == process.pid)
+        command(renamed, "connection", "edit", "local", "--name", "desktop")
+        command(renamed, "connection", "add", address, "--name", hostname, "--auth", "token", "--token-file", token_file)
+        assert command(renamed, "--connection", hostname, "status")["daemon"] == identity
+        # Without its saved name, the local connection takes the hostname.
+        path = renamed.config / "connections.json"
+        catalog = json.loads(path.read_text())
+        del catalog["local_name"]
+        path.write_text(json.dumps(catalog))
+        saved = path.read_bytes()
+        forwarded = dict(method="_connection-call", connection=hostname, request=dict(method="stop"))
+        for args in (("--connection", hostname, "stop"), ("--connection", hostname, "new"), ("rpc", json.dumps(forwarded)),
+                     ("connection", "edit", hostname, "--name", "wrong"), ("connection", "remove", hostname)):
+            error = command(renamed, *args, check=False)
+            assert "matches both" in error and "--connection local" in error, error
+        assert path.read_bytes() == saved
+        assert process.poll() is None and renamed.rpc("list")["tabs"] == []
+        assert command(renamed, "--connection", "local", "status")["pid"] == process.pid
+        # The rename suggested by the error makes the remote reachable again.
+        command(renamed, "connection", "edit", "local", "--name", "desktop")
+        assert command(renamed, "--connection", hostname, "status")["daemon"] == identity
+
     with scenario("connection token files preserve non-UTF-8 Unix paths"), \
             AppFixture(prefix="gmux-raw-client-") as raw_client:
         raw_token_file = raw_client.path / os.fsdecode(b"token-\xff")

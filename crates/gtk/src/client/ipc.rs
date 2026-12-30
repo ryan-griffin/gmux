@@ -8,11 +8,12 @@ fn client_request(body: &Value) -> anyhow::Result<Option<Request>> {
     match Request::decode(body.clone()) {
         Ok(request) => Ok(Some(request)),
         Err(error) => {
-            // Connection selection belongs to this client, not to the strict
-            // daemon request. Validate execution fields without that selector.
+            // Destination selectors belong to this client, not to the strict daemon
+            // request. Validate execution fields without them; `call` checks them.
             let mut execution = body.clone();
             if let Some(fields) = execution.as_object_mut() {
                 fields.remove("connection");
+                fields.remove("window");
             }
             if gmux_protocol::control::Request::decode(execution).is_ok() {
                 Ok(None)
@@ -40,6 +41,16 @@ pub fn call(body: impl serde::Serialize) -> anyhow::Result<Value> {
     if let Some(message) = decoded.as_ref().and_then(Request::ui_requirement) {
         anyhow::bail!(message);
     }
+    // The window decides which daemon its numeric IDs belong to, so the request
+    // cannot continue to a daemon without it.
+    anyhow::ensure!(
+        body.get("window").is_none(),
+        if client {
+            "The window does not exist because the GTK app is not running"
+        } else {
+            "This request goes directly to a daemon; omit window"
+        }
+    );
     let endpoint = if let Some(connection) = body
         .as_object_mut()
         .and_then(|body| body.remove("connection"))

@@ -236,11 +236,7 @@ fn run() -> anyhow::Result<()> {
         return options.run();
     }
     let connection = match cli.connection {
-        Some(name)
-            if name == "local" || gmux_client::connections::Catalog::load()?.is_local(&name) =>
-        {
-            None
-        }
+        Some(name) if gmux_client::connections::Catalog::selects_local(&name)? => None,
         connection => connection,
     };
     let remote = connection.is_some();
@@ -321,8 +317,7 @@ fn run() -> anyhow::Result<()> {
                 auth,
                 token_file,
             } => {
-                let local = target == "local"
-                    || gmux_client::connections::Catalog::load()?.is_local(&target);
+                let local = gmux_client::connections::Catalog::selects_local(&target)?;
                 let authentication = auth
                     .map(|auth| auth.authentication(token_file))
                     .transpose()?;
@@ -370,6 +365,10 @@ fn run() -> anyhow::Result<()> {
         },
     };
     let method = request["method"].as_str().unwrap_or_default();
+    // Check here too: the daemon may be an older one that ignores these fields.
+    if rpc && !gmux_client::connections::handles(method) {
+        gmux_protocol::control::reject_destination(&request)?;
+    }
     if remote && !rpc && pane_method(method) {
         anyhow::ensure!(
             source == Some(ValueSource::CommandLine),
