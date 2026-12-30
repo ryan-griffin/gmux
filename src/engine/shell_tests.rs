@@ -414,6 +414,9 @@ fn text_printed_by_prompt_hooks_is_not_output() {
         ("one\r\nvalue", "HOOK\r\n", Some("one\nvalue")),
         ("value%", "%\r\n", Some("value%")),
         ("moved\x1b[3D", "\r\nHOOK\r\n", Some("moved")),
+        // A hook can leave a row that the cursor returned on, or write over it.
+        ("one\r\n50%\r", "\r\nHOOK\r\n", Some("one\n50%")),
+        ("one\r\n50%\r", "HOOK\r\n", Some("one")),
         // The cursor waits on the last cell of a full row.
         ("123456789012", "%\r\n", Some("123456789012")),
         ("", "HOOK\r\n", None),

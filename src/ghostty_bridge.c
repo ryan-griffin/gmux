@@ -128,10 +128,12 @@ typedef struct {
 } OutputAnchor;
 // The end of the preceding command's output is kept only when a prompt hook may
 // have printed between it and the prompt. It is the last cell of the output, or
-// the first cell after it when end_before is set.
+// a cell in the first row after it when end_before is set.
 typedef struct { GhosttyTrackedGridRef point, end; uint64_t id : 63, end_before : 1; } PromptAnchor;
-// The end of the output since the last prompt. An unset end keeps its handle.
-typedef struct { GhosttyTrackedGridRef point; bool set, before; } OutputEnd;
+// The end of the output since the last prompt. An unset end keeps its handle. If
+// the cursor returned to the start of a row with text, a hook can overwrite it,
+// so remember the first character to notice that.
+typedef struct { GhosttyTrackedGridRef point; bool set, before, returned; uint32_t first; } OutputEnd;
 
 struct GmuxEngine {
     GhosttyTerminal terminal;

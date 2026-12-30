@@ -252,14 +252,15 @@ __ghostty_hook() {
 #
 # The end of the command is reported before the existing prompt commands. Any
 # command would reset PIPESTATUS, so in a string this is a substitution among
-# the arguments of eval, which costs a fork. Bash 5.1+ restores the statuses for
+# the arguments of eval, which costs a fork. Its own output is discarded, since a
+# DEBUG trap could print there and eval would run that. Bash 5.1+ restores the statuses for
 # each array entry, so an array gets a separate first entry instead.
 # shellcheck disable=SC2128,SC2178,SC2179
 __ghostty_install_prompt_hook() {
   builtin local command="${PROMPT_COMMAND-}" quote="'" escaped="'\\''"
   builtin local start="eval '# Gmux" end=$'\n'"__ghostty_hook '\"\$?\"' 2>/dev/null'"
   # shellcheck disable=SC2016
-  builtin local finish=' $(s=$?; __ghostty_command_end "$s" 2>/dev/null; exit "$s")'
+  builtin local finish=' $({ builtin eval "__ghostty_command_end $?; builtin exit $?"; } >/dev/null 2>&1)'
   # Bash 5.1+ runs every array entry, and older versions only the first.
   builtin local runs="$command" attributes=""
   if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then

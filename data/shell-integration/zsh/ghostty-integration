@@ -101,7 +101,8 @@ _ghostty_deferred_init() {
         # Gmux: restore the variable that our preexec handler changed, unless
         # the command assigned it.
         if [[ -n ${_ghostty_marked_eol+x} ]]; then
-            if [[ ${PROMPT_EOL_MARK-} == $_ghostty_marked_eol ]]; then
+            if [[ ${PROMPT_EOL_MARK-} == $_ghostty_marked_eol &&
+                  ${(t)PROMPT_EOL_MARK} != *readonly* ]]; then
                 if [[ -n ${_ghostty_saved_eol+x} ]]; then
                     PROMPT_EOL_MARK=$_ghostty_saved_eol
                 else
