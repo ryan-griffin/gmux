@@ -457,12 +457,15 @@ budget. Timing uses process CPU and excludes GTK, Rust metadata serialization,
 socket delivery, and shell execution. Count allocations separately from CPU
 measurements. The allocator figures cover libghostty bookkeeping, excluding
 its memory-mapped grid pages. `prompt_anchor_bytes` separately measures the
-bridge's prompt index. It starts at 512 bytes on 64-bit systems, doubles
-as needed up to 32 KiB, and is released when no prompt anchors remain.
+bridge's prompt index. It starts at 768 bytes on 64-bit systems, doubles
+as needed up to 48 KiB, and is released when no prompt anchors remain.
 The benchmark asserts that all tracked references and counted allocations
 are released and no render updates occur for inactive views.
 
-Each pane has at most 2,048 prompt references and two reusable output targets.
+Each pane has at most 2,048 prompt references, two reusable output targets, and a
+reusable reference to the end of the latest output. A prompt keeps a second
+reference, to the end of the output before it, only when something was printed in
+between, such as text from a prompt hook.
 Each output target uses two tracked cells to detect discarded locations, including
 partial-page erasures that clamp references. Monotonic prompt IDs reject targets
 whose command was replaced in the active area. Each frontend allocates another pair

@@ -126,7 +126,12 @@ typedef struct {
     GhosttyTrackedGridRef point, guard;
     uint64_t prompt_id, rewrite;
 } OutputAnchor;
-typedef struct { GhosttyTrackedGridRef point; uint64_t id; } PromptAnchor;
+// The end of the preceding command's output is kept only when a prompt hook may
+// have printed between it and the prompt. It is the last cell of the output, or
+// the first cell after it when end_before is set.
+typedef struct { GhosttyTrackedGridRef point, end; uint64_t id : 63, end_before : 1; } PromptAnchor;
+// The end of the output since the last prompt. An unset end keeps its handle.
+typedef struct { GhosttyTrackedGridRef point; bool set, before; } OutputEnd;
 
 struct GmuxEngine {
     GhosttyTerminal terminal;
@@ -181,6 +186,7 @@ struct GmuxEngine {
     uint64_t history_reset;
     PromptAnchor *prompts;
     OutputAnchor output, completed_output;
+    OutputEnd output_end;
     size_t prompt_head, prompt_count, prompt_capacity;
     uint64_t prompt_sequence, prompt_rewrites;
     bool auxiliary_prompt, output_open, prompt_executed;
@@ -1225,11 +1231,16 @@ int gmux_engine_retention(GmuxEngine *e, const GmuxRetentionLimits *limits) {
         retention_clear_output(&e->output);
         retention_clear_output(&e->completed_output);
         while (e->prompt_count && retention_in_history(shell_prompt(e, 0)->point)) {
-            ghostty_tracked_grid_ref_free(shell_prompt(e, 0)->point);
-            *shell_prompt(e, 0) = (PromptAnchor){0};
+            shell_prompt_clear(shell_prompt(e, 0));
             e->prompt_head = (e->prompt_head + 1) % e->prompt_capacity;
             e->prompt_count--;
         }
+        // A discarded end means that only prompt hook text remains before the
+        // prompt. No older output is left to select.
+        if (e->prompt_count && retention_in_history(shell_prompt(e, 0)->end))
+            shell_prompt(e, 0)->end_before = true;
+        if (e->output_end.set && retention_in_history(e->output_end.point))
+            e->output_end.before = true;
         for (GmuxView *v = e->views; v; v = v->next) {
             swap_view(e, v);
             retention_clear_selection(e);

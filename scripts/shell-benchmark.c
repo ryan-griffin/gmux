@@ -121,7 +121,7 @@ int main(int argc, char **argv) {
     gmux_engine_view_budget_free(view_budget);
     assert(!refs && !live_bytes);
     assert(!render_updates);
-    assert(peak_refs <= 2052);
+    assert(peak_refs <= 2053);
     printf("{\"markers\":%d,\"commands\":%zu,\"retained_rows\":%zu,\"counting\":%d,"
         "\"write_ms\":%.3f,\"navigation_ms\":%.3f,\"jumps\":%zu,\"events\":%zu,"
         "\"peak_refs\":%zu,\"retained_refs\":%zu,\"after_prune_refs\":%zu,"

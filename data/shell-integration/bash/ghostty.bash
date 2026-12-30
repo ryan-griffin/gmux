@@ -97,6 +97,7 @@ fi
 # This is set to 1 when we're executing a command so that we don't
 # send prompt marks multiple times.
 _ghostty_executing=""
+_ghostty_ended=""
 _ghostty_last_reported_cwd=""
 
 # Gmux: write to the terminal even when stdout is redirected. Opening it for each
@@ -108,8 +109,20 @@ __ghostty_print() {
   fi
 }
 
+# Gmux: report the end of a command before the existing prompt hooks run, so that
+# the text they print is not taken for its output. __ghostty_precmd repeats it,
+# in case this did not run. A subshell passes the status, but cannot save it.
+__ghostty_command_end() {
+  builtin local ret=$?
+  if [[ -n "${1-}" ]]; then ret="${_ghostty_ended:-$1}"; fi
+  _ghostty_ended="$ret"
+  if [[ "$_ghostty_executing" != "" ]]; then
+    __ghostty_print $'\e]133;D;'"$ret;aid=$$"$'\a'
+  fi
+}
+
 function __ghostty_precmd() {
-  local ret="${1:-$?}" marks=""
+  local ret="${_ghostty_ended:-${1:-$?}}" marks=""
   if test "$_ghostty_executing" != "0"; then
     _GHOSTTY_SAVE_PS1="$PS1"
     _GHOSTTY_SAVE_PS2="$PS2"
@@ -175,6 +188,7 @@ function __ghostty_precmd() {
 
   __ghostty_print "$marks"
   _ghostty_executing=0
+  _ghostty_ended=""
 }
 
 __ghostty_preexec_hook() {
@@ -183,8 +197,22 @@ __ghostty_preexec_hook() {
   _ghostty_executing=1
 }
 
+# bash-preexec runs its own hooks before the prompt commands that it wrapped.
+__ghostty_install_bash_preexec_hook() {
+  if [[ -z "${bash_preexec_imported-}${__bp_imported-}" ||
+        "${precmd_functions[0]-}" == __ghostty_command_end ]]; then builtin return; fi
+  builtin local hook
+  builtin local -a hooks
+  hooks=(__ghostty_command_end)
+  for hook in "${precmd_functions[@]}"; do
+    if [[ "$hook" != __ghostty_command_end ]]; then hooks+=("$hook"); fi
+  done
+  precmd_functions=("${hooks[@]}")
+}
+
 __ghostty_hook() {
   __ghostty_precmd "${1:-$?}"
+  __ghostty_install_bash_preexec_hook
 
   # End of input, start of output. Bash writes PS0 to stderr, like the prompt.
   # Prompt escapes work even when the user has disabled promptvars.
@@ -221,21 +249,30 @@ __ghostty_hook() {
 # PROMPT_COMMAND without the function definitions. This also silences any
 # errors from inside our hooks, but those are all terminal escape sequences
 # and non-actionable.
+#
+# The end of the command is reported before the existing prompt commands. Any
+# command would reset PIPESTATUS, so in a string this is a substitution among
+# the arguments of eval, which costs a fork. Bash 5.1+ restores the statuses for
+# each array entry, so an array gets a separate first entry instead.
 # shellcheck disable=SC2128,SC2178,SC2179
 __ghostty_install_prompt_hook() {
   builtin local command="${PROMPT_COMMAND-}" quote="'" escaped="'\\''"
   builtin local start="eval '# Gmux" end=$'\n'"__ghostty_hook '\"\$?\"' 2>/dev/null'"
+  # shellcheck disable=SC2016
+  builtin local finish=' $(s=$?; __ghostty_command_end "$s" 2>/dev/null; exit "$s")'
   # Bash 5.1+ runs every array entry, and older versions only the first.
   builtin local runs="$command" attributes=""
   if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
     runs="${PROMPT_COMMAND[*]-}" attributes="${PROMPT_COMMAND@a}"
   fi
 
+  __ghostty_install_bash_preexec_hook
   if [[ "$command" == *"$start"*"$end"* && "$command" != *__bp_* ]]; then
     # Unwrap ours, which may come from a parent shell, so that commands added
     # around it are wrapped together with the original. bash-preexec keeps the
     # status, and needs its own commands to stay outside.
     builtin local before="${command%%"$start"*}" after="${command#*"$end"}"
+    after="${after#"$finish"}"
     command="${command#*"$start"}"
     command="${command%%"$end"*}"
     command="${command#*$'\n'}"
@@ -244,20 +281,26 @@ __ghostty_install_prompt_hook() {
     else
       command="$before${command//"$escaped"/$quote}$after"
     fi
-  elif [[ "$runs" == *"__ghostty_hook "* ]]; then
-    builtin return 0
   elif [[ "$attributes" == *a* ]]; then
-    PROMPT_COMMAND+=("__ghostty_hook 2>/dev/null")  # gets the original status
+    if [[ "$runs" != *"__ghostty_command_end "* ]]; then
+      PROMPT_COMMAND=("__ghostty_command_end 2>/dev/null" "${PROMPT_COMMAND[@]}")
+    fi
+    if [[ "$runs" != *"__ghostty_hook "* ]]; then
+      PROMPT_COMMAND+=("__ghostty_hook 2>/dev/null")
+    fi
+    builtin return 0
+  elif [[ "$runs" == *"__ghostty_hook "* ]]; then
     builtin return 0
   fi
 
   command="${command:-:}"
+  if [[ "$command" == : ]]; then finish=""; fi  # nothing prints before our hook
   command="${command//$quote/$escaped}"
   # List the commands in the comment too. Tools such as direnv look for
   # ";command;" to avoid adding theirs twice. bash-preexec turns ";:;" into a
   # newline, which would end the comment, so leave out colons and its commands.
   builtin local list=""
   if [[ "$command" != *__bp_* ]]; then list=";${command//[$':\n']/;};"; fi
-  PROMPT_COMMAND="$start$list"$'\n'"$command$end"
+  PROMPT_COMMAND="$start$list"$'\n'"$command$end$finish"
 }
 __ghostty_install_prompt_hook

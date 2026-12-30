@@ -98,18 +98,25 @@ _ghostty_deferred_init() {
         builtin local -i cmd_status=$?
         builtin emulate -L zsh -o no_warn_create_global -o no_aliases
 
+        # Gmux: restore the variable that our preexec handler changed, unless
+        # the command assigned it.
+        if [[ -n ${_ghostty_marked_eol+x} ]]; then
+            if [[ ${PROMPT_EOL_MARK-} == $_ghostty_marked_eol ]]; then
+                if [[ -n ${_ghostty_saved_eol+x} ]]; then
+                    PROMPT_EOL_MARK=$_ghostty_saved_eol
+                else
+                    builtin unset PROMPT_EOL_MARK
+                fi
+            fi
+            builtin unset _ghostty_marked_eol _ghostty_saved_eol
+        fi
+
         # Don't write OSC 133 D when our precmd handler is invoked from zle.
         # Some plugins do that to update prompt on cd.
         if ! builtin zle; then
-            # This code works incorrectly in the presence of a precmd or chpwd
-            # hook that prints. For example, sindresorhus/pure prints an empty
-            # line on precmd and marlonrichert/zsh-snap prints $PWD on chpwd.
-            # We'll end up writing our OSC 133 D mark too late.
-            #
-            # Another failure mode is when the output of a command doesn't end
-            # with LF and prompst_sp is set (it is by default). In this case
-            # we'll incorrectly state that '%' from prompt_sp is a part of the
-            # command's output.
+            # Gmux: with prompt_sp and prompt_cr, which are set by default,
+            # PROMPT_EOL_MARK has already closed it, before any precmd hook ran.
+            # Without them, this is too late if a hook prints.
             if (( _ghostty_state == 1 )); then
                 # The last written OSC 133 C has not been closed with D yet.
                 # Close it and supply status.
@@ -228,6 +235,19 @@ _ghostty_deferred_init() {
         # than command output.
         builtin print -nu $_ghostty_fd '\e]133;C\a'
         (( _ghostty_state = 1 ))
+
+        # Gmux: once the command ends, zsh prints PROMPT_EOL_MARK before it runs
+        # any precmd hook. Close the output there, with the status in %?, so that
+        # neither the mark nor text printed by hooks is part of it.
+        if [[ ${(t)PROMPT_EOL_MARK} != *readonly* ]]; then
+            builtin local end=$'%{\e]133;D;%?\a%}'
+            if [[ -n ${PROMPT_EOL_MARK+x} ]]; then
+                # A nested shell inherits our value if the variable is exported.
+                _ghostty_saved_eol=${PROMPT_EOL_MARK#$end}
+            fi
+            PROMPT_EOL_MARK=$end${_ghostty_saved_eol-'%B%S%#%s%b'}
+            _ghostty_marked_eol=$PROMPT_EOL_MARK
+        fi
     }
 
     # Enable reporting current working dir to terminal. Ghostty supports

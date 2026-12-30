@@ -65,7 +65,7 @@ fn auxiliary_prompts_and_redraws_do_not_create_commands_or_primary_anchors() {
     let mut e = terminal();
     e.write(b"\x1b]133;A\x07\x1b]133;P;k=i\x07$ \x1b]133;B\x07");
     assert_eq!(e.memory_usage().unwrap().prompt_anchors, 1);
-    assert!(e.memory_usage().unwrap().prompt_anchor_bytes <= 32 * 16);
+    assert!(e.memory_usage().unwrap().prompt_anchor_bytes <= 32 * 24);
     for kind in ["r", "c", "s"] {
         e.write(format!("\x1b]133;P;k={kind}\x07> \x1b]133;B\x07").as_bytes());
         assert_eq!(e.command_state().phase, Input);
@@ -401,4 +401,86 @@ fn output_targets_survive_narrow_reflow_and_wide_first_cells() {
     command(&mut e, "x");
     e.select_output(None).unwrap();
     assert_eq!(e.copy().unwrap(), "x");
+}
+
+#[test]
+fn text_printed_by_prompt_hooks_is_not_output() {
+    const PROMPT: &[u8] = b"\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07";
+    // The shell reports the end before its hooks, and the Bash hook repeats it.
+    for (output, hook, expected) in [
+        ("hello\r\n", "HOOK\r\n", Some("hello")),
+        ("hello\r\n", "\r\n\r\nHOOK", Some("hello")),
+        ("hello\r\n\r\n", "HOOK\r\n", Some("hello")),
+        ("one\r\nvalue", "HOOK\r\n", Some("one\nvalue")),
+        ("value%", "%\r\n", Some("value%")),
+        ("moved\x1b[3D", "\r\nHOOK\r\n", Some("moved")),
+        // The cursor waits on the last cell of a full row.
+        ("123456789012", "%\r\n", Some("123456789012")),
+        ("", "HOOK\r\n", None),
+        ("", "\r\nHOOK\r\n", None),
+        ("\t", "HOOK\r\n", None),
+        // The hook scrolls the output out of the active area.
+        ("hello\r\n", "a\r\nb\r\nc\r\nd\r\ne\r\n", Some("hello")),
+    ] {
+        let case = format!("{output:?} then {hook:?}");
+        let mut e = terminal();
+        command(&mut e, "older");
+        e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07");
+        e.write(format!("{output}\x1b]133;D;0\x07{hook}").as_bytes());
+        let check = |e: &mut Engine, when| {
+            let actual = e.select_output(None).ok().map(|()| e.copy().unwrap());
+            assert_eq!(actual.as_deref(), expected, "{case} {when}");
+        };
+        check(&mut e, "before the prompt");
+        e.write(PROMPT);
+        check(&mut e, "at the prompt");
+        // Shells repeat the marker when they redraw the prompt.
+        e.write(b"\r\x1b]133;A\x07$ \x1b]133;B\x07");
+        check(&mut e, "after a redraw");
+        for cols in [4, 1, 30, 12] {
+            e.resize(cols, 3, 0, 0).unwrap();
+            check(&mut e, "after a resize");
+        }
+    }
+}
+
+#[test]
+fn output_of_earlier_commands_excludes_hook_text_at_any_cell() {
+    let mut e = terminal();
+    e.resize(20, 12, 0, 0).unwrap();
+    for text in ["one", "two"] {
+        e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07");
+        e.write(format!("{text}\r\n\x1b]133;D;0\x07HOOK\r\n").as_bytes());
+    }
+    e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+    for (row, text) in [(1, "one"), (4, "two")] {
+        e.select_output(Some((0, row))).unwrap();
+        assert_eq!(e.copy().unwrap(), text);
+        assert!(e.select_output(Some((0, row + 1))).is_err(), "hook text");
+    }
+    // A prompt redrawn above its former row still follows the same output.
+    e.write(b"\r\n\x1b]133;A\x07$ \x1b[A\r\x1b]133;A\x07$ \x1b]133;B\x07");
+    e.select_output(None).unwrap();
+    assert_eq!(e.copy().unwrap(), "two");
+    // An erased screen leaves no end behind for text printed in its place.
+    e.write(b"run\r\n\x1b]133;C\x07\x1b[12;1H.\x1b[2J\x1b[H");
+    e.write(b"new\r\nlines\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    e.select_output(Some((0, 0))).unwrap();
+    assert_eq!(e.copy().unwrap(), "new\nlines");
+}
+
+#[test]
+fn first_output_line_keeps_its_tab_indentation() {
+    let mut e = terminal();
+    e.resize(20, 8, 0, 0).unwrap();
+    command(&mut e, "\tfirst\r\n\tsecond");
+    e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+    for target in [None, Some((0, 1)), Some((9, 2))] {
+        e.select_output(target).unwrap();
+        assert_eq!(e.copy().unwrap(), "        first\n        second");
+    }
+    // Output on the input's own row starts after the input.
+    e.write(b"run\x1b]133;C\x07 \tx\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    e.select_output(None).unwrap();
+    assert_eq!(e.copy().unwrap(), "   x");
 }
