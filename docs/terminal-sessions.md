@@ -8,7 +8,8 @@ exited shell removes its pane.
 Quit Gmux and Ctrl+Shift+Q stop the local daemon when the app is connected to it,
 including terminals used by other clients. Remote terminals keep running. A
 remote-only app quits without stopping an unused local daemon. `gmux stop` stops
-the addressed daemon and all of its terminals, whether or not GTK is open.
+the addressed daemon and all of its terminals, whether or not GTK is open. It fails
+if another pane is busy, unless you add `--force`.
 SIGTERM and SIGINT detach a frontend or shut down the daemon, depending on which
 process receives the signal.
 

@@ -21,7 +21,7 @@ type LayoutCommand = crate::client::control::Command<u64, u64>;
 use crate::client::model;
 use clap::{Parser, Subcommand, parser::ValueSource};
 use gmux_client::{
-    cli::{TerminalCommand, View, print_response},
+    cli::{TerminalCommand, View, inherits_target, print_response},
     ipc,
 };
 use gmux_protocol::{control::pane_method, directory::Directory, theme};
@@ -81,7 +81,8 @@ enum Command {
     },
     /// Move a tab to a workspace, or remove its assignment when no workspace is supplied.
     Move {
-        #[arg(long, env = "GMUX_TAB")]
+        /// Tab ID; defaults to GMUX_TAB, then the active tab.
+        #[arg(short, long, env = "GMUX_TAB")]
         tab: Option<u64>,
         #[arg(long)]
         workspace: Option<u64>,
@@ -94,13 +95,13 @@ enum Command {
     #[command(group(clap::ArgGroup::new("target").required(true).args(["tab", "pane", "workspace"])))]
     Focus {
         /// Tab ID on the selected connection.
-        #[arg(long)]
+        #[arg(short, long)]
         tab: Option<u64>,
         /// Workspace ID in the GTK app.
         #[arg(long)]
         workspace: Option<u64>,
         /// Pane ID on the selected connection.
-        #[arg(long)]
+        #[arg(short, long)]
         pane: Option<u64>,
     },
     /// Save a PNG of the application window.
@@ -123,6 +124,9 @@ impl Command {
             },
             Self::New { .. } => View::Created(&["tab", "pane"]),
             Self::Workspace {
+                command: WorkspaceCommand::List,
+            } => View::Workspaces,
+            Self::Workspace {
                 command: WorkspaceCommand::Add { .. },
             } => View::Created(&["workspace"]),
             Self::Terminal(command) => command.view(),
@@ -135,6 +139,8 @@ impl Command {
 }
 #[derive(Subcommand)]
 enum WorkspaceCommand {
+    /// List workspaces with their IDs and tab counts.
+    List,
     /// Add a workspace.
     Add {
         #[arg(long)]
@@ -306,7 +312,11 @@ fn main() -> anyhow::Result<()> {
                 directory,
                 workspace: workspace.map(Some),
             })?,
+            Command::Workspace {
+                command: WorkspaceCommand::List,
+            } => return print_response(crate::client::ipc::workspaces()?, view),
             Command::Workspace { command } => match command {
+                WorkspaceCommand::List => unreachable!(),
                 WorkspaceCommand::Add {
                     name,
                     directory,
@@ -372,14 +382,11 @@ fn main() -> anyhow::Result<()> {
                         method != "move" || request["tab"].as_u64().is_some(),
                         "Moving a remote tab requires an explicit tab field"
                     );
-                } else if source != Some(ValueSource::CommandLine) {
+                } else {
                     anyhow::ensure!(
-                        !pane_method(method),
-                        "Remote pane commands require an explicit --pane"
-                    );
-                    anyhow::ensure!(
-                        method != "move",
-                        "Moving a remote tab requires an explicit --tab"
+                        !inherits_target(method) || source == Some(ValueSource::CommandLine),
+                        "Remote commands require an explicit --{}",
+                        if pane_method(method) { "pane" } else { "tab" }
                     );
                 }
                 anyhow::ensure!(

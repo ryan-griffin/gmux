@@ -81,6 +81,18 @@ pub fn call(body: impl serde::Serialize) -> anyhow::Result<Value> {
     gmux_client::connections::call(body)
 }
 
+/// Workspaces of the active window. They belong to GTK, so there is no daemon fallback.
+pub fn workspaces() -> anyhow::Result<Value> {
+    use gmux_platform::unix::ipc::{call_if_running, companion_path};
+    let mut list = call_if_running(
+        &companion_path(".ui"),
+        serde_json::json!({"method":"list"}),
+        None,
+    )?
+    .context("Workspaces require a running GTK app")?;
+    Ok(serde_json::json!({"workspaces":list["workspaces"].take()}))
+}
+
 /// Inspect a pane on this computer as the active window shows it, or through the
 /// daemon if GTK is closed or the window does not have the pane.
 pub fn inspect_local(body: Value) -> anyhow::Result<Value> {

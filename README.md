@@ -107,8 +107,8 @@ gmux list
 gmux new --name server --directory ~/Projects/my-app
 gmux split --down
 gmux send 'cargo test' --enter
-gmux metadata
-gmux command-output
+gmux info
+gmux output
 gmux notify --title 'Tests finished' 'All 32 tests passed'
 ```
 
@@ -117,11 +117,11 @@ as in `gmux new --json`, to get its complete reply with IDs. The text layout may
 
 Use `gmux read --ansi` to save the visible screen with colors and text styles,
 or `gmux read --start 0 --ansi > pane.ansi` to include retained scrollback.
-`gmux command-output --ansi` exports the latest command's output.
+`gmux output --ansi` exports the latest command's output.
 See [row ranges and export limits](docs/daemon-api.md#terminal-export).
 
-Use `gmux scrollback` to inspect the daemon's saved history limits, or
-`gmux scrollback --max-bytes 10000000 --max-lines 10000` to change them for all
+Use `gmux history-limit` to show the daemon's saved history limits, or
+`gmux history-limit --max-bytes 10000000 --max-lines 10000` to change them for all
 its panes. See [scrollback retention](docs/scrollback.md) for defaults, remote
 controls, and pruning behavior.
 

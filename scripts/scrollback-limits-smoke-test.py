@@ -201,7 +201,7 @@ def correctness(binary, report):
         daemon = fixture.start(binary, "serve", stdout=log, stderr=log)
         wait_for(lambda: fixture.rpc("status"))
         with scenario("defaults, complete validation, and explicit reset/unlimited/zero semantics"):
-            assert command(binary, fixture, "scrollback")["limits"] == DEFAULTS
+            assert command(binary, fixture, "history-limit")["limits"] == DEFAULTS
             fixture.rpc("scrollback", max_bytes="unlimited", max_lines="unlimited")
             pane = fixture.rpc("new")["pane"]
             second = fixture.rpc("split", pane=pane)["pane"]
@@ -265,8 +265,8 @@ def correctness(binary, report):
             settings.write_bytes(saved)
 
         with scenario("existing local/remote views prune without output, including queued cached replies"):
-            command(binary, fixture, "connection", "edit", "local", "--listen-address", "127.0.0.1:0",
-                    "--remote-access", "true", "--auth", "none")
+            command(binary, fixture, "remote-access", "--listen-address", "127.0.0.1:0",
+                    "on", "--auth", "none")
             address = fixture.rpc("status")["bound_address"]
             command(binary, remote, "connection", "add", address, "--name", "server", "--auth", "none")
             other = Client(remote, pane, connection="server")
@@ -279,7 +279,7 @@ def correctness(binary, report):
             local.send("select", start=[0, 0], end=[8, 0], serial=1)
             local.until(lambda h: h.get("selection_serial") == 1)
             start = time.perf_counter()
-            updated = command(binary, remote, "--connection", "server", "scrollback", "--max-lines", 100)
+            updated = command(binary, remote, "--connection", "server", "history-limit", "--max-lines", 100)
             update_ms = (time.perf_counter() - start) * 1000
             assert updated["saved"] and updated["applied"]
             new = local.until(lambda h: h.get("frame") and h.get("frame")["scrollback"]["total"] < 1024)

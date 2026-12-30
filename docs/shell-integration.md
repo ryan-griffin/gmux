@@ -89,12 +89,12 @@ output holds.
 ## CLI and socket API
 
 ```sh
-gmux metadata --pane 2 --json
-gmux command-output --pane 2
-gmux command-output --pane 2 --column 0 --row 12
+gmux info --pane 2 --json
+gmux output --pane 2
+gmux output --pane 2 --column 0 --row 12
 ```
 
-`metadata --json` returns `meta.command` with `phase`, `at_prompt`, `command`,
+`info --json` returns `meta.command` with `phase`, `at_prompt`, `command`,
 `command_truncated`, and `last_exit_code`. Phases are `unknown`, `prompt`,
 `input`, `running`, and `complete`. The command text is present only when the
 shell sends it, with a 4 KiB UTF-8 bound. The packaged hooks currently omit it.
@@ -120,7 +120,7 @@ while it runs a full-screen program. Without the hooks, Gmux does not notice bui
 that wait in the shell itself, or `exec` of a set-user-ID program such as `sudo`.
 
 `gmux list` shows whether each pane is running or idle. Add `--json` for its command state.
-`command-output` prints output without changing another frontend's selection.
+`output` prints output without changing another frontend's selection.
 Without coordinates, it uses the last completed command's output, or current
 output when no completed output is available. This also works when invoked
 inside the target pane. Coordinates
@@ -136,8 +136,8 @@ optional `point`, a selection `serial`, and `copy: null`, `"text"`, or
 `"text-html"`. A missing or null `copy` only selects. A format value copies
 through the frontend clipboard channel using that stream's view. GTK requests
 `"text-html"`. `command-output` also accepts `formats: "text-html"` to return
-plain text and optional HTML. `gmux command-output --json --html` prints this JSON.
-Use `formats: "ansi"` or `gmux command-output --ansi` for [styled terminal
+plain text and optional HTML. `gmux output --json --html` prints this JSON.
+Use `formats: "ansi"` or `gmux output --ansi` for [styled terminal
 text](daemon-api.md#terminal-export).
 
 Context menus send `anchor-output` with `point`

@@ -33,7 +33,7 @@ def launch(fixture, *args, status=0, background=True, timeout=12):
 
 
 def incoming(fixture, *args):
-    result = subprocess.run([str(binary), "--json", "connection", "edit", "local", *map(str, args)],
+    result = subprocess.run([str(binary), "--json", "remote-access", *map(str, args)],
                             env=fixture.env, cwd=fixture.path, capture_output=True, text=True, timeout=12)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
@@ -203,7 +203,7 @@ with AppFixture(env={"DISPLAY": "", "WAYLAND_DISPLAY": ""}) as fixture, AppFixtu
     with scenario("duplicate starts fail and concurrent starts produce exactly one successful launcher"):
         for background in (False, True):
             _, error = launch(fixture, status=3, background=background)
-            assert "already running or starting" in error and "connection edit local" in error, error
+            assert "already running or starting" in error and "gmux remote-access" in error, error
             assert fixture.rpc("status")["pid"] == pid
             assert fixture.rpc("list")["tabs"][0]["id"] == tab["tab"]
         stop_daemon(fixture.env["GMUX_SOCKET"])
@@ -236,7 +236,7 @@ with AppFixture(env={"DISPLAY": "", "WAYLAND_DISPLAY": ""}) as fixture, AppFixtu
         acquire = subprocess.run([binary, "rpc", '{"method":"local-daemon-start"}'],
                                  env=alternate.env, capture_output=True, text=True, timeout=3)
         assert acquire.returncode == 3 and "already running or starting" in acquire.stderr, acquire
-        edit = subprocess.run([binary, "connection", "edit", "local", "--listen-address", "127.0.0.1:0"],
+        edit = subprocess.run([binary, "remote-access", "--listen-address", "127.0.0.1:0"],
                               env=alternate.env, capture_output=True, text=True, timeout=3)
         assert edit.returncode == 1 and "GMUX_SOCKET" in edit.stderr, edit
         assert not (fixture.config / "remote-access.json").exists()
@@ -306,7 +306,7 @@ with AppFixture(env={"DISPLAY": "", "WAYLAND_DISPLAY": ""}) as fixture, AppFixtu
         stop_daemon(fixture.env["GMUX_SOCKET"])
         token = fixture.path / "token"
         token.write_text("a" * 64 + "\n")
-        incoming(fixture, "--remote-access", "true", "--listen-address", "127.0.0.1:0",
+        incoming(fixture, "on", "--listen-address", "127.0.0.1:0",
                  "--auth", "token", "--token-file", "token")
         launch(fixture)
         address = fixture.rpc("status")["bound_address"]
@@ -325,7 +325,7 @@ with AppFixture(env={"DISPLAY": "", "WAYLAND_DISPLAY": ""}) as fixture, AppFixtu
             occupied.bind(("127.0.0.1", 0))
             occupied.listen()
             address = f"127.0.0.1:{occupied.getsockname()[1]}"
-            incoming(fixture, "--remote-access", "true", "--listen-address", address, "--auth", "none")
+            incoming(fixture, "on", "--listen-address", address, "--auth", "none")
             launch(fixture)
             status = subprocess.run([str(binary), "--json", "connection", "list"], env=fixture.env,
                                     capture_output=True, text=True, timeout=12, check=True)
@@ -368,13 +368,13 @@ with AppFixture(env={"DISPLAY": "", "WAYLAND_DISPLAY": ""}) as fixture, AppFixtu
 
     with scenario("concurrent edits of different incoming settings both take effect"):
         for running in (True, False):
-            incoming(fixture, "--remote-access", "true", "--listen-address", "127.0.0.1:0", "--auth", "none")
+            incoming(fixture, "on", "--listen-address", "127.0.0.1:0", "--auth", "none")
             if not running:
                 stop_daemon(fixture.env["GMUX_SOCKET"])
             with ThreadPoolExecutor() as pool, (fixture.config / ".remote-access.json.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 edits = [pool.submit(incoming, fixture, *change) for change in (
-                    ("--remote-access", "false"), ("--listen-address", "127.0.0.2:0"))]
+                    ("off",), ("--listen-address", "127.0.0.2:0"))]
                 time.sleep(.3)
                 assert not any(edit.done() for edit in edits)
                 fcntl.flock(lock, fcntl.LOCK_UN)
@@ -399,7 +399,7 @@ with AppFixture(env={"DISPLAY": "", "WAYLAND_DISPLAY": ""}) as fixture, AppFixtu
         for running in (True, False):
             if not running:
                 stop_daemon(fixture.env["GMUX_SOCKET"])
-            incoming(fixture, "--remote-access", "false", "--listen-address", "127.0.0.1:0", "--auth", "token", "--token-file", token)
+            incoming(fixture, "off", "--listen-address", "127.0.0.1:0", "--auth", "token", "--token-file", token)
             if running:
                 # The other edit is accepted first but not saved yet when this one arrives.
                 with ThreadPoolExecutor() as pool, (fixture.config / ".remote-access.json.lock").open("a") as lock:
@@ -436,7 +436,7 @@ with AppFixture(env={"DISPLAY": "", "WAYLAND_DISPLAY": ""}) as fixture, AppFixtu
 
     with scenario("live listener edits switch between loopback and wildcard addresses on the same port"):
         # A port chosen for loopback alone may be in use on another local address.
-        incoming(fixture, "--remote-access", "true", "--listen-address", "0.0.0.0:0", "--auth", "none")
+        incoming(fixture, "on", "--listen-address", "0.0.0.0:0", "--auth", "none")
         port = fixture.rpc("status")["bound_address"].rsplit(":", 1)[1]
         address = f"127.0.0.1:{port}"
         for destination in (address, f"0.0.0.0:{port}"):

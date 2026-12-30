@@ -42,7 +42,7 @@ with ExitStack() as stack:
     receiver, *servers = fixtures
     daemon = cargo_binary("gmux")
     for index, server in enumerate(servers):
-        subprocess.run([str(daemon), "connection", "edit", "local", "--remote-access", "true",
+        subprocess.run([str(daemon), "remote-access", "on",
                         "--listen-address", "127.0.0.1:0", "--auth", "none"], env=server.env, check=True, stdout=log)
         process = server.start(daemon, "serve", stdout=log, stderr=log)
         wait_for(lambda: server.rpc("status")["pid"] == process.pid)

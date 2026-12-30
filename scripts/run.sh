@@ -65,7 +65,7 @@ finish() {
     local status=$?
     trap '' INT TERM HUP
     if flock -n -x 9 && [[ -S $GMUX_SOCKET ]]; then
-        "${gmux_binaries[1]}" stop >/dev/null 9>&- || status=1
+        "${gmux_binaries[1]}" stop --force >/dev/null 9>&- || status=1
     fi
     # Anything the app started may still hold the inherited lock.
     flock -u 9
@@ -80,7 +80,7 @@ while ! "$gmux_stopping"; do
         # Clear out a daemon left by a killed run, then start this build's own.
         # Starting it here, in its own session, means an interrupted launch
         # cannot leave one behind that is still starting up.
-        "${gmux_binaries[1]}" stop >/dev/null 2>&1 9>&- || true
+        "${gmux_binaries[1]}" stop --force >/dev/null 2>&1 9>&- || true
         if python3 -c 'import json, sys; sys.exit(not json.load(open(sys.argv[1])).get("local_daemon_enabled"))' "$gmux_settings"; then
             setsid --wait "${gmux_binaries[1]}" serve --background 9>&-
         fi

@@ -39,7 +39,7 @@ font settings, and exact glyph metrics are not included. HTML cannot guarantee
 identical layout in every application. If the formatter's HTML cannot represent
 the same text, only plain text is offered.
 
-`gmux command-output` prints plain text without generating HTML. Add `--json --html`
+`gmux output` prints plain text without generating HTML. Add `--json --html`
 to return JSON containing `text` and optional `html`. Socket clients can request
 `formats: "text-html"`; the default is `"text"`. See the
 [daemon API](daemon-api.md) for stream requests and clipboard events.

@@ -1,11 +1,12 @@
 use anyhow::Context as _;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum, parser::ValueSource};
 use gmux_client::{
-    cli::{TerminalCommand, View, print_response},
+    cli::{TerminalCommand, View, inherits_target, print_response},
     ipc,
 };
 use gmux_protocol::control::{
-    Command as LayoutCommand, OutputFormat, PaneRequest, PublicRequest, pane_method,
+    Command as LayoutCommand, ExecutionList, ExecutionRequest, ListPane, OutputFormat, PaneRequest,
+    PublicRequest, StopReply, pane_method,
 };
 use serde_json::{Value, json};
 use std::{net::SocketAddr, path::PathBuf};
@@ -33,8 +34,8 @@ enum Command {
     Serve(ServeOptions),
     /// Inspect the daemon's identity, connections, and execution statistics.
     Status,
-    /// Inspect or change this daemon's saved per-terminal history retention.
-    Scrollback {
+    /// Show or change how much history this daemon keeps for each terminal.
+    HistoryLimit {
         /// Maximum retained allocation in bytes: integer, default, or unlimited. Zero disables history.
         #[arg(long)]
         max_bytes: Option<gmux_protocol::retention::Limit>,
@@ -54,15 +55,16 @@ enum Command {
     },
     #[command(flatten)]
     Terminal(TerminalCommand),
-    /// Inspect program status records, command lifecycle, and process metadata.
-    Metadata {
-        #[arg(long, env = "GMUX_PANE")]
+    /// Show a pane's directory, status, last command, and program status reports.
+    Info {
+        /// Pane ID; defaults to GMUX_PANE, then the only pane.
+        #[arg(short, long, env = "GMUX_PANE")]
         pane: Option<u64>,
     },
     /// Print the latest command's output, or output containing a screen cell.
-    #[command(name = "command-output")]
     Output {
-        #[arg(long, env = "GMUX_PANE")]
+        /// Pane ID; defaults to GMUX_PANE, then the only pane.
+        #[arg(short, long, env = "GMUX_PANE")]
         pane: Option<u64>,
         /// Zero-based column. Both coordinates are required together.
         #[arg(long, requires = "row")]
@@ -77,8 +79,27 @@ enum Command {
         #[arg(long, conflicts_with = "html")]
         ansi: bool,
     },
-    /// Stop the daemon and its terminal processes, saving history.
-    Stop,
+    /// Stop the daemon and its terminal processes, saving history. Fails if a pane is busy.
+    Stop {
+        /// Stop even if it interrupts running programs.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show or change how this computer accepts connections. No daemon is required.
+    RemoteAccess {
+        /// Turn incoming connections on or off. Turning them off leaves terminals running.
+        #[arg(value_enum)]
+        state: Option<Switch>,
+        /// Listening IP address. The port defaults to 7331.
+        #[arg(long, value_parser = gmux_protocol::network::parse_listen_address)]
+        listen_address: Option<SocketAddr>,
+        /// Authentication for incoming clients. Required to turn access on.
+        #[arg(long, value_enum, required_if_eq("state", "on"))]
+        auth: Option<Auth>,
+        /// File containing the shared authentication token.
+        #[arg(long, requires = "auth", required_if_eq("auth", "token"))]
+        token_file: Option<PathBuf>,
+    },
     /// Manage local and saved remote connections.
     Connection {
         #[command(subcommand)]
@@ -94,13 +115,20 @@ impl Command {
         Ok(match self {
             Self::Serve(_) | Self::Rpc { .. } => View::Json,
             Self::Status => View::Status,
-            Self::Scrollback { .. } => View::Scrollback,
+            Self::HistoryLimit { .. } => View::Scrollback,
             Self::List => View::List { home: home() },
             Self::New { .. } => View::Created(&["tab", "pane"]),
             Self::Terminal(command) => command.view(),
-            Self::Metadata { .. } => View::Metadata { home: home() },
+            Self::Info { .. } => View::Metadata { home: home() },
             Self::Output { .. } => View::Text,
-            Self::Stop => View::Message("Stopped the daemon".into()),
+            Self::Stop { .. } => View::Message("Stopped the daemon".into()),
+            Self::RemoteAccess {
+                state: None,
+                listen_address: None,
+                auth: None,
+                ..
+            } => View::RemoteAccess,
+            Self::RemoteAccess { .. } => View::RemoteAccessSaved,
             Self::Connection { command } => match command {
                 ConnectionCommand::List => View::Connections,
                 ConnectionCommand::Add { .. } => View::Connection("Added connection"),
@@ -109,7 +137,7 @@ impl Command {
                 }
                 ConnectionCommand::Edit { target, .. } => {
                     if gmux_client::connections::Catalog::selects_local(target)? {
-                        View::Message("Saved settings for this computer".into())
+                        View::Message("Renamed this computer".into())
                     } else {
                         View::Connection("Saved connection")
                     }
@@ -121,7 +149,7 @@ impl Command {
 
 #[derive(Subcommand)]
 enum ConnectionCommand {
-    /// List this computer, incoming connection settings, and saved remotes. No daemon is required.
+    /// List this computer and saved remotes. No daemon is required.
     List,
     /// Add a remote connection, verifying its identity and authentication.
     Add {
@@ -137,9 +165,9 @@ enum ConnectionCommand {
         #[arg(long, requires = "auth", required_if_eq("auth", "token"))]
         token_file: Option<PathBuf>,
     },
-    /// Edit a saved connection, or use local for this computer's name and incoming access.
+    /// Edit a saved connection, or use local for this computer's name.
     #[command(group(clap::ArgGroup::new("changes").required(true).multiple(true)
-        .args(["new_name", "use_hostname", "address", "auth", "listen_address", "remote_access"])))]
+        .args(["new_name", "use_hostname", "address", "auth"])))]
     Edit {
         /// Current connection name, or local for this computer.
         #[arg(value_name = "CONNECTION")]
@@ -153,14 +181,8 @@ enum ConnectionCommand {
         /// Change a remote address, preserving its daemon identity. The port defaults to 7331.
         #[arg(long)]
         address: Option<String>,
-        /// Allow incoming TCP connections locally. Disabling leaves terminals running.
-        #[arg(long, value_name = "BOOL")]
-        remote_access: Option<bool>,
-        /// Incoming listening IP address. The port defaults to 7331.
-        #[arg(long, value_parser = gmux_protocol::network::parse_listen_address)]
-        listen_address: Option<SocketAddr>,
-        /// Authentication for the remote daemon, or incoming clients when editing local.
-        #[arg(long, value_enum, required_if_eq("remote_access", "true"))]
+        /// Authentication required by the remote daemon.
+        #[arg(long, value_enum)]
         auth: Option<Auth>,
         /// File containing the shared authentication token.
         #[arg(long, requires = "auth", required_if_eq("auth", "token"))]
@@ -172,6 +194,12 @@ enum ConnectionCommand {
         #[arg(value_name = "CONNECTION")]
         target: String,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -227,6 +255,50 @@ impl Auth {
     }
 }
 
+/// Stop the daemon. Without `force`, refuse if that would interrupt a program in
+/// another pane. The calling pane is always busy, because it runs this command.
+fn stop_daemon(
+    endpoint: &ipc::Endpoint,
+    force: bool,
+    own: Option<u64>,
+) -> anyhow::Result<StopReply> {
+    if force {
+        return endpoint.stop(false, None);
+    }
+    let list = || -> anyhow::Result<Vec<ListPane>> {
+        let list: ExecutionList =
+            serde_json::from_value(endpoint.call(PublicRequest::<u64>::List)?)?;
+        let panes = list.tabs.into_iter().flat_map(|tab| tab.panes);
+        Ok(panes.filter(|pane| Some(pane.id) != own).collect())
+    };
+    let idle = if own.is_some() {
+        let panes = list()?.iter().map(|pane| pane.id).collect();
+        !endpoint
+            .execute(&ExecutionRequest::Busy { panes }, None)?
+            .into_busy()?
+    } else {
+        true
+    };
+    if idle {
+        // The daemon checks again as it stops, unless it would count this pane.
+        let reply = endpoint.stop(own.is_none(), None)?;
+        if reply.ok {
+            return Ok(reply);
+        }
+    }
+    let busy: Vec<_> = list()?
+        .iter()
+        .filter(|pane| pane.busy)
+        .map(|pane| pane.id.to_string())
+        .collect();
+    let panes = match busy.as_slice() {
+        [] => "A pane is".into(),
+        [pane] => format!("Pane {pane} is"),
+        panes => format!("Panes {} are", panes.join(", ")),
+    };
+    anyhow::bail!("{panes} busy. Use --force to stop the daemon anyway")
+}
+
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -274,11 +346,19 @@ fn run() -> anyhow::Result<()> {
         connection => connection,
     };
     let remote = connection.is_some();
-    if remote && matches!(cli.command, Command::Connection { .. }) {
-        anyhow::bail!("Connection configuration belongs to this client; omit --connection");
+    if remote
+        && matches!(
+            cli.command,
+            Command::Connection { .. } | Command::RemoteAccess { .. }
+        )
+    {
+        anyhow::bail!("This command configures this computer; omit --connection");
     }
     let rpc = matches!(cli.command, Command::Rpc { .. });
-    let stop = matches!(&cli.command, Command::Stop);
+    let stop = match cli.command {
+        Command::Stop { force } => Some(force),
+        _ => None,
+    };
     anyhow::ensure!(
         cli.json || !matches!(cli.command, Command::Output { html: true, .. }),
         "--html requires --json"
@@ -290,7 +370,7 @@ fn run() -> anyhow::Result<()> {
     };
     let request = match cli.command {
         Command::Serve(_) => unreachable!(),
-        Command::Scrollback {
+        Command::HistoryLimit {
             max_bytes,
             max_lines,
         } => serde_json::to_value(
@@ -305,7 +385,7 @@ fn run() -> anyhow::Result<()> {
             serde_json::to_value(LayoutCommand::<u64, u64>::New { name, directory })?
         }
         Command::Terminal(command) => command.request()?,
-        Command::Metadata { pane } => serde_json::to_value(PaneRequest::Metadata { pane })?,
+        Command::Info { pane } => serde_json::to_value(PaneRequest::Metadata { pane })?,
         Command::Output {
             pane,
             column,
@@ -323,7 +403,27 @@ fn run() -> anyhow::Result<()> {
                 OutputFormat::Text
             },
         })?,
-        Command::Stop => serde_json::to_value(PublicRequest::<u64>::Stop)?,
+        Command::Stop { .. } => serde_json::to_value(PublicRequest::<u64>::Stop)?,
+        Command::RemoteAccess {
+            state,
+            listen_address,
+            auth,
+            token_file,
+        } => {
+            let changes = gmux_protocol::network::RemoteAccessChanges {
+                enabled: state.map(|state| state == Switch::On),
+                listen_address,
+                authentication: auth
+                    .map(|auth| auth.authentication(token_file))
+                    .transpose()?,
+                expected: None,
+            };
+            if changes.is_empty() {
+                json!({"method":"remote-access-get"})
+            } else {
+                json!({"method":"remote-access-set","remote_access":changes})
+            }
+        }
         Command::Rpc { request } => gmux_protocol::json::parse(request.as_bytes())?,
         Command::Connection { command } => match command {
             ConnectionCommand::List => json!({"method":"connection-list"}),
@@ -344,8 +444,6 @@ fn run() -> anyhow::Result<()> {
                 new_name,
                 use_hostname,
                 address,
-                remote_access,
-                listen_address,
                 auth,
                 token_file,
             } => {
@@ -356,24 +454,11 @@ fn run() -> anyhow::Result<()> {
                 let mut request = json!({"method":"connection-edit","connection":target});
                 if local {
                     anyhow::ensure!(
-                        address.is_none(),
-                        "Use --listen-address for the local daemon's incoming address"
+                        address.is_none() && authentication.is_none(),
+                        "Use gmux remote-access to change how this computer accepts connections"
                     );
                     request["connection"] = json!("local");
-                    let changes = gmux_protocol::network::RemoteAccessChanges {
-                        enabled: remote_access,
-                        listen_address,
-                        authentication,
-                        expected: None,
-                    };
-                    if !changes.is_empty() {
-                        request["remote_access"] = serde_json::to_value(changes)?;
-                    }
                 } else {
-                    anyhow::ensure!(
-                        remote_access.is_none() && listen_address.is_none(),
-                        "--remote-access and --listen-address apply only to the local connection"
-                    );
                     request["address"] = json!(address);
                     request["authentication"] = serde_json::to_value(authentication)?;
                 }
@@ -396,10 +481,11 @@ fn run() -> anyhow::Result<()> {
         // Check here too: the daemon may be an older one that ignores these fields.
         gmux_protocol::control::reject_destination(&request)?;
     }
-    if remote && !rpc && pane_method(method) {
+    if remote && !rpc && inherits_target(method) {
         anyhow::ensure!(
             source == Some(ValueSource::CommandLine),
-            "Remote pane commands require an explicit --pane"
+            "Remote commands require an explicit --{}",
+            if pane_method(method) { "pane" } else { "tab" }
         );
     }
     let endpoint = || {
@@ -407,8 +493,13 @@ fn run() -> anyhow::Result<()> {
             ipc::Endpoint::remote(name, None)
         })
     };
-    let response = if stop {
-        serde_json::to_value(endpoint().stop(None)?)?
+    let response = if let Some(force) = stop {
+        // A pane ID inherited from this shell belongs to the local daemon.
+        let own = std::env::var("GMUX_PANE")
+            .ok()
+            .and_then(|pane| pane.parse().ok())
+            .filter(|_| !remote);
+        serde_json::to_value(stop_daemon(&endpoint(), force, own)?)?
     } else if LayoutCommand::<u64, u64>::supports(method) {
         let mut command = serde_json::from_value(request)?;
         // The daemon has its own working directory, so resolve local paths here.

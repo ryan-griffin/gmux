@@ -7,15 +7,35 @@ use gmux_protocol::control::{PaneRequest, pane_method};
 use serde_json::Value;
 type TabCommand = gmux_protocol::control::TabCommand;
 
-/// Only selectors that can be inherited from a shell need a source check.
+/// Parse arguments, and report where the selected pane or tab came from. A tab given
+/// as an option replaces a pane inherited from the shell.
 pub fn parse<T: clap::Parser>() -> anyhow::Result<(T, Option<ValueSource>)> {
-    let mut matches = T::command().get_matches();
-    let source = matches.subcommand().and_then(|(name, args)| match name {
-        "move" => args.value_source("tab"),
-        name if pane_method(name) => args.value_source("pane"),
-        _ => None,
+    let mut command = T::command();
+    let mut matches = command.get_matches_mut();
+    let source = matches.subcommand().and_then(|(_, args)| {
+        let source = |id| {
+            args.try_contains_id(id)
+                .is_ok_and(|given| given)
+                .then(|| args.value_source(id))
+                .flatten()
+        };
+        match (source("pane"), source("tab")) {
+            (Some(ValueSource::CommandLine), Some(ValueSource::CommandLine)) => command
+                .error(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "--pane and --tab cannot be used together",
+                )
+                .exit(),
+            (_, Some(ValueSource::CommandLine)) => Some(ValueSource::CommandLine),
+            (pane, tab) => pane.or(tab),
+        }
     });
     Ok((T::from_arg_matches_mut(&mut matches)?, source))
+}
+
+/// Whether an omitted target could be inherited from the calling shell.
+pub fn inherits_target(method: &str) -> bool {
+    pane_method(method) || matches!(method, "move" | "rename" | "reset-name")
 }
 
 #[derive(clap::Subcommand)]
@@ -23,8 +43,9 @@ pub enum TerminalCommand {
     /// Split a pane. Defaults to the calling shell's pane when available.
     Split {
         /// Pane ID; defaults to GMUX_PANE, then the active pane in GTK or the only local pane.
-        #[arg(long, env = "GMUX_PANE")]
+        #[arg(short, long, env = "GMUX_PANE")]
         pane: Option<u64>,
+        /// Put the new pane below instead of to the right.
         #[arg(long)]
         down: bool,
     },
@@ -32,15 +53,16 @@ pub enum TerminalCommand {
     Send {
         text: String,
         /// Pane ID; defaults to GMUX_PANE, then the active pane in GTK or the only local pane.
-        #[arg(long, env = "GMUX_PANE")]
+        #[arg(short, long, env = "GMUX_PANE")]
         pane: Option<u64>,
+        /// Press Enter after the text.
         #[arg(long)]
         enter: bool,
     },
     /// Read the visible screen or a range of retained rows.
     Read {
         /// Pane ID; defaults to GMUX_PANE, then the active pane in GTK or the only local pane.
-        #[arg(long, env = "GMUX_PANE")]
+        #[arg(short, long, env = "GMUX_PANE")]
         pane: Option<u64>,
         /// Include ANSI colors and text attributes.
         #[arg(long)]
@@ -54,7 +76,7 @@ pub enum TerminalCommand {
     },
     /// List OSC 8 targets and where they start in the terminal viewport. Add --json for cell ranges.
     Links {
-        #[arg(long, env = "GMUX_PANE")]
+        #[arg(short, long, env = "GMUX_PANE")]
         pane: Option<u64>,
     },
     /// Deliver a notification to clients viewing a pane.
@@ -63,33 +85,28 @@ pub enum TerminalCommand {
         title: String,
         message: String,
         /// Pane ID; defaults to GMUX_PANE, then the active pane in GTK or the only local pane.
-        #[arg(long, env = "GMUX_PANE")]
+        #[arg(short, long, env = "GMUX_PANE")]
         pane: Option<u64>,
     },
-    /// Close a pane and terminate its process.
+    /// Close a pane, or a tab and all of its panes, and terminate their processes.
     Close {
         /// Pane ID; defaults to GMUX_PANE, then the active pane in GTK or the only local pane.
-        #[arg(long, env = "GMUX_PANE")]
+        #[arg(short, long, env = "GMUX_PANE")]
         pane: Option<u64>,
+        /// Close this whole tab instead.
+        #[arg(short, long)]
+        tab: Option<u64>,
     },
-    /// Close a tab and all of its terminal processes.
-    CloseTab {
-        /// Tab ID on the selected connection.
-        #[arg(long)]
-        tab: u64,
-    },
-    /// Set a tab's shared name.
+    /// Set a tab's shared name, or restore its automatic one.
     Rename {
-        /// Tab ID on the selected connection.
-        #[arg(long)]
+        #[arg(required_unless_present = "reset", conflicts_with = "reset")]
+        name: Option<String>,
+        /// Tab ID; defaults to GMUX_TAB.
+        #[arg(short, long, env = "GMUX_TAB")]
         tab: u64,
-        name: String,
-    },
-    /// Restore the tab's automatic name.
-    ResetName {
-        /// Tab ID on the selected connection.
+        /// Restore the automatic name.
         #[arg(long)]
-        tab: u64,
+        reset: bool,
     },
 }
 
@@ -99,28 +116,31 @@ impl TerminalCommand {
             Self::Read { .. } => View::Text,
             Self::Links { .. } => View::Links,
             Self::Split { .. } => View::Created(&["pane"]),
-            Self::Send { .. }
-            | Self::Notify { .. }
-            | Self::Close { .. }
-            | Self::CloseTab { .. }
-            | Self::Rename { .. }
-            | Self::ResetName { .. } => View::Quiet,
+            Self::Send { .. } | Self::Notify { .. } | Self::Close { .. } | Self::Rename { .. } => {
+                View::Quiet
+            }
         }
     }
     #[inline]
     pub fn request(self) -> anyhow::Result<Value> {
         Ok(match self {
             Self::Split { pane, down } => serde_json::to_value(TabCommand::Split { pane, down })?,
-            Self::Close { pane } => serde_json::to_value(TabCommand::Close {
-                pane,
-                if_idle: false,
-            })?,
-            Self::CloseTab { tab } => serde_json::to_value(TabCommand::CloseTab {
+            Self::Close { tab: Some(tab), .. } => serde_json::to_value(TabCommand::CloseTab {
                 tab,
                 if_idle: false,
             })?,
-            Self::Rename { tab, name } => serde_json::to_value(TabCommand::Rename { tab, name })?,
-            Self::ResetName { tab } => serde_json::to_value(TabCommand::ResetName { tab })?,
+            Self::Close { pane, tab: None } => serde_json::to_value(TabCommand::Close {
+                pane,
+                if_idle: false,
+            })?,
+            Self::Rename {
+                tab,
+                name: Some(name),
+                ..
+            } => serde_json::to_value(TabCommand::Rename { tab, name })?,
+            Self::Rename {
+                tab, name: None, ..
+            } => serde_json::to_value(TabCommand::ResetName { tab })?,
             Self::Send { text, pane, enter } => serde_json::to_value(PaneRequest::Send {
                 pane,
                 text,

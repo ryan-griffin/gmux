@@ -198,6 +198,10 @@ warnings in the reply. Text output removes or escapes control and invisible
 characters in titles, paths, and other metadata. The text layout can change, so
 scripts should use `--json`.
 
+Some subcommands have shorter names than the methods they call: `info` is
+`metadata`, `output` is `command-output`, `history-limit` is `scrollback`,
+`close --tab` is `close-tab`, and `rename --reset` is `reset-name`.
+
 A request runs on the daemon that receives it, so execution requests reject
 `connection` and `window` fields. Select a saved connection with
 `gmux --connection NAME rpc`. Only `connection-edit`, `connection-remove`, and
@@ -249,7 +253,7 @@ zero-based and inclusive from the oldest retained row through the active screen.
 An omitted start or end means the first or last retained row respectively.
 Invalid ranges fail. Row numbers can change as history is pruned or reflowed.
 Reading preserves physical line breaks without moving the viewport.
-`command-output --ansi` joins soft wraps like ordinary command output.
+`gmux output --ansi` joins soft wraps like ordinary command output.
 
 ANSI exports contain UTF-8 text, line feeds, and SGR styling with a final reset.
 Links retain their labels only. Cursor movement, clipboard commands, and other

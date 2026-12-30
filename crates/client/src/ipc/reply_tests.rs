@@ -177,7 +177,7 @@ fn sync_async_and_queued_execution_preserve_payloads_and_errors_on_both_transpor
         assert_eq!(id, ids[2]);
         assert!(reply.is_err());
         let reply = if tcp {
-            endpoint.stop(None)
+            endpoint.stop(false, None)
         } else {
             endpoint
                 .execute(&ExecutionRequest::Stop { if_idle: false }, None)

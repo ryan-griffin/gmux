@@ -270,6 +270,7 @@ impl Drop for StartedChild {
 
 pub(crate) async fn stop(
     endpoint: &Endpoint,
+    if_idle: bool,
     context: &RequestContext,
 ) -> anyhow::Result<gmux_protocol::control::StopReply> {
     let hello = endpoint
@@ -278,7 +279,7 @@ pub(crate) async fn stop(
             context,
         )
         .await?;
-    stop_after_hello(endpoint, hello, false, context).await
+    stop_after_hello(endpoint, hello, if_idle, context).await
 }
 
 /// An absent local daemon is already stopped. Never retry after sending Hello.

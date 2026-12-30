@@ -65,28 +65,29 @@ with (artifacts / "remote-smoke.log").open("w") as log, \
         assert command(client, "connection", "list")["local"]["name"] == "desktop"
         assert "cannot be removed" in command(client, "connection", "remove", "desktop", check=False)
         assert "cannot be removed" in command(client, "connection", "remove", "local", check=False)
-        assert "--listen-address" in command(client, "connection", "edit", "local", "--address", "127.0.0.1:1", check=False)
+        for flags in (("--address", "127.0.0.1:1"), ("--auth", "none")):
+            assert "gmux remote-access" in command(client, "connection", "edit", "local", *flags, check=False)
         assert "required" in command(client, "connection", "edit", "local", check=False)
         command(client, "connection", "edit", "desktop", "--use-hostname")
         assert command(client, "connection", "list")["local"]["name"] == hostname
         no_local_daemon(client)
 
         assert command(settings, "connection", "list")["running"] is False
-        assert "required" in command(settings, "connection", "edit", "local", "--remote-access", "true", check=False)
-        command(settings, "connection", "edit", "local", "--listen-address", "127.0.0.1")
+        assert "required" in command(settings, "remote-access", "on", check=False)
+        command(settings, "remote-access", "--listen-address", "127.0.0.1")
         assert command(settings, "connection", "list")["remote_access"]["listen_address"] == "127.0.0.1:7331"
         command(settings, "rpc", json.dumps(dict(method="remote-access-set", remote_access=dict(
             enabled=False, listen_address="::1", authentication=dict(mode="none")))))
         assert command(settings, "connection", "list")["remote_access"]["listen_address"] == "[::1]:7331"
-        command(settings, "connection", "edit", "local", "--listen-address", "127.0.0.1:0")
+        command(settings, "remote-access", "--listen-address", "127.0.0.1:0")
         assert command(settings, "connection", "list")["remote_access"]["enabled"] is False
         # Incoming settings do not depend on the outgoing connection catalog.
         (settings.config / "connections.json").write_text("broken client settings")
-        command(settings, "connection", "edit", "local", "--remote-access", "true", "--listen-address", "127.0.0.1:0", "--auth", "token", "--token-file", token_file)
+        command(settings, "remote-access", "on", "--listen-address", "127.0.0.1:0", "--auth", "token", "--token-file", token_file)
         status = command(settings, "rpc", json.dumps({"method":"remote-access-get"}))
         assert status["remote_access"]["enabled"] and status["running"] is False
         assert status["bound_address"] is None
-        command(settings, "connection", "edit", "local", "--remote-access", "false")
+        command(settings, "remote-access", "off")
         status = command(settings, "rpc", json.dumps({"method":"remote-access-get"}))
         assert status["remote_access"]["enabled"] is False
         assert status["remote_access"]["listen_address"] == "127.0.0.1:0"
@@ -97,12 +98,12 @@ with (artifacts / "remote-smoke.log").open("w") as log, \
         assert not (settings.config / "execution.json").exists()
 
     with scenario("serving uses saved incoming settings with explicit authentication"):
-        command(server, "connection", "edit", "local", "--remote-access", "true", "--listen-address", "127.0.0.1:0",
+        command(server, "remote-access", "on", "--listen-address", "127.0.0.1:0",
                 "--auth", "token", "--token-file", token_file)
         process = server.start(binary, "serve", stdout=log, stderr=log)
         address = wait_for(lambda: server.rpc("status")["bound_address"])
         identity = server.rpc("_hello")["daemon"]
-        command(other, "connection", "edit", "local", "--remote-access", "true", "--listen-address", "127.0.0.1:0", "--auth", "none")
+        command(other, "remote-access", "on", "--listen-address", "127.0.0.1:0", "--auth", "none")
         other_process = other.start(binary, "serve", stdout=log, stderr=log)
         other_address = wait_for(lambda: other.rpc("status")["bound_address"])
         other_identity = other.rpc("_hello")["daemon"]
@@ -113,15 +114,16 @@ with (artifacts / "remote-smoke.log").open("w") as log, \
         with socket.socket() as occupied:
             occupied.bind(("127.0.0.1", 0))
             occupied.listen()
-            error = command(server, "connection", "edit", "local", "--name", "must-not-save",
-                            "--listen-address", f"127.0.0.1:{occupied.getsockname()[1]}", check=False)
+            address_in_use = f"127.0.0.1:{occupied.getsockname()[1]}"
+            error = server.rpc("connection-edit", connection="local", name="must-not-save",
+                               remote_access=dict(listen_address=address_in_use), check=False)["error"]
             assert "Address already in use" in error
         after = command(server, "connection", "list")
         assert after["local"]["name"] == before["local"]["name"]
         assert after["remote_access"] == before["remote_access"]
         assert not catalog_path.exists()
-        assert "Connection name" in command(server, "connection", "edit", "local", "--name", "bad name",
-                                             "--remote-access", "false", check=False)
+        assert "Connection name" in server.rpc("connection-edit", connection="local", name="bad name",
+                                               remote_access=dict(enabled=False), check=False)["error"]
         assert command(server, "connection", "list")["remote_access"] == before["remote_access"]
 
     with scenario("remote daemons expose only authenticated execution"):
@@ -159,8 +161,11 @@ with (artifacts / "remote-smoke.log").open("w") as log, \
         assert command(client, "--connection", "server", "status")["daemon"] == identity
         assert command(client, "status", "--connection", "server")["daemon"] == identity
         assert "Only the local" in command(client, "connection", "edit", "server", "--use-hostname", check=False)
-        for flags in (("--remote-access", "false"), ("--listen-address", "127.0.0.1:1")):
-            assert "only to the local" in command(client, "connection", "edit", "server", *flags, check=False)
+        assert "omit --connection" in command(client, "--connection", "server", "remote-access", "off", check=False)
+        # The calling shell's tab ID is local, so it cannot select a remote tab.
+        inherited = subprocess.run([str(binary), "--connection", "server", "rename", "Wrong"], capture_output=True,
+                                   env=dict(client.env, GMUX_TAB=str(own["tab"])), text=True, timeout=15)
+        assert inherited.returncode and "explicit --tab" in inherited.stderr, inherited
         command(client, "--connection", "server", "send", "printf '%s%s\\n' DIRECT_CLIENT_ OK", "--pane", pane, "--enter")
         wait_for(lambda: "DIRECT_CLIENT_OK" in command(client, "--connection", "server", "read", "--pane", pane)["text"].splitlines())
         assert "explicit --pane" in command(client, "--connection", "server", "read", check=False)
@@ -437,13 +442,13 @@ Path(output).write_bytes(data)
         command(client, "connection", "add", address, "--name", "server", "--auth", "token", "--token-file", token_file)
         stream = Client(client, pane, connection="server")
         stream.until(lambda header: header.get("frame") is not None)
-        command(server, "connection", "edit", "local", "--remote-access", "false")
+        command(server, "remote-access", "off")
         wait_for(lambda: server.rpc("status")["remote_clients"] == 0)
         assert server.rpc("status")["bound_address"] is None
         assert json.loads((server.config / "remote-access.json").read_text())["enabled"] is False
         assert not (server.config / "connections.json").exists()
         stream.close()
-        command(server, "connection", "edit", "local", "--remote-access", "true", "--listen-address", "127.0.0.1:0", "--auth", "token", "--token-file", token_file)
+        command(server, "remote-access", "on", "--listen-address", "127.0.0.1:0", "--auth", "token", "--token-file", token_file)
         next_address = server.rpc("status")["bound_address"]
         command(client, "connection", "edit", "server", "--address", next_address)
         assert command(client, "--connection", "server", "list")["tabs"][0]["id"] == own["tab"]
