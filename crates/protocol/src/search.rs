@@ -11,6 +11,9 @@ pub struct FindState {
     /// The scan stopped without a complete result. No partial index is exposed.
     pub resource_limited: bool,
     pub highlights: Vec<(usize, usize, u8)>,
+    /// The serial of the latest Find command this state includes.
+    #[serde(default)]
+    pub serial: u64,
 }
 
 /// Scalar status retained by frontends without duplicating viewport highlights.

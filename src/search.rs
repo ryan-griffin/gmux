@@ -389,6 +389,7 @@ impl HistorySearch {
             pending: self.pending || self.dirty,
             resource_limited: self.resource_limited,
             highlights: self.highlights(base, cells),
+            serial: 0,
         }
     }
 }

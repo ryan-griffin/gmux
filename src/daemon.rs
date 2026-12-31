@@ -574,6 +574,7 @@ mod tests {
                     highlights: (0..gmux_protocol::viewport::MAX_CELLS)
                         .map(|i| (i, i + 1, 1))
                         .collect(),
+                    serial: 0,
                 }),
                 ..PaneHeader::default()
             },

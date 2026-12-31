@@ -64,6 +64,7 @@ pub(super) struct Viewport {
     scroll_cadence: Duration,
     pending_scroll: ValueCell<Option<u64>>,
     find: gmux_protocol::search::FindState,
+    find_serial: ValueCell<u64>,
     selection: Option<Selection>,
     selection_serial: ValueCell<u64>,
     selection_requested: ValueCell<bool>,
@@ -119,6 +120,7 @@ impl Viewport {
             scroll_cadence: cadence,
             pending_scroll: ValueCell::new(None),
             find: gmux_protocol::search::FindState::default(),
+            find_serial: ValueCell::new(0),
             selection: None,
             selection_serial: ValueCell::new(0),
             selection_requested: ValueCell::new(false),
@@ -586,6 +588,18 @@ impl Viewport {
     }
     pub fn set_focused(&self, active: bool) {
         self.cache.set_focused(active);
+    }
+    /// Stop showing matches for earlier queries, and return the new query's serial.
+    pub fn start_find(&self) -> u64 {
+        self.find_serial.set(self.find_serial.get() + 1);
+        self.find_serial.get()
+    }
+    pub fn find_highlights(&self) -> &[(usize, usize, u8)] {
+        if self.find.serial == self.find_serial.get() {
+            &self.find.highlights
+        } else {
+            &[]
+        }
     }
     pub fn find_state(&self) -> &gmux_protocol::search::FindState {
         &self.find
