@@ -191,14 +191,14 @@ GTK's separate client API uses `session` for its assembled window view.
 The `rpc` subcommand in both binaries always prints the complete JSON reply. Other
 subcommands print readable text, whether or not output goes to a terminal, and
 print the reply as JSON with `--json`. On a terminal, wide tables shorten long
-text to fit. `read` and `command-output` print terminal text directly. Commands
+text to fit. `read` and `output` print terminal text directly. Commands
 that change something print the IDs they create, a short confirmation, or
 nothing. Warnings and errors go to standard error, except that `--json` keeps
 warnings in the reply. Text output removes or escapes control and invisible
 characters in titles, paths, and other metadata. The text layout can change, so
 scripts should use `--json`.
 
-Some subcommands have shorter names than the methods they call: `info` is
+Some subcommands are named differently from the methods they call: `info` is
 `metadata`, `output` is `command-output`, `history-limit` is `scrollback`,
 `close --tab` is `close-tab`, and `rename --reset` is `reset-name`.
 
