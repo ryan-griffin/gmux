@@ -94,6 +94,9 @@ pub struct Terminal {
     progress: crate::progress::PaneProgress,
     on_input: Rc<dyn Fn()>,
     hold: Rc<dyn HoldInput>,
+    /// Whether this terminal's input method receives keys. What it commits later still belongs
+    /// to the line here, whatever an action does with keys.
+    im_used: ValueCell<bool>,
     /// The key that the input method is handling.
     pending_key: ValueCell<Option<(gdk::Key, KeyLayout, u16, KeyAction)>>,
     on_error: ErrorHandler,
@@ -333,6 +336,7 @@ impl Terminal {
             progress,
             on_input,
             hold,
+            im_used: Default::default(),
             pending_key: Default::default(),
             on_error,
             size_label,
@@ -639,8 +643,9 @@ impl Terminal {
     fn composes(&self) -> bool {
         !self.im.preedit_string().0.is_empty()
     }
-    /// Compose here again, or not, without the focus moving.
+    /// Compose here from now on, or not.
     pub fn use_input_method(&self, used: bool) {
+        self.im_used.set(used);
         if used {
             self.im.focus_in();
         } else {
@@ -652,7 +657,7 @@ impl Terminal {
         if self.hold.focus_moves(self.composes()) || closes {
             self.im.reset();
         }
-        self.im.focus_out();
+        self.use_input_method(false);
     }
     /// Send a key that was held until this terminal was ready for it.
     pub fn send_key(&self, key: &HeldKey) {
