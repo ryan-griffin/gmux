@@ -72,7 +72,9 @@ A program that captures mouse input can also ask for it while Shift is held, wit
 XTSHIFTESCAPE (`CSI > 1 s`). Shift+click, drag, right-click, and scroll then go to
 the program, including Ctrl+Shift+drag. The Menu key, Shift+F10, Ctrl+Shift+A, and
 Ctrl+click on a link keep working in Gmux. Shift returns to Gmux when the program
-turns this off, stops capturing the mouse, or exits, or when the terminal is reset.
+turns this off or stops capturing the mouse, when the terminal is reset, or when the
+pane's process exits. A program that crashes can leave both on at the shell prompt;
+run `reset` to clear them.
 
 Ctrl+Shift+A selects the active screen’s text, including retained history.
 On the alternate screen, the primary screen’s history stays separate.
@@ -101,8 +103,8 @@ opens it with the platform URI launcher. Other modifiers keep terminal input and
 selection behavior. Copy Link Address appears in the context menu for a link;
 the Menu key or Shift+F10 targets the displayed terminal cursor. Shift+secondary-click
 still opens Terminal Actions when a program captures mouse input, unless it also
-captures Shift. A menu keeps
-the address captured when it opened, even if output changes underneath it.
+captures Shift. A menu keeps the address captured when it opened, even if output
+changes underneath it.
 
 Link actions follow the last painted viewport, including its scroll position,
 wide glyphs, wraps and synchronized-output holds. Each window has its own view.
