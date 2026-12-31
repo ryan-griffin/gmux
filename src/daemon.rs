@@ -279,7 +279,10 @@ impl Daemon {
                     }
                 });
                 let mut session = TerminalSession::spawn(
-                    id,
+                    PaneRef {
+                        daemon: daemon.id,
+                        id,
+                    },
                     tab.id,
                     directory,
                     CursorStyle::default(),

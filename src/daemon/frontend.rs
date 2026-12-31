@@ -2471,7 +2471,10 @@ mod tests {
 
     pub(super) fn session(id: u64) -> TerminalSession {
         TerminalSession::spawn(
-            id,
+            PaneRef {
+                daemon: DaemonId::from_bytes([1; 16]),
+                id,
+            },
             id,
             PathBuf::from("/tmp"),
             CursorStyle::default(),

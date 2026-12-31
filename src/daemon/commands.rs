@@ -478,7 +478,10 @@ impl Daemon {
         creation: Creation,
     ) -> anyhow::Result<ControlStep> {
         let session = TerminalSession::launch(
-            pane,
+            PaneRef {
+                daemon: self.id,
+                id: pane,
+            },
             tab,
             directory,
             CursorStyle::default(),

@@ -44,7 +44,10 @@ fn frontend_pane_workload() {
     let mut daemon = Daemon::empty_for_test();
     for id in 1..=panes {
         let mut session = TerminalSession::spawn(
-            id,
+            PaneRef {
+                daemon: daemon.id,
+                id,
+            },
             id,
             PathBuf::from("/tmp"),
             Default::default(),

@@ -91,7 +91,8 @@ pins its persistent daemon identity. Address and credential edits must reach the
 same identity. Renaming or removing a destination works while it is offline.
 Removing it leaves its execution running. To stop that daemon and its processes,
 use `gmux --connection server stop`. `stop` fails if any pane is busy, except the
-local pane it runs in. Add `--force` to interrupt running programs.
+pane it runs in, which it recognizes from `GMUX_PANE` and `GMUX_DAEMON`. Add
+`--force` to interrupt running programs.
 
 Use `gmux connection edit NAME --name NEW_NAME` to rename a connection. The same
 command accepts `--address`, `--auth`, and `--token-file` for remote settings.

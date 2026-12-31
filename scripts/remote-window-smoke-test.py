@@ -88,6 +88,7 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
     second = other.rpc("new", name="Other")
     command(receiver, "connection", "add", server.rpc("status")["bound_address"], "--name", "server", "--auth", "none")
     command(receiver, "connection", "add", other.rpc("status")["bound_address"], "--name", "other", "--auth", "none")
+    assert "running GTK app" in command(receiver, "workspace", "list", check=False)
     # Tab management also works directly when no GUI is open.
     command(receiver, "rename", "--tab", original["tab"], "Before GUI", "--connection", "server")
     assert server.rpc("list")["tabs"][0]["name"] == "Before GUI"
@@ -235,6 +236,8 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
     assert definition["directories"] == {original["daemon"]: "~/build", second["daemon"]: directory_value(other_path)}
     temporary = command(receiver, "workspace", "add", "--name", "Temporary")["workspace"]
     receiver.rpc("move", connection="other", tab=second["tab"], workspace=temporary)
+    listed = {item["id"]: item["name"] for item in command(receiver, "workspace", "list")["workspaces"]}
+    assert listed == {workspace: "Build", temporary: "Temporary"}, listed
     command(receiver, "workspace", "remove", temporary)
     assert next(tab for tab in receiver.rpc("list")["tabs"] if tab["connection"] == "other")["workspace"] is None
     assert other.rpc("list")["tabs"][0]["id"] == second["tab"]

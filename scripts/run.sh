@@ -17,7 +17,7 @@ fi
 
 # Give this checkout its own daemon, saved state, and application, even when the
 # calling shell runs inside a pane of the installed app.
-unset GMUX_TAB GMUX_PANE GMUX_RESOURCES_DIR
+unset GMUX_TAB GMUX_PANE GMUX_DAEMON GMUX_RESOURCES_DIR
 # Resolve symlinks so every path to this checkout reaches the same instance.
 gmux_id=$(pwd -P | sha256sum | cut -c1-12)
 # Socket paths have a short length limit, so keep them out of the checkout.
@@ -44,7 +44,7 @@ if [[ ! -e $gmux_settings ]]; then
     printf '{"local_daemon_enabled": true}\n' > "$gmux_settings"
 fi
 printf 'Isolated Gmux. To control it from another shell:\n'
-printf '  unset GMUX_TAB GMUX_PANE\n'
+printf '  unset GMUX_TAB GMUX_PANE GMUX_DAEMON\n'
 printf '  export GMUX_APP_ID=%q GMUX_SOCKET=%q XDG_CONFIG_HOME=%q\n' \
     "$GMUX_APP_ID" "$GMUX_SOCKET" "$XDG_CONFIG_HOME"
 printf '  %q --help\n' "${gmux_binaries[@]}"
