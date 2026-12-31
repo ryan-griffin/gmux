@@ -9,6 +9,7 @@ use crate::{
     title::{ForegroundProcess, PaneTitle},
 };
 use anyhow::Context as _;
+use gmux_protocol::model::PaneRef;
 use gmux_protocol::{
     model::CursorStyle,
     session::SessionUpdate,
@@ -208,14 +209,15 @@ impl LaunchingSession {
     }
 }
 
-fn login_shell(pane: u64, tab: u64) -> Command {
+fn login_shell(pane: PaneRef, tab: u64) -> Command {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
     let mut command = Command::new(&shell);
     command.env("SHELL", &shell);
     crate::shell::configure(&mut command, Path::new(&shell));
     command.arg("-l");
     command.env("GMUX_TAB", tab.to_string());
-    command.env("GMUX_PANE", pane.to_string());
+    command.env("GMUX_PANE", pane.id.to_string());
+    command.env("GMUX_DAEMON", pane.daemon.to_string());
     command
 }
 
@@ -414,7 +416,7 @@ impl TerminalSession {
     }
     /// Start a login shell, waiting until it executes.
     pub(crate) fn spawn(
-        id: u64,
+        pane: PaneRef,
         tab: u64,
         directory: PathBuf,
         cursor_style: CursorStyle,
@@ -423,11 +425,11 @@ impl TerminalSession {
         limits: gmux_protocol::retention::ScrollbackLimits,
     ) -> anyhow::Result<Self> {
         Self::spawn_command(
-            id,
+            pane.id,
             directory,
             cursor_style,
             theme,
-            login_shell(id, tab),
+            login_shell(pane, tab),
             checkpoint,
             limits,
         )
@@ -457,7 +459,7 @@ impl TerminalSession {
 
     /// Start a login shell without waiting for it. `wake` signals completion.
     pub(crate) fn launch(
-        id: u64,
+        pane: PaneRef,
         tab: u64,
         directory: PathBuf,
         cursor_style: CursorStyle,
@@ -466,11 +468,11 @@ impl TerminalSession {
         wake: gmux_platform::unix::ipc::Wake,
     ) -> anyhow::Result<LaunchingSession> {
         let (session, launch) = Self::prepare(
-            id,
+            pane.id,
             directory,
             cursor_style,
             theme,
-            login_shell(id, tab),
+            login_shell(pane, tab),
             None,
             limits,
         )?;

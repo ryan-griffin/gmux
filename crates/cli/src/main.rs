@@ -257,27 +257,32 @@ impl Auth {
 
 /// Stop the daemon. Without `force`, refuse if that would interrupt a program in
 /// another pane. The calling pane is always busy, because it runs this command.
-fn stop_daemon(
-    endpoint: &ipc::Endpoint,
-    force: bool,
-    own: Option<u64>,
-) -> anyhow::Result<StopReply> {
+fn stop_daemon(endpoint: &ipc::Endpoint, force: bool) -> anyhow::Result<StopReply> {
     if force {
         return endpoint.stop(false, None);
     }
-    let list = || -> anyhow::Result<Vec<ListPane>> {
-        let list: ExecutionList =
-            serde_json::from_value(endpoint.call(PublicRequest::<u64>::List)?)?;
-        let panes = list.tabs.into_iter().flat_map(|tab| tab.panes);
+    let list = || -> anyhow::Result<ExecutionList> {
+        Ok(serde_json::from_value(
+            endpoint.call(PublicRequest::<u64>::List)?,
+        )?)
+    };
+    // Pane IDs repeat across daemons, so an inherited one counts only on its own.
+    let mut own = std::env::var("GMUX_PANE")
+        .ok()
+        .and_then(|pane| pane.parse::<u64>().ok());
+    if own.is_some() {
+        let daemon = list()?.daemon.to_string();
+        own = own.filter(|_| std::env::var("GMUX_DAEMON").is_ok_and(|id| id == daemon));
+    }
+    let others = || -> anyhow::Result<Vec<ListPane>> {
+        let panes = list()?.tabs.into_iter().flat_map(|tab| tab.panes);
         Ok(panes.filter(|pane| Some(pane.id) != own).collect())
     };
-    let idle = if own.is_some() {
-        let panes = list()?.iter().map(|pane| pane.id).collect();
+    let idle = own.is_none() || {
+        let panes = others()?.iter().map(|pane| pane.id).collect();
         !endpoint
             .execute(&ExecutionRequest::Busy { panes }, None)?
             .into_busy()?
-    } else {
-        true
     };
     if idle {
         // The daemon checks again as it stops, unless it would count this pane.
@@ -286,7 +291,7 @@ fn stop_daemon(
             return Ok(reply);
         }
     }
-    let busy: Vec<_> = list()?
+    let busy: Vec<_> = others()?
         .iter()
         .filter(|pane| pane.busy)
         .map(|pane| pane.id.to_string())
@@ -494,12 +499,7 @@ fn run() -> anyhow::Result<()> {
         })
     };
     let response = if let Some(force) = stop {
-        // A pane ID inherited from this shell belongs to the local daemon.
-        let own = std::env::var("GMUX_PANE")
-            .ok()
-            .and_then(|pane| pane.parse().ok())
-            .filter(|_| !remote);
-        serde_json::to_value(stop_daemon(&endpoint(), force, own)?)?
+        serde_json::to_value(stop_daemon(&endpoint(), force)?)?
     } else if LayoutCommand::<u64, u64>::supports(method) {
         let mut command = serde_json::from_value(request)?;
         // The daemon has its own working directory, so resolve local paths here.

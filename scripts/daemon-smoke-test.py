@@ -291,8 +291,13 @@ with AppFixture(prefix="gmux-execution-", env={"GTK_A11Y": "none"}) as fixture:
             assert refused.returncode == 1 and f"Pane {hidden} is busy" in refused.stderr, refused
             assert rpc("status")["pid"] == pid
             # The calling pane does not count, but others still do.
-            for own, code in ((pane, 1), (hidden, 0)):
-                inside = dict(env, GMUX_PANE=str(own))
+            inherited = dict(item.split("=", 1) for item in
+                             Path(f"/proc/{command_pid}/environ").read_text().split("\0") if "=" in item)
+            identity = rpc("status")["daemon"]
+            assert (inherited["GMUX_PANE"], inherited["GMUX_DAEMON"]) == (str(hidden), identity)
+            # A pane of another daemon can have the same ID.
+            for own, owner, code in ((pane, identity, 1), (hidden, "0" * 32, 1), (hidden, identity, 0)):
+                inside = dict(env, GMUX_PANE=str(own), GMUX_DAEMON=owner)
                 stopped = subprocess.run([str(cargo_binary("gmux")), "stop"], env=inside, capture_output=True, text=True, timeout=15)
                 assert stopped.returncode == code, stopped
             assert daemon.wait(timeout=8) == 0
