@@ -93,8 +93,9 @@ pub struct Terminal {
     title_bar: gtk::CenterBox,
     progress: crate::progress::PaneProgress,
     on_input: Rc<dyn Fn()>,
-    hold: HoldInput,
-    on_compose: Rc<dyn Fn(bool)>,
+    hold: Rc<dyn HoldInput>,
+    /// The key that the input method is handling.
+    pending_key: ValueCell<Option<(gdk::Key, KeyLayout, u16, KeyAction)>>,
     on_error: ErrorHandler,
     size_label: gtk::Label,
     size_revealer: gtk::Revealer,
@@ -157,14 +158,24 @@ pub(crate) struct InputContext {
     pub clipboard: Rc<crate::clipboard::Desktop>,
     /// Called when the user types, pastes, or clicks in the program.
     pub on_input: Rc<dyn Fn()>,
-    pub hold: HoldInput,
-    /// Called when the text being composed at the focus changes, with whether there is any.
-    pub on_compose: Rc<dyn Fn(bool)>,
+    pub hold: Rc<dyn HoldInput>,
     pub on_error: ErrorHandler,
 }
 
-/// Takes a key, or refuses a paste if there is none, that must not reach the program now.
-pub(crate) type HoldInput = Rc<dyn Fn(PaneRef, Option<&dyn Fn() -> HeldKey>) -> bool>;
+/// Takes input that must not reach a program now.
+pub(crate) trait HoldInput {
+    /// Take a key. Returns false if the program may have it.
+    fn hold(&self, pane: PaneRef, key: &dyn Fn() -> HeldKey) -> bool;
+    /// Refuse a paste. Returns false if the program may have it.
+    fn refuse_paste(&self, pane: PaneRef) -> bool;
+    /// The input method for keys that are for another place than the pane with the focus.
+    fn input_method(&self, pane: PaneRef) -> Option<gtk::IMMulticontext>;
+    /// The text being composed at the focus changed. `composing` is whether there is any.
+    fn composition_changed(&self, composing: bool);
+    /// The focus enters or leaves a pane, which `composes` text if so. Returns whether that
+    /// text was part of a line that is discarded.
+    fn focus_moves(&self, composes: bool) -> bool;
+}
 
 pub(crate) enum ErrorSource {
     Session,
@@ -188,7 +199,6 @@ impl Terminal {
             clipboard,
             on_input,
             hold,
-            on_compose,
             on_error,
         } = input;
         clipboard.track(&session);
@@ -323,7 +333,7 @@ impl Terminal {
             progress,
             on_input,
             hold,
-            on_compose,
+            pending_key: Default::default(),
             on_error,
             size_label,
             size_revealer,
@@ -622,20 +632,27 @@ impl Terminal {
             action,
             text: text.to_owned(),
         };
-        if !(self.hold)(self.id, Some(&held)) {
+        if !self.hold.hold(self.id, &held) {
             self.encode_key(name, layout, mods, action, text);
-        }
-    }
-    /// Lose text that is being composed if an action decides where input goes, along with its
-    /// line if the user is typing here. It would otherwise change what is typed later, or in
-    /// another pane.
-    pub fn discard_composition(&self, typing: bool) {
-        if self.composes() && (!typing || (self.hold)(self.id, None)) {
-            self.im.reset();
         }
     }
     fn composes(&self) -> bool {
         !self.im.preedit_string().0.is_empty()
+    }
+    /// Compose here again, or not, without the focus moving.
+    pub fn use_input_method(&self, used: bool) {
+        if used {
+            self.im.focus_in();
+        } else {
+            self.im.focus_out();
+        }
+    }
+    /// Stop composing as the focus leaves, for good if this terminal closes.
+    pub fn stop_composing(&self, closes: bool) {
+        if self.hold.focus_moves(self.composes()) || closes {
+            self.im.reset();
+        }
+        self.im.focus_out();
     }
     /// Send a key that was held until this terminal was ready for it.
     pub fn send_key(&self, key: &HeldKey) {
@@ -1039,7 +1056,7 @@ impl Terminal {
     }
     fn paste_from(self: &Rc<Self>, clipboard: &gdk::Clipboard) {
         // A retained pane keeps its view and result, and has no program to paste into.
-        if self.exited() || (self.hold)(self.id, None) {
+        if self.exited() || self.hold.refuse_paste(self.id) {
             return;
         }
         (self.on_input)();
