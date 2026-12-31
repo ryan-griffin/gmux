@@ -13,10 +13,13 @@ Existing `PROMPT_COMMAND` hooks run before Gmux's and see the original `$?` and
 separate entry to an array.
 
 Text that these hooks print is not part of the preceding command's output. To
-report the end of a command before they run, Gmux forks a subshell for each prompt
-with a string value, which takes about 1 ms and also runs a `CHLD` trap. An array in Bash 5.1 or later, and
-bash-preexec's `precmd_functions`, get a first entry instead, without a fork. Text
-from a hook that is added in front of Gmux's afterwards is still included.
+report the end of a command before they run, Gmux adds a substitution to a string
+value. Before Bash 5.3, or when `PROMPT_COMMAND` is exported, this forks a subshell for
+each prompt, which takes about 1 ms and also runs a `CHLD` trap. An array in Bash 5.1 or
+later, and bash-preexec's `precmd_functions`, get a first entry instead, without a fork.
+Text from a hook that is added in front of Gmux's afterwards is still included. A
+`DEBUG` trap also runs for Gmux's own hooks, so a trap that starts a timer starts it at
+the prompt.
 
 Gmux writes its markers to the terminal, so they stay out of files that `exec`
 redirects standard output to. Bash writes the prompt itself to standard error,
@@ -28,14 +31,15 @@ off, and always before Bash 5.3, `PS1` keeps Gmux's markers when a command runs,
 and a new value assigned later is not marked.
 
 `PS2` always keeps its markers. Bash can run the first commands of a paste and then
-ask for the rest at `PS2`, and Clear Screen needs the markers to keep that input.
-This has two effects:
+ask for the rest at `PS2`, and Clear Screen needs the markers to keep that input. The
+last command output then covers all commands of the paste, with the continuation prompt
+and the text typed there. Selecting output at a cell stops at that prompt. The markers
+are control characters that only act in a prompt, so they have no effect when `read` or
+a command prints `PS2`.
 
-- When a paste ends in an unfinished command, the last command output leaves out
-  what was printed after the continuation prompt, or is not available.
-- `read` without `-r` shows the markers as text when a line ends in a backslash,
-  because Bash prints `PS2` there without expanding it. Printing `$PS2` shows them
-  too, as does an exported `PS2` in a shell that does not understand `\[`.
+Bash 4.4 and 5.0 run prompt hooks after each command of a paste when bracketed paste is
+turned on, which is off by default there. The output of the pasted commands may then not
+be available, and Clear Screen can hide unfinished input.
 
 ## Zsh prompt hooks
 
@@ -72,7 +76,9 @@ The Terminal Actions menu and command palette also offer these actions, plus
 Select Last Command Output and Copy Last Command Output. Right-click an output
 cell to select or copy the command output containing that cell. Output selection
 excludes the prompt, input, and text printed after the shell reports the end of
-the command. It copies wrapped text as logical lines.
+the command. It copies wrapped text as logical lines. A command that clears the
+screen itself, such as `clear; make`, has no last command output, but its output can
+still be selected at a cell.
 
 Navigation and selection belong to the requesting window. They do not move
 another window's viewport. Command state belongs to the shared terminal session

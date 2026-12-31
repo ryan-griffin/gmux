@@ -234,6 +234,24 @@ def shell_fixture(shell, array=False, no_history=False, relative_resources=False
                     f.rpc("send", pane=pane, text="echo \"${PS2@Q}\"; (exit 27)", enter=True)
                     expect_exit(27)
                     assert f.rpc("command-output", pane=pane)["text"].count("133;P") == 1
+                    # A paste that runs a command and leaves another unfinished has one
+                    # output. Markers in PS2 do nothing where Bash does not expand it.
+                    client.send("input", bytes=list(b"\x1b[200~echo first\nfor i in 1 2; do\x1b[201~\r"))
+                    wait_for(lambda: read().splitlines()[-1].strip() == "new>")
+                    f.rpc("send", pane=pane, text="echo loop$i; done; (exit 28)", enter=True)
+                    expect_exit(28)
+                    assert f.rpc("command-output", pane=pane)["text"] == (
+                        "first\nnew> echo loop$i; done; (exit 28)\nloop1\nloop2")
+                    f.rpc("send", pane=pane, text="read answer; echo \"$PS2\"; echo after; (exit 29)", enter=True)
+                    wait_for(lambda: meta()["command"]["phase"] == "running")
+                    f.rpc("send", pane=pane, text="a\\", enter=True)
+                    wait_for(lambda: read().splitlines()[-1].strip() == "new>")
+                    f.rpc("send", pane=pane, text="b", enter=True)
+                    expect_exit(29)
+                    output = f.rpc("command-output", pane=pane)["text"].split()
+                    assert output == ["a\\", "new>", "b", "new>", "after"], output
+                    row = max(y for y, line in enumerate(read().splitlines()) if line == "after")
+                    assert f.rpc("command-output", pane=pane, point=[0, row])["text"].split() == output
             with scenario(f"{shell} reconnect retains command status, restart starts a fresh shell"):
                 client.close()
                 client = Client(f, pane)
@@ -375,11 +393,31 @@ def bash_prompt_hooks():
             run("(exit 3)", 3)
             run("false | true", 0)
             assert lines()[-2:] == ["3:3", "0:1 0"], lines()
+            run("set -o posix", 0)
+            run("(exit 3)", 3)
+            assert lines()[-1] == "3:3", lines()
+            # A shell without the integration can inherit the hook.
+            run("export PROMPT_COMMAND; printf '(exit 5)\\n' | bash --norc -i", 5)
+            assert lines()[-2].startswith("5:"), lines()
+        with scenario("Bash integration works under set -u without a prompt hook, PS0 or PS2"):
+            pane, _, run = open_pane("unset PS0 PS2\nset -u\n")
+            run("echo hello; (exit 3)", 3)
+            assert f.rpc("command-output", pane=pane)["text"] == "hello"
         with scenario("Bash guarded failures neither exit under set -e nor fire the ERR trap"):
             run("trap 'echo \"$BASH_COMMAND\" >> ~/errors' ERR; set -e", 0)
             run("test -d missing && cd missing", 1)
             run("(exit 0)", 0)
             assert not errors.exists(), errors.read_text()
+        with scenario("Bash prompt hook string runs a CHLD trap no more often from Bash 5.3 on"):
+            _, _, run = open_pane(f"PS0=\nPROMPT_COMMAND={shlex.quote(hook)}\n")
+            run("trap 'echo x >> ~/children' CHLD", 0)
+            run("(exit 3)", 3)
+            run("(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 503 )) || [[ $(<~/children) == x ]]", 0)
+        with scenario("Bash does not run text that REPLY holds at a prompt"):
+            _, _, run = open_pane(f"shopt -s localvar_inherit\nPROMPT_COMMAND={shlex.quote(hook)}\n")
+            run("REPLY=$'\\necho reply >> ~/hooks'; trap 'REPLY=$REPLY' DEBUG", 0)
+            run("(exit 3)", 3)
+            assert "reply" not in lines(), lines()
         with scenario("Bash prompt hook ending in & runs and keeps command tracking"):
             pane, state, run = open_pane("PROMPT_COMMAND='echo hook >> ~/hooks &'\n")
             run("(exit 4)", 4)
