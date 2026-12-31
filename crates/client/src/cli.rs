@@ -1,6 +1,8 @@
 //! Commands accepted by both Gmux executables, and how they print replies.
 mod output;
+mod wait;
 pub use output::{View, print_response};
+pub use wait::{WaitCommand, run_wait};
 
 use anyhow::Context as _;
 use clap::parser::ValueSource;
@@ -83,6 +85,27 @@ pub enum TerminalCommand {
         /// Press Enter after the text.
         #[arg(long)]
         enter: bool,
+        /// Run the text as a command, wait for it, and exit with its status. Requires --pane.
+        ///
+        /// Fails without sending anything if the pane is running a command. Exits with 124
+        /// on timeout and 125 if Gmux cannot tell how the command ended.
+        #[arg(long)]
+        wait: bool,
+        /// Stop waiting after this many seconds. The command keeps running.
+        #[arg(long, value_name = "SECONDS", requires = "wait", value_parser = wait::parse_seconds)]
+        timeout: Option<std::time::Duration>,
+    },
+    /// Wait for the command running in a pane, and exit with its status.
+    ///
+    /// If none is running, exits at once with the last command's status. Exits with 124 on
+    /// timeout and 125 if Gmux cannot tell how the command ended.
+    Wait {
+        /// Pane ID. Required, and cannot be the calling shell's own pane.
+        #[arg(short, long)]
+        pane: Option<u64>,
+        /// Stop waiting after this many seconds. The command keeps running.
+        #[arg(long, value_name = "SECONDS", value_parser = wait::parse_seconds)]
+        timeout: Option<std::time::Duration>,
     },
     /// Press keys in a pane, such as ctrl+c, or several in order: escape : w q enter
     #[command(
@@ -154,6 +177,7 @@ impl TerminalCommand {
             Self::Split { .. } => View::Created(&["pane"]),
             Self::Send { .. }
             | Self::Key { .. }
+            | Self::Wait { .. }
             | Self::Notify { .. }
             | Self::Close { .. }
             | Self::Rename { .. } => View::Quiet,
@@ -179,7 +203,12 @@ impl TerminalCommand {
             Self::Rename {
                 tab, name: None, ..
             } => serde_json::to_value(TabCommand::ResetName { tab })?,
-            Self::Send { text, pane, enter } => serde_json::to_value(PaneRequest::Send {
+            Self::Wait { .. } | Self::Send { wait: true, .. } => {
+                unreachable!("run_wait handles waits")
+            }
+            Self::Send {
+                text, pane, enter, ..
+            } => serde_json::to_value(PaneRequest::Send {
                 pane,
                 text,
                 paste: true,

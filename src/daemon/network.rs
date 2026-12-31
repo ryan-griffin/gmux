@@ -17,7 +17,7 @@ use std::{
     os::fd::AsRawFd,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::Instant,
@@ -34,6 +34,8 @@ struct Clients {
     wake: gmux_platform::unix::ipc::Wake,
     token: Mutex<Option<String>>,
     next: AtomicU64,
+    /// Connections held only by waits, which the daemon limits separately.
+    waiting: AtomicUsize,
     workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
@@ -136,6 +138,7 @@ impl PreparedServer {
             wake: dispatch.wake.clone(),
             token: Mutex::new(token),
             next: AtomicU64::new(0),
+            waiting: AtomicUsize::new(0),
             workers: Mutex::new(Vec::new()),
         });
         let controls = Controls::start(dispatch.clone(), control_wake);
@@ -208,7 +211,8 @@ fn accept(
             };
             let deadline = Instant::now() + TIMEOUT;
             let mut sockets = clients.sockets.lock().unwrap();
-            if sockets.len() >= MAX_CONNECTIONS {
+            let waiting = clients.waiting.load(Ordering::Relaxed);
+            if sockets.len().saturating_sub(waiting) >= MAX_CONNECTIONS {
                 continue;
             }
             let id = clients.next.fetch_add(1, Ordering::Relaxed) + 1;
@@ -216,6 +220,7 @@ fn accept(
                 socket: stream,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 clients: Arc::downgrade(&clients),
+                waiting: AtomicBool::new(false),
                 id,
             });
             sockets.insert(id, Arc::downgrade(&connection));
@@ -352,6 +357,7 @@ pub(super) struct Connection {
     pub(super) socket: TcpStream,
     cancelled: Arc<AtomicBool>,
     clients: Weak<Clients>,
+    waiting: AtomicBool,
     id: u64,
 }
 impl Connection {
@@ -361,11 +367,20 @@ impl Connection {
             socket,
             cancelled: Arc::new(AtomicBool::new(false)),
             clients: Weak::new(),
+            waiting: AtomicBool::new(false),
             id: 0,
         })
     }
     pub(super) fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+    /// Stop counting this connection against the limit, until it closes.
+    fn start_waiting(&self) {
+        if let Some(clients) = self.clients.upgrade()
+            && !self.waiting.swap(true, Ordering::Relaxed)
+        {
+            clients.waiting.fetch_add(1, Ordering::Relaxed);
+        }
     }
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
@@ -376,7 +391,12 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.cancel();
         if let Some(clients) = self.clients.upgrade() {
-            clients.sockets.lock().unwrap().remove(&self.id);
+            let mut sockets = clients.sockets.lock().unwrap();
+            sockets.remove(&self.id);
+            if self.waiting.load(Ordering::Relaxed) {
+                clients.waiting.fetch_sub(1, Ordering::Relaxed);
+            }
+            drop(sockets);
             // Expiry/disconnect can cancel a mutation waiting behind storage.
             clients.wake.notify();
         }

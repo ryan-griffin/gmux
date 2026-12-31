@@ -265,9 +265,10 @@ typedef struct {
     int8_t progress; // -1 absent, otherwise 0..100
     GmuxText id, app, title, message;
 } GmuxProgramStatusEvent;
-// Event kind 5. Strings are borrowed for the synchronous event callback.
+// Event kinds 5 (primary screen) and 8 (any screen, without the command).
+// Strings are borrowed for the synchronous event callback.
 typedef struct {
-    uint8_t kind; // 1 prompt, 2 input, 3 output, 4 command end
+    uint8_t kind; // 1 prompt, 2 input, 3 output, 4 command end, 5 continuation prompt (event 8 only)
     bool has_exit_code;
     int32_t exit_code;
     const uint8_t *command;

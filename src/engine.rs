@@ -90,6 +90,7 @@ struct Events {
     read_tokens: f64,
     read_refill: Option<std::time::Instant>,
     command: gmux_protocol::shell::CommandState,
+    commands: crate::commands::CommandTracker,
     prompt_seen: bool,
     resize_request: Option<(u16, u16)>,
     glyphs: GlyphState,
@@ -369,7 +370,22 @@ unsafe extern "C" fn event(ud: *mut c_void, kind: i32, data: *const u8, len: usi
                 message: text(&report.message),
             });
         }
-        8 => events.program_status.end_execution(),
+        8 if len == std::mem::size_of::<GmuxCommandEvent>() => {
+            use crate::commands::Marker;
+            let report = unsafe { &*data.cast::<GmuxCommandEvent>() };
+            let marker = match report.kind {
+                1 => {
+                    events.program_status.end_execution();
+                    Marker::Prompt
+                }
+                2 => Marker::Input,
+                3 => Marker::Start,
+                4 => Marker::End(report.has_exit_code.then_some(report.exit_code)),
+                5 => Marker::Continuation,
+                _ => return,
+            };
+            events.commands.marker(marker, std::time::Instant::now());
+        }
         9 if len == std::mem::size_of::<GmuxResizeEvent>() => {
             let size = unsafe { &*data.cast::<GmuxResizeEvent>() };
             if size.cols != 0 || size.rows != 0 {
@@ -613,6 +629,13 @@ impl Engine {
         if self.semantic_busy() {
             self.events.command = Default::default();
         }
+        self.events.commands.replaced();
+    }
+    pub(crate) fn commands(&self) -> &crate::commands::CommandTracker {
+        &self.events.commands
+    }
+    pub(crate) fn commands_mut(&mut self) -> &mut crate::commands::CommandTracker {
+        &mut self.events.commands
     }
     pub(crate) fn semantic_busy(&self) -> bool {
         self.events.command.phase == gmux_protocol::shell::CommandPhase::Running

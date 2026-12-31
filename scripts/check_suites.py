@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DESKTOP = ["remotes-ui", "local-execution", "remote-window", "terminal-input", "clipboard-read-ui",
            "terminal-feedback", "progress-ui", "multi-window", "held-input", "closing", "renderer", "visibility-ui", "program-status-ui",
            "desktop", "smoke", "clipboard-ui", "notifications"]
-HEADLESS = ["graphics", "clipboard-read", "hyperlinks", "scrollback", "shell", "multi-client", "scrollback-limits",
+HEADLESS = ["graphics", "clipboard-read", "hyperlinks", "scrollback", "shell", "wait", "multi-client", "scrollback-limits",
             "ownership", "remote", "directories", "graphics-local", "mutation", "text-blink", "glyphs", "grapheme",
             "remote-transport", "visibility", "serve", "daemon", "git", "frontend-input", "daemon-resource",
             "compression", "progress", "clipboard", "program-status"]

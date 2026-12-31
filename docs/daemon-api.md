@@ -60,7 +60,8 @@ Requests for a pane or tab accept an optional `daemon` field on the local socket
 The daemon refuses the request unless the field matches its own identity. Both CLIs
 send `GMUX_DAEMON` in it when the target comes from `GMUX_PANE` or `GMUX_TAB`. GTK's
 `.ui` socket checks it against the connection the request selects. TCP control
-requests reject the field, because the handshake already carries the identity.
+requests reject the field, because the handshake already carries the identity. For
+`wait`, the client compares the two instead.
 
 Local layout replies contain their result IDs and the daemon identity:
 
@@ -108,10 +109,10 @@ port. Omitting the port uses `network::DEFAULT_PORT`, which is `7331`. Use
 
 TCP listening is opt-in. The connection begins with one newline-terminated JSON
 handshake. The request limit is 4 KiB and the reply limit is 32 KiB, including
-the newline. The current protocol version is 61.
+the newline. The current protocol version is 62.
 
 ```json
-{"version":61,"channel":"control","token":"shared-token","daemon":"expected-identity"}
+{"version":62,"channel":"control","token":"shared-token","daemon":"expected-identity"}
 ```
 
 Choose `control` or `stream` for `channel`. Omit `token` for a listener configured
@@ -174,6 +175,8 @@ Local and TCP control connections support these methods:
   `enter` works with both raw input and paste handling.
 - `key` presses `keys`, an array of [key names](#key-names), in `pane` in order.
   Keys from one request stay together in the pane's input.
+- `wait` replies when the command in `pane` finishes. With `text`, it first sends that as
+  a command line, if the pane is at a prompt. See [waits](#waits).
 - `read` returns a pane's visible terminal contents in `text`. Optional `start`,
   `end`, and `ansi` fields control [terminal export](#terminal-export).
 - `links` returns `frame` and `hyperlinks` for the daemon's default viewport.
@@ -230,6 +233,28 @@ both CLIs resolve a relative `directory` against the caller's working directory,
 including in `rpc` requests. A client that writes to the control socket should
 send an absolute path. The daemon CLI never uses a local shell's `GMUX_PANE` to
 select a remote pane.
+
+### Waits
+
+```json
+{"method":"wait","pane":2,"text":"cargo test"}
+```
+
+The reply has the fields described in [waiting for
+commands](shell-integration.md#waiting-for-commands). Once `text` is in the pane's
+input, `{"sent":true}` precedes the reply on its own line. A request that is refused
+before the wait begins, such as one for a missing pane, gets an ordinary `error` reply.
+
+The reply has no deadline. Closing the connection cancels the wait, and text that is
+still held is not sent. A local client can close its sending side and keep waiting. A
+TCP client must keep both sides open, and the daemon closes the connection after the
+reply. A daemon holds up to 64 waits, reported as `waits` in `status`. They do not count
+toward the limits on TCP connections and concurrent requests. An idle wait uses one
+descriptor and no thread or timer.
+
+`wait::wait` in the Rust client adds a timeout and reports connection failures as
+outcomes. `Endpoint::call` and `execute` have fixed reply deadlines. `gmux-gtk` asks a
+running app only which daemon is its default, then waits on that daemon directly.
 
 ### Directory encoding
 
@@ -336,7 +361,7 @@ With `if_idle`, it replies `ok: false` and leaves the daemon running if a pane i
 Send this after the TCP stream handshake, or alongside it:
 
 ```json
-{"method":"attach","version":61,"daemon":"returned-identity"}
+{"method":"attach","version":62,"daemon":"returned-identity"}
 {"method":"subscribe","panes":[2]}
 {"method":"resize","pane":2,"cols":80,"rows":24}
 ```
@@ -751,7 +776,7 @@ start as zeros in each record.
 Length zero represents an empty cell. Lengths above 260, malformed UTF-8,
 embedded NUL, unknown kinds, empty runs, and runs beyond the record's cell count
 are rejected, as are truncated and trailing cell data. This is stream protocol
-version 61. Clients must match the daemon's version.
+version 62. Clients must match the daemon's version.
 
 Flag bits 0-5 mean bold, italic, faint, blink, strike, and invisible.
 Bits 6 and 7 mark wide-character spacer tails and heads. These native layout

@@ -16,6 +16,7 @@ const REQUEST_PENDING: u8 = 0;
 const REQUEST_FORWARDED: u8 = 1;
 const REQUEST_STARTED: u8 = 2;
 const REQUEST_EXPIRED: u8 = 3;
+const REQUEST_DETACHED: u8 = 4;
 
 /// Cancellation and deadline context shared across local Unix and client IPC calls.
 #[derive(Clone, Default)]
@@ -149,6 +150,26 @@ impl RequestState {
             Ok(_) => true,
             Err(current) => current == REQUEST_STARTED,
         }
+    }
+
+    /// Take over a started request's socket, for a reply without a deadline. Drop the
+    /// request's reply sender afterwards, so its handler exits without answering.
+    pub fn detach(&self) -> Option<Arc<UnixStream>> {
+        let stream = self.0.peer.as_ref()?.stream.upgrade()?;
+        self.0
+            .phase
+            .compare_exchange(
+                REQUEST_STARTED,
+                REQUEST_DETACHED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+            .then_some(stream)
+    }
+
+    pub(super) fn is_detached(&self) -> bool {
+        self.0.phase.load(Ordering::Acquire) == REQUEST_DETACHED
     }
 
     /// Mark a pending request as handed off to a downstream local daemon so a

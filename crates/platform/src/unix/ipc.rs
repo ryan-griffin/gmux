@@ -684,7 +684,16 @@ impl Server {
                                     })
                                 } else {
                                     wake.notify();
-                                    wait_for_reply(&response, &state, completion_deadline, &wake)
+                                    let reply = wait_for_reply(
+                                        &response,
+                                        &state,
+                                        completion_deadline,
+                                        &wake,
+                                    );
+                                    if state.is_detached() {
+                                        return;
+                                    }
+                                    reply
                                 }
                             }
                         }

@@ -23,7 +23,8 @@ not run. Empty input and prompt redraws then preserve the last reported status.
 It reports the end of a command through `PROMPT_EOL_MARK`, before Zsh prints that
 mark or runs `precmd` hooks.
 When a theme replaces the marked prompt, continuation lines and lines that start
-with text are marked as part of a prompt instead of as new ones.
+with text are marked as part of a prompt instead of as new ones. Prompts
+of `vared` and `select` are not marked, as they belong to a running command.
 It requires Zsh 5.4, the first version that can autoload a function by absolute
 path. The startup loader and the integration script both check for it and
 silently do nothing in older versions.

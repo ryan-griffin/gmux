@@ -1,4 +1,5 @@
 mod branch;
+mod commands;
 mod compression;
 pub mod daemon;
 mod engine;

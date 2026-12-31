@@ -142,6 +142,8 @@ block the daemon.
 - `frontend.rs`: stream input, paste assembly, subscriptions, and viewport output for pending pane work.
 - `profile.rs`: opt-in owner-stage timing and work counts, reported at shutdown.
 - `commands.rs`: layout and control handlers, ordered command replies, and save warnings.
+- `waits.rs`: replies held until a command finishes, using the shell markers that
+  `src/commands.rs` tracks per terminal.
 - `mutation.rs`: typed mutation outcomes, live execution revision publication,
   save-before-apply scrollback settings, process-exit topology changes, and shutdown checkpoints.
 

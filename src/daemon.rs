@@ -37,6 +37,7 @@ mod prefetch;
 mod profile;
 mod remote_access;
 mod resources;
+mod waits;
 
 use commands::{ControlRequest, LaunchingControl, PendingControl, StartOutcome, WaitingControl};
 pub use event_loop::run;
@@ -152,6 +153,7 @@ struct Daemon {
     notifications: HashMap<u64, NotificationQueue>,
     errors: PaneErrors,
     unread: HashMap<u64, u64>,
+    waits: waits::Waits,
     alert_sequence: u64,
     quitting: bool,
     snapshots: u64,
@@ -216,6 +218,7 @@ impl Daemon {
             notifications: HashMap::new(),
             errors: PaneErrors::default(),
             unread: HashMap::new(),
+            waits: Default::default(),
             alert_sequence: 0,
             quitting: false,
             snapshots: 0,
@@ -352,6 +355,7 @@ impl Daemon {
     fn close(&mut self, id: u64) {
         self.git_dirty |= self.git.is_some();
         self.sessions.remove(&id);
+        self.waits.close(id);
         self.state.scrollback.remove(&id);
         self.unread_checkpoints.remove(&id);
         self.unread.remove(&id);

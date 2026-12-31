@@ -28,7 +28,7 @@ fn is_absent_or_refused(error: &std::io::Error) -> bool {
     )
 }
 
-async fn connect_unix_with_deadline(
+pub(super) async fn connect_unix_with_deadline(
     path: &Path,
     deadline: Instant,
     allow_absent: bool,
@@ -64,7 +64,7 @@ async fn connect_unix_with_deadline(
     }
 }
 
-async fn write_request(
+pub(super) async fn write_request(
     stream: &mut tokio::net::UnixStream,
     bytes: &[u8],
     write_deadline: Instant,

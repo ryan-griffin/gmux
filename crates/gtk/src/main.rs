@@ -21,7 +21,10 @@ type LayoutCommand = crate::client::control::Command<u64, u64>;
 use crate::client::model;
 use clap::{Parser, Subcommand, parser::ValueSource};
 use gmux_client::{
-    cli::{TerminalCommand, View, expect_calling_daemon, inherits_target, print_response},
+    cli::{
+        TerminalCommand, View, WaitCommand, expect_calling_daemon, inherits_target, print_response,
+        run_wait,
+    },
     ipc,
 };
 use gmux_protocol::{
@@ -34,6 +37,7 @@ use std::{
     ffi::{OsStr, OsString},
     os::unix::ffi::OsStrExt,
     path::PathBuf,
+    process::ExitCode,
 };
 
 #[derive(Parser)]
@@ -269,8 +273,29 @@ fn launch_in_running_app(cli: &Cli) -> anyhow::Result<bool> {
     .is_some())
 }
 
-fn main() -> anyhow::Result<()> {
+/// Wait on the pane's daemon, so the wait does not occupy the app.
+fn wait(cli: &mut Cli, source: Option<ValueSource>) -> Option<ExitCode> {
+    let (command, json) = match &cli.command {
+        Some(Command::Terminal(command)) if command.waits() => match cli.command.take() {
+            Some(Command::Terminal(command)) => (command.into_wait(source), cli.json),
+            _ => unreachable!(),
+        },
+        Some(Command::Rpc { request }) => (WaitCommand::from_rpc(request)?, true),
+        _ => return None,
+    };
+    let connection = cli.connection.take();
+    let endpoint = || match connection {
+        None => crate::client::ipc::default_endpoint(),
+        connection => ipc::Endpoint::named(connection),
+    };
+    Some(run_wait(command, endpoint, json))
+}
+
+fn main() -> anyhow::Result<ExitCode> {
     let (mut cli, source) = gmux_client::cli::parse::<Cli>()?;
+    if let Some(status) = wait(&mut cli, source) {
+        return Ok(status);
+    }
     if let Some(name) = &cli.connection
         && gmux_client::connections::Catalog::selects_local(name)?
     {
@@ -318,7 +343,10 @@ fn main() -> anyhow::Result<()> {
             })?,
             Command::Workspace {
                 command: WorkspaceCommand::List,
-            } => return print_response(crate::client::ipc::workspaces()?, view),
+            } => {
+                print_response(crate::client::ipc::workspaces()?, view)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             Command::Workspace { command } => match command {
                 WorkspaceCommand::List => unreachable!(),
                 WorkspaceCommand::Add {
@@ -420,11 +448,13 @@ fn main() -> anyhow::Result<()> {
         } else {
             call(request)?
         };
-        return print_response(response, view);
+        print_response(response, view)?;
+        return Ok(ExitCode::SUCCESS);
     }
     anyhow::ensure!(!cli.json, "--json requires a command");
     if launch_in_running_app(&cli)? {
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
-    app::run(cli.directory, cli.new_window, cli.connection)
+    app::run(cli.directory, cli.new_window, cli.connection)?;
+    Ok(ExitCode::SUCCESS)
 }

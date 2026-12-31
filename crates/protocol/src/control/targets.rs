@@ -66,6 +66,10 @@ impl<P, T> ExecutionRequest<P, T> {
                 pane: map_pane(pane)?,
                 keys,
             },
+            Self::Wait { pane, text } => ExecutionRequest::Wait {
+                pane: map_pane(pane)?,
+                text,
+            },
             Self::Notify {
                 pane,
                 title,

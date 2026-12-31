@@ -669,6 +669,15 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         launcher = a.start(cli, "--connection", "server", stdout=log, stderr=log)
         assert launcher.wait(timeout=8) == 0
         assert view()["daemon"] == identities[1]
+        # Shell markers give each daemon's pane its own last status.
+        def waited(*selector, fixture):
+            result = subprocess.run([str(cli), "wait", "--pane", str(own[fixture]["pane"]), *selector],
+                                    env=a.env, text=True, capture_output=True, timeout=10)
+            return result.returncode
+        for index, fixture in enumerate((a, b)):
+            fixture.rpc("send", client=False, pane=own[index]["pane"], enter=True,
+                        text=rf"printf '\033]133;C\a\033]133;D;{40 + index}\a\033]133;A\a\033]133;B\a'")
+        wait_for(lambda: waited(fixture=1) == 41 and waited("--connection", "local", fixture=0) == 40)
         remote_execution = b.rpc("_state")["execution"]
         command(a, "rename", "--connection", "local", "--tab", own[0]["tab"], "Explicit local")
         assert a.rpc("list", client=False)["tabs"][0]["name"] == "Explicit local"
@@ -708,6 +717,15 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         launcher = a.start(cli, "--connection", "local", stdout=log, stderr=log)
         assert launcher.wait(timeout=8) == 0
         assert view()["daemon"] == identities[0]
+        assert waited(fixture=0) == 40 and waited("--connection", "server", fixture=1) == 41
+        # The time limit also covers asking an app that does not answer.
+        path = a.path / "silent.sock"
+        with socket.socket(socket.AF_UNIX) as silent:
+            silent.bind(f"{path}.ui")
+            silent.listen()
+            result = subprocess.run([str(cli), "wait", "--pane", "1", "--timeout", ".5"],
+                                    env=dict(a.env, GMUX_SOCKET=str(path)), capture_output=True, timeout=5)
+            assert result.returncode == 124, result
 
     with scenario("read and links use the displayed viewport for inherited and explicit pane IDs"):
         shown = a.rpc("new", connection="local", name="Links")
