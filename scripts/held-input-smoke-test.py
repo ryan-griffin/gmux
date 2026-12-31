@@ -252,8 +252,16 @@ with AppFixture(dict(desktop_notifications=False, show_pane_titles=True), prefix
                     native.key(SHIFT, True)
                     native.tap(TAB)  # Cancel has the focus, below the other button
                     native.key(SHIFT, False)
-                    native.tap(RETURN)
-                    wait_for(lambda: focused(closing) or focused(main.pane))
+                    # A dialog that is still opening drops Enter after a Tab.
+                    for _ in range(4):
+                        native.tap(RETURN)
+                        deadline = time.monotonic() + 3
+                        while time.monotonic() < deadline and not (focused(closing) or focused(main.pane)):
+                            time.sleep(.05)
+                        if focused(closing) or focused(main.pane):
+                            break
+                    else:
+                        raise AssertionError("The dialog did not confirm closing")
                 else:
                     shortcut("w")  # A repeated shortcut must not close the next pane
                 type_text("first\nsec")
