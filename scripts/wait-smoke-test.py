@@ -101,11 +101,13 @@ def busy(w, remote):
     w.type(pane, "\x03", enter=False)
     w.check(pane, None, "finished", 130, remote=remote)
     if w.fixture.env["SHELL"].endswith("zsh"):
-        # A command can prompt with the shell's own line editor.
-        for prompt, answer in (("x=; vared -p 'ASK> ' x", "a"), ("x=prefilled; vared -p 'ASK> ' x", "b"),
-                               ("PS3='ASK> '; select x in a; do break; done", "1")):
-            waiting = w.start(pane, f"clear; {prompt}; (exit 7)", remote=remote)
-            wait_for(lambda: "\nASK>" in "\n" + w.screen(pane))
+        # A command can prompt with the shell's own line editor. Earlier prompts stay on
+        # the screen, so each has its own text.
+        for prompt, command, answer in (("ASK1>", "x=; vared -p 'ASK1> ' x", "a"),
+                                        ("ASK2>", "x=prefilled; vared -p 'ASK2> ' x", "b"),
+                                        ("ASK3>", "PS3='ASK3> '; select x in a; do break; done", "1")):
+            waiting = w.start(pane, f"{command}; (exit 7)", remote=remote)
+            wait_for(lambda: f"\n{prompt}" in "\n" + w.screen(pane))
             w.check(pane, "NOT_SENT", "busy", sent=False, remote=remote)
             w.type(pane, answer)
             assert w.finish(waiting)[0] == 7
