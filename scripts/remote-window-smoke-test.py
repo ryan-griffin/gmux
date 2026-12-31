@@ -152,6 +152,10 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
     wait_for(lambda: receiver.rpc("renderer-info")["gtk"])
     wait_for(lambda: len(receiver.rpc("list")["tabs"]) == 2)
     assert {t["connection"] for t in receiver.rpc("list")["tabs"]} == {"server", "other"}
+    # Starting a local daemon would not help a caller that has no saved connections.
+    refused = command(receiver, "wait", "--pane", original["pane"], check=False,
+                      env=dict(receiver.env, XDG_CONFIG_HOME=str(receiver.path / "no-connections")))
+    assert "neither saved nor" in refused, refused
     with scenario("a remote terminal writes Unicode to its GTK frontend's clipboard"), WaylandInput() as native:
         receiver.rpc("focus", pane=original["pane"])
         text = "REMOTE_OSC52_界🙂e\u0301\n"
@@ -678,6 +682,11 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
             fixture.rpc("send", client=False, pane=own[index]["pane"], enter=True,
                         text=rf"printf '\033]133;C\a\033]133;D;{40 + index}\a\033]133;A\a\033]133;B\a'")
         wait_for(lambda: waited(fixture=1) == 41 and waited("--connection", "local", fixture=0) == 40)
+        # A remote missing from the caller's connections is not mistaken for this computer.
+        refused = command(a, "send", "echo DO_NOT_SEND", "--wait", "--pane", own[0]["pane"], check=False,
+                          env=dict(a.env, XDG_CONFIG_HOME=str(a.path / "no-connections")))
+        assert "neither saved nor" in refused, refused
+        assert "DO_NOT_SEND" not in a.rpc("read", client=False, pane=own[0]["pane"])["text"]
         remote_execution = b.rpc("_state")["execution"]
         command(a, "rename", "--connection", "local", "--tab", own[0]["tab"], "Explicit local")
         assert a.rpc("list", client=False)["tabs"][0]["name"] == "Explicit local"
