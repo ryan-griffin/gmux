@@ -582,11 +582,6 @@ impl Ui {
                 && !search.is_search_mode()
             {
                 ui.search_entry.set_text("");
-                for tab in ui.tabs.borrow().iter() {
-                    for pane in tab.panes.values() {
-                        pane.search("");
-                    }
-                }
                 if let Some(p) = ui.active_pane() {
                     p.area.grab_focus();
                 }

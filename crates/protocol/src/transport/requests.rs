@@ -216,6 +216,8 @@ pub enum StreamCommand {
     Find {
         #[serde(default)]
         query: String,
+        #[serde(default)]
+        serial: u64,
     },
     FindAdvance {
         #[serde(default)]

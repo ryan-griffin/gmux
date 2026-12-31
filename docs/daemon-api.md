@@ -101,10 +101,10 @@ port. Omitting the port uses `network::DEFAULT_PORT`, which is `7331`. Use
 
 TCP listening is opt-in. The connection begins with one newline-terminated JSON
 handshake. The request limit is 4 KiB and the reply limit is 32 KiB, including
-the newline. The current protocol version is 60.
+the newline. The current protocol version is 61.
 
 ```json
-{"version":60,"channel":"control","token":"shared-token","daemon":"expected-identity"}
+{"version":61,"channel":"control","token":"shared-token","daemon":"expected-identity"}
 ```
 
 Choose `control` or `stream` for `channel`. Omit `token` for a listener configured
@@ -303,7 +303,7 @@ With `if_idle`, it replies `ok: false` and leaves the daemon running if a pane i
 Send this after the TCP stream handshake, or alongside it:
 
 ```json
-{"method":"attach","version":60,"daemon":"returned-identity"}
+{"method":"attach","version":61,"daemon":"returned-identity"}
 {"method":"subscribe","panes":[2]}
 {"method":"resize","pane":2,"cols":80,"rows":24}
 ```
@@ -358,7 +358,9 @@ Legacy modes encode repeats as ordinary key presses and omit releases.
 `micros` integer from 1,000 to 1,000,000. It defaults to 16,000. GTK updates it
 from the display frame clock; one client's interval does not pace another client.
 
-Search replies include `resource_limited`. When true, the scan stopped without
+`find` takes a `query` and an optional increasing `serial`. Search replies
+repeat the latest `serial`, so a client can ignore matches for an earlier query.
+They also include `resource_limited`. When true, the scan stopped without
 complete results: `pending` is false, counts are zero, and highlights are empty.
 Highlight ranges are visual decorations and can merge adjacent or overlapping
 matches; use `total` and `current` for result counts and navigation.
@@ -716,7 +718,7 @@ start as zeros in each record.
 Length zero represents an empty cell. Lengths above 260, malformed UTF-8,
 embedded NUL, unknown kinds, empty runs, and runs beyond the record's cell count
 are rejected, as are truncated and trailing cell data. This is stream protocol
-version 60. Clients must match the daemon's version.
+version 61. Clients must match the daemon's version.
 
 Flag bits 0-5 mean bold, italic, faint, blink, strike, and invisible.
 Bits 6 and 7 mark wide-character spacer tails and heads. These native layout

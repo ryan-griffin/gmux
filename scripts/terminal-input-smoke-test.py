@@ -1755,11 +1755,41 @@ finally:
             assert [(request["method"], request.get("query")) for request in observed_search] == [
                 ("find", query), ("find", query)], observed_search
             observed_search = None
+            # Every pane keeps matches only for the query that Find shows.
+            other = rpc("split", pane=pane)["pane"]
+            wait_for(lambda: "GMUX_INPUT>" in rpc("read", pane=other)["text"])
+            words = {}
+            for target in (pane, other):
+                rpc("send", pane=target, text=r"printf '\033[H\033[2J\033[3J\033[48;2;150;40;60m  \033[0mapple pear\n'",
+                    enter=True)
+                # Inactive panes are dimmed, so find each marker's exact color in the active one.
+                rpc("focus", pane=target)
+                previous = list(words.values())
+                words[target] = wait_for(lambda: (bounds := native.frame(timeout=.1, fresh=False).color_bounds(
+                    (150, 40, 60))) and bounds not in previous and bounds)
+
+            def matches():
+                """Return the pane and first letter of each word painted as the selected match."""
+                frame = native.frame(timeout=.1, fresh=False)
+                return {(target, letter) for target, (left, top, right, _) in words.items()
+                        for column, letter in [(0, "a"), (6, "p")]
+                        if min(frame.pixel(round(right + (column + .2) * (right - left) / 2), top + 1)) > 128}
+
+            for focused, query, expected in [
+                (pane, "apple", {(pane, "a")}),
+                (other, "pear", {(other, "p")}),
+                (pane, None, {(pane, "p"), (other, "p")}),
+                (other, "", set()),
+            ]:
+                rpc("focus", pane=focused)
+                if query is not None:
+                    assert Atspi.EditableText.set_text_contents(search_entry.get_editable_text_iface(), query)
+                wait_for(lambda: matches() == expected, message=f"Find {query!r} left other matches highlighted")
             rpc("action", name="find")
             assert rpc("status")["local_clients"] and app.poll() is None
             print("PASS: native Wayland keyboard input, Kitty press/repeat/release and focus resets, composition and shortcut holds, Kitty modifier presses/releases with both sides, Caps Lock and focus-entry Num Lock, active/inactive keypad input and shifted punctuation/ISO identity, "
                   "OSC 8 hover/copy/Ctrl-click through an isolated URI handler with held and delayed frames, "
-                  "unchanged-query search retries after resource limits, "
+                  "unchanged-query search retries after resource limits, split panes without matches for older queries, "
                   "accessible terminal text, caret and selection, RTL visual hit-testing and logical copy, composited output, "
                   "color-only text reuse without notifications and repeated Unicode row replacement notifications, "
                   "wide-glyph geometry, double/triple-click selection, rectangular Unicode/blank/soft-wrap copy with accessible row ranges, "
