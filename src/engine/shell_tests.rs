@@ -285,6 +285,73 @@ fn clear_screen_keeps_input_at_a_secondary_prompt_after_a_pasted_command_ran() {
 }
 
 #[test]
+fn output_continues_after_a_secondary_prompt_that_follows_a_pasted_command() {
+    let mut e = terminal();
+    e.resize(12, 12, 0, 0).unwrap();
+    let copy = |e: &mut Engine| {
+        e.select_output(None).unwrap();
+        e.copy().unwrap()
+    };
+    for first in ["", "\r\na\r\n"] {
+        command(&mut e, "old");
+        e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07echo a\r\nfor b\r\n\x1b]133;C\x07");
+        e.write(first.as_bytes());
+        e.write(b"\x1b]133;P;k=s\x07> \x1b]133;B\x07done\r\n\x1b]133;C\x07b\r\n");
+        e.write(b"\x1b]133;D;0\x07hook\r\n");
+        let expected = format!("{}> done\nb", first.trim_start().replace('\r', ""));
+        assert_eq!(copy(&mut e), expected);
+        e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07next\r\n");
+        assert_eq!(copy(&mut e), expected);
+        e.resize(7, 12, 0, 0).unwrap();
+        assert_eq!(copy(&mut e), expected);
+        e.resize(12, 12, 0, 0).unwrap();
+    }
+    command(&mut e, "new");
+    assert_eq!(copy(&mut e), "new");
+    // Zsh's vared shows a secondary prompt in a command. What is typed there is not output.
+    e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07vared a\r\n\x1b]133;C\x07text\r\n");
+    e.write(b"\x1b]133;P;k=s\x07> \x1b]133;B\x07secret\r\n\x1b]133;D;0\x07");
+    e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+    assert_eq!(copy(&mut e), "text");
+    // The next prompt can be on the row where the output started.
+    e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07:\r\nfor b\r\n\x1b]133;C\x07");
+    e.write(b"\x1b]133;P;k=s\x07> \x1b]133;B\x07done\r\n\x1b]133;C\x07\x1b[A\x1b]133;D;0\x07");
+    e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07typed");
+    assert!(e.select_output(None).is_err());
+}
+
+#[test]
+fn a_resize_before_the_prompt_does_not_add_hook_text_to_output() {
+    let mut e = terminal();
+    e.resize(80, 12, 0, 0).unwrap();
+    let output = format!("{}abcdef", "x".repeat(38));
+    e.write(format!("\x1b]133;C\x07{output}\x1b[4D\x1b]133;D;0\x07").as_bytes());
+    e.resize(20, 12, 0, 0).unwrap();
+    e.write(b"\nHOOK\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+    e.select_output(None).unwrap();
+    assert_eq!(e.copy().unwrap(), output);
+}
+
+#[test]
+fn text_written_over_the_end_of_a_line_is_not_output() {
+    for (output, expected) in [
+        ("Downloading\rDone", "Done"),
+        ("abc\rx", "x"),
+        ("abcd\x1b[2D", "ab"),
+    ] {
+        for mark in ["%", "HOOK"] {
+            let mut e = terminal();
+            e.resize(16, 6, 0, 0).unwrap();
+            e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07");
+            e.write(format!("{output}\x1b]133;D;0\x07{mark}\x1b[K\r\n").as_bytes());
+            e.write(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+            e.select_output(None).unwrap();
+            assert_eq!(e.copy().unwrap(), expected);
+        }
+    }
+}
+
+#[test]
 fn clear_screen_keeps_text_from_prompt_hooks_out_of_the_next_output() {
     let mut e = terminal();
     let hook = b"\x1b]133;D;0\x07hook\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07";

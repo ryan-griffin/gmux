@@ -20,7 +20,7 @@ if [[ "$-" != *i* ]]; then builtin return; fi
 
 # When automatic shell integration is active, we were started in POSIX
 # mode and need to manually recreate the bash startup sequence.
-if [ -n "$GHOSTTY_BASH_INJECT" ]; then
+if [ -n "${GHOSTTY_BASH_INJECT-}" ]; then
   # Store a temporary copy of our startup flags and unset these global
   # environment variables so we can safely handle reentrancy.
   builtin declare __ghostty_bash_flags="$GHOSTTY_BASH_INJECT"
@@ -38,7 +38,7 @@ if [ -n "$GHOSTTY_BASH_INJECT" ]; then
   builtin shopt -u inherit_errexit 2>/dev/null
 
   # Unexport HISTFILE if it was set by the shell integration code.
-  if [[ -n "$GHOSTTY_BASH_UNEXPORT_HISTFILE" ]]; then
+  if [[ -n "${GHOSTTY_BASH_UNEXPORT_HISTFILE-}" ]]; then
     builtin export -n HISTFILE
     builtin unset GHOSTTY_BASH_UNEXPORT_HISTFILE
   fi
@@ -69,7 +69,7 @@ if [ -n "$GHOSTTY_BASH_INJECT" ]; then
           break
         }
       done
-      if [[ -z "$GHOSTTY_BASH_RCFILE" ]]; then GHOSTTY_BASH_RCFILE="$HOME/.bashrc"; fi
+      if [[ -z "${GHOSTTY_BASH_RCFILE-}" ]]; then GHOSTTY_BASH_RCFILE="$HOME/.bashrc"; fi
       [ -r "$GHOSTTY_BASH_RCFILE" ] && builtin source "$GHOSTTY_BASH_RCFILE"
     fi
   fi
@@ -110,17 +110,24 @@ __ghostty_print() {
 
 # Gmux: report the end of a command before the existing prompt hooks run, so that
 # the text they print is not taken for its output. __ghostty_precmd repeats it,
-# in case this did not run or a hook added before it changed the status.
+# in case this did not run or a hook added before it changed the status. A
+# substitution in the shell itself passes $_ and gets both back.
+_ghostty_command_end=__ghostty_command_end  # unset in a shell without the function
 __ghostty_command_end() {
   builtin local ret="${1:-$?}"
   if [[ "$_ghostty_executing" != "" ]]; then
     __ghostty_print $'\e]133;D;'"$ret;aid=$$"$'\a'
+  fi
+  if (( $# > 1 )); then
+    : "$2"
+    builtin return "$1"
   fi
 }
 
 function __ghostty_precmd() {
   local ret="${1:-$?}" marks=""
   if test "$_ghostty_executing" != "0"; then
+    : "${PS2=}"  # may be unset under set -u
     _GHOSTTY_SAVE_PS1="$PS1"
     _GHOSTTY_SAVE_PS2="${PS2/"${_GHOSTTY_MARKED_PS2-}"/"${_GHOSTTY_SAVE_PS2-}"}"
     PS2="$_GHOSTTY_SAVE_PS2"
@@ -129,7 +136,11 @@ function __ghostty_precmd() {
     # readline redraws (e.g., vi mode switches, Ctrl-L). The initial
     # 133;A with fresh-line is emitted once via printf below.
     PS1='\[\e]133;P;k=i\a\]'$PS1'\[\e]133;B\a\]'
-    PS2='\[\e]133;P;k=s\a\]'$PS2'\[\e]133;B\a\]'
+    # Gmux: `read` and other programs show PS2 without expanding it, where markers
+    # must neither show up as text nor act. So each starts as an empty OSC 133, which
+    # terminals ignore. A prompt expands the \a that ends it and the \e that starts the
+    # real marker. Otherwise, both are part of one longer sequence that is ignored too.
+    PS2=$'\001\e]133;\\a\\e]133;P;k=s\a\002'$PS2$'\001\e]133;\\a\\e]133;B\a\002'
 
     # Bash doesn't redraw the leading lines in a multiline prompt so we mark
     # the start of each line (after each newline) as a secondary prompt. This
@@ -144,12 +155,12 @@ function __ghostty_precmd() {
     fi
 
     # Cursor
-    if [[ "$GHOSTTY_SHELL_FEATURES" == *"cursor"* ]]; then
+    if [[ "${GHOSTTY_SHELL_FEATURES-}" == *"cursor"* ]]; then
       builtin local cursor=5  # blinking bar
-      [[ "$GHOSTTY_SHELL_FEATURES" == *"cursor:steady"* ]] && cursor=6  # steady bar
+      [[ "${GHOSTTY_SHELL_FEATURES-}" == *"cursor:steady"* ]] && cursor=6  # steady bar
 
       [[ "$PS1" != *"\[\e[${cursor} q\]"* ]] && PS1=$PS1"\[\e[${cursor} q\]"
-      [[ "$PS0" != *'\[\e[0 q\]'* ]] && PS0=$PS0'\[\e[0 q\]' # reset
+      [[ "${PS0-}" != *'\[\e[0 q\]'* ]] && PS0+='\[\e[0 q\]' # reset
     fi
     _GHOSTTY_MARKED_PS1="$PS1"
     _GHOSTTY_MARKED_PS2="$PS2"
@@ -193,6 +204,7 @@ function __ghostty_precmd() {
 __ghostty_preexec_hook() {
   PS1="$_GHOSTTY_SAVE_PS1"
   _ghostty_executing=1
+  REPLY=""
 }
 
 # bash-preexec runs its own hooks before the prompt commands that it wrapped.
@@ -214,17 +226,17 @@ __ghostty_hook() {
 
   # End of input, start of output. Bash writes PS0 to stderr, like the prompt.
   # Prompt escapes work even when the user has disabled promptvars.
-  if [[ "$PS0" != *'\e]133;C;\a'* ]]; then PS0+='\e]133;C;\a'; fi
+  if [[ "${PS0-}" != *'\e]133;C;\a'* ]]; then PS0+='\e]133;C;\a'; fi
 
   # Only function substitution, from 5.3 on, can change the shell's variables.
-  # Without promptvars, Bash would print it instead of running it. With stdout
-  # closed, it fails and Bash skips the user's command.
+  # Without promptvars, Bash would print it instead of running it. This form does
+  # not capture stdout, which costs time and fails when stdout is closed.
   if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3) )); then
     # shellcheck disable=SC2016
-    builtin local preexec='${ __ghostty_preexec_hook; }'
-    if ! builtin shopt -q promptvars || [[ ! -e /dev/fd/1 ]]; then
+    builtin local preexec='${|__ghostty_preexec_hook; }'
+    if ! builtin shopt -q promptvars; then
       PS0="${PS0//"$preexec"}"
-    elif [[ "$PS0" != *"$preexec"* ]]; then
+    elif [[ "${PS0-}" != *"$preexec"* ]]; then
       # Keep prompts that were changed while the hook was left out, without the
       # markers of a prompt they were built from.
       _GHOSTTY_SAVE_PS1="${PS1/"$_GHOSTTY_MARKED_PS1"/"$_GHOSTTY_SAVE_PS1"}"
@@ -250,19 +262,30 @@ __ghostty_hook() {
 #
 # The end of the command is reported before the existing prompt commands. Any
 # command would reset PIPESTATUS, so in a string this is a substitution among
-# the arguments of eval, which costs a fork. Its own output is discarded, since a
-# DEBUG trap could print there and eval would run that. Bash 5.1+ restores the
-# statuses for each array entry, so an array gets a separate first entry instead.
+# the arguments of eval. Before Bash 5.3 that costs a fork, which also runs a CHLD
+# trap. An older shell that inherits an exported value could not parse the form
+# without a fork, so that is left out there. In a shell with the prompt hook but not
+# our functions, that form only returns the status. Neither form may add text for eval
+# to run, which a DEBUG trap could print or REPLY could hold. So the output is discarded,
+# and the value of the form without a fork is only a prefix to remove from $?, of which
+# the rest becomes a comment. Bash 5.1+ restores the statuses for each array entry, so
+# an array gets a separate first entry instead.
 # shellcheck disable=SC2128,SC2178,SC2179
 __ghostty_install_prompt_hook() {
   builtin local command="${PROMPT_COMMAND-}" quote="'" escaped="'\\''"
   builtin local start="eval '# Gmux" end=$'\n'"__ghostty_hook '\"\$?\"' 2>/dev/null'"
   # shellcheck disable=SC2016
-  builtin local finish=' $({ builtin eval "__ghostty_command_end $?; builtin exit $?"; } >/dev/null 2>&1)'
+  builtin local fork=' $({ builtin eval "__ghostty_command_end $?; builtin exit $?"; } >/dev/null 2>&1)'
+  # shellcheck disable=SC2016
+  builtin local substitution=' "#${?#"${|{ "${_ghostty_command_end-return}" "$?" ${_ghostty_command_end+"$_"} || return; } >/dev/null 2>&1; }"}"'
+  builtin local finish="$fork"
   # Bash 5.1+ runs every array entry, and older versions only the first.
   builtin local runs="$command" attributes=""
   if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
-    runs="${PROMPT_COMMAND[*]-}" attributes="${PROMPT_COMMAND@a}"
+    runs="${PROMPT_COMMAND[*]-}" attributes="${PROMPT_COMMAND[*]+${PROMPT_COMMAND@a}}"
+    if (( BASH_VERSINFO[0] > 5 || BASH_VERSINFO[1] >= 3 )) && [[ "$attributes" != *x* ]]; then
+      finish="$substitution"
+    fi
   fi
 
   __ghostty_install_bash_preexec_hook
@@ -271,7 +294,8 @@ __ghostty_install_prompt_hook() {
     # around it are wrapped together with the original. bash-preexec keeps the
     # status, and needs its own commands to stay outside.
     builtin local before="${command%%"$start"*}" after="${command#*"$end"}"
-    after="${after#"$finish"}"
+    after="${after#"$fork"}"
+    after="${after#"$substitution"}"
     command="${command#*"$start"}"
     command="${command%%"$end"*}"
     command="${command#*$'\n'}"

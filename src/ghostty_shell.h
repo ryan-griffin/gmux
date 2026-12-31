@@ -252,6 +252,7 @@ static int shell_output_track(GmuxEngine *e, OutputAnchor *anchor, GhosttyPoint 
     if (result) { shell_output_clear(anchor); return result; }
     anchor->prompt_id = 0;
     anchor->rewrite = e->prompt_rewrites;
+    anchor->continued = false;
     if (point.tag == GHOSTTY_POINT_TAG_ACTIVE) {
         if (e->prompt_count) anchor->prompt_id = shell_prompt(e, e->prompt_count - 1)->id;
     } else {
@@ -309,26 +310,31 @@ static void shell_output_end(GmuxEngine *e, GhosttyPoint point) {
     }
     if (text) {
         point.value.coordinate.x = ref.x;
-        if (!cursor) {
-            ref.x = 0;
-            e->output_end.returned = true;
-            e->output_end.first = shell_character(&ref);
-        }
+        ref.x = cursor;
+        e->output_end.returned = true;
+        e->output_end.column = cursor;
+        e->output_end.cols = cols;
+        e->output_end.character = shell_character(&ref);
     } else if (cursor) point.value.coordinate.x--;
     else e->output_end.before = true;
     e->output_end.set = !shell_track(e, &e->output_end.point, point);
 }
 
-// Leave out a row that a hook or Zsh's end-of-line mark has written over.
+// Leave out text that a hook or Zsh's end-of-line mark has written over.
 static void shell_output_end_check(GmuxEngine *e) {
     GhosttyGridRef ref = {0};
+    uint16_t cols = 0;
     if (!e->output_end.set || !e->output_end.returned ||
+        ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_COLS, &cols) ||
         ghostty_tracked_grid_ref_snapshot(e->output_end.point, &ref)) return;
-    ref.x = 0;
-    if (shell_character(&ref) == e->output_end.first) return;
+    // A reflow can move other text to this column, but not to the first one.
+    if (e->output_end.column && e->output_end.cols != cols) return;
+    ref.x = e->output_end.column;
+    if (shell_character(&ref) == e->output_end.character) return;
     // The first cell stays on this row through a reflow.
+    if (ref.x) ref.x--;
+    else e->output_end.before = true;
     GhosttyPoint row = {.tag = GHOSTTY_POINT_TAG_SCREEN};
-    e->output_end.before = true;
     e->output_end.returned = false;
     e->output_end.set = !ghostty_terminal_point_from_grid_ref(
         e->terminal, &ref, row.tag, &row.value.coordinate) &&
@@ -441,7 +447,10 @@ static void semantic_prompt(GhosttyTerminal terminal, void *ud,
         break;
     case GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START:
         // Repeated C markers must not move the start of an existing output.
+        // One after a secondary prompt means that Bash ran the rest of a paste.
+        // Zsh's vared shows such a prompt too, but no marker follows its input.
         if (!e->output_open) shell_output_track(e, &e->output, point);
+        else if (e->auxiliary_prompt) e->output.continued = true;
         e->output_open = true;
         e->output_end.set = false;
         e->prompt_executed = true;
@@ -526,6 +535,26 @@ static bool shell_prompt_shown(GhosttyTrackedGridRef anchor) {
         (!ghostty_tracked_grid_ref_snapshot(anchor, &ref) && !shell_output_cell(&ref));
 }
 
+// Move the end of a selection back to the last cell with text, like libghostty.
+static GhosttyResult shell_output_trim(GmuxEngine *e, GhosttyPointCoordinate start,
+    GhosttyPointCoordinate last, GhosttyPointCoordinate *end) {
+    for (;; last = (GhosttyPointCoordinate){UINT16_MAX, last.y - 1}) {
+        GhosttyPoint row = {.tag = GHOSTTY_POINT_TAG_SCREEN, .value.coordinate = {0, last.y}};
+        GhosttyGridRef cell = {0};
+        uint16_t cols = 0;
+        if (ghostty_terminal_grid_ref(e->terminal, row, &cell) ||
+            ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_COLS, &cols)) return GHOSTTY_NO_VALUE;
+        if (last.x >= cols) last.x = cols - 1;
+        for (uint32_t x = last.x + 1u; x--;) {
+            cell.x = (uint16_t)x;
+            if (!shell_has_text(&cell)) continue;
+            *end = (GhosttyPointCoordinate){(uint16_t)x, last.y};
+            return GHOSTTY_SUCCESS;
+        }
+        if (last.y <= start.y) return GHOSTTY_NO_VALUE;
+    }
+}
+
 // Stop before text that prompt hooks printed after the command at start.
 static GhosttyResult shell_output_exclude_hooks(GmuxEngine *e, const GhosttyGridRef *ref,
     GhosttyPointCoordinate start, GhosttyPointCoordinate *end) {
@@ -557,22 +586,7 @@ static GhosttyResult shell_output_exclude_hooks(GmuxEngine *e, const GhosttyGrid
         ghostty_terminal_point_from_grid_ref(e->terminal, ref, GHOSTTY_POINT_TAG_SCREEN, &target) ||
         target.y > last.y) return GHOSTTY_NO_VALUE;
     if (!shell_point_before(last, *end)) return GHOSTTY_SUCCESS;
-    // Trim trailing blanks, like libghostty. The output starts with text.
-    for (;; last = (GhosttyPointCoordinate){UINT16_MAX, last.y - 1}) {
-        GhosttyPoint row = {.tag = GHOSTTY_POINT_TAG_SCREEN, .value.coordinate = {0, last.y}};
-        GhosttyGridRef cell = {0};
-        uint16_t cols = 0;
-        if (ghostty_terminal_grid_ref(e->terminal, row, &cell) ||
-            ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_COLS, &cols)) return GHOSTTY_NO_VALUE;
-        if (last.x >= cols) last.x = cols - 1;
-        for (uint32_t x = last.x + 1u; x--;) {
-            cell.x = (uint16_t)x;
-            if (!shell_has_text(&cell)) continue;
-            *end = (GhosttyPointCoordinate){(uint16_t)x, last.y};
-            return GHOSTTY_SUCCESS;
-        }
-        if (last.y <= start.y) return GHOSTTY_NO_VALUE;
-    }
+    return shell_output_trim(e, start, last, end);
 }
 
 // Select the output of the command that contains a cell, in screen coordinates.
@@ -599,7 +613,29 @@ static GhosttyResult shell_output_select(GmuxEngine *e, OutputAnchor *anchor,
     GhosttyPointCoordinate *start, GhosttyPointCoordinate *end) {
     GhosttyGridRef ref = {0};
     if (!shell_output_get(e, anchor, &ref)) return GHOSTTY_NO_VALUE;
-    return shell_output_at(e, &ref, start, end);
+    if (!anchor->continued) return shell_output_at(e, &ref, start, end);
+    // Bash asked for more input after running the first commands of a paste.
+    // libghostty stops at that prompt, so select all rows up to the next command.
+    if (ghostty_terminal_point_from_grid_ref(e->terminal, &ref, GHOSTTY_POINT_TAG_SCREEN, start))
+        return GHOSTTY_INVALID_VALUE;
+    GhosttyPointCoordinate last = {UINT16_MAX, 0};
+    size_t i = shell_prompt_below(e, start->y), total = 0;
+    if (i < e->prompt_count) {
+        if (ghostty_tracked_grid_ref_point(shell_prompt(e, i)->point, GHOSTTY_POINT_TAG_SCREEN, &last))
+            return GHOSTTY_NO_VALUE;
+        last.x = UINT16_MAX;
+    } else if (e->prompt_count && shell_prompt(e, e->prompt_count - 1)->id != anchor->prompt_id) {
+        return GHOSTTY_NO_VALUE; // the next prompt is at or above the start
+    } else if (ghostty_terminal_get(e->terminal, GHOSTTY_TERMINAL_DATA_TOTAL_ROWS, &total)) {
+        return GHOSTTY_INVALID_VALUE;
+    } else last.y = (uint32_t)total;
+    if (last.y <= start->y) return GHOSTTY_NO_VALUE;
+    last.y--;
+    GhosttyResult result = shell_output_trim(e, *start, last, end);
+    // Start at the first row with text, also like libghostty.
+    while (!result && shell_output_trim(e, *start,
+        (GhosttyPointCoordinate){UINT16_MAX, start->y}, &last)) *start = (GhosttyPointCoordinate){0, start->y + 1};
+    return result ? result : shell_output_exclude_hooks(e, &ref, *start, end);
 }
 
 int gmux_engine_select_output(GmuxEngine *e, uint8_t target, uint16_t x, uint32_t y) {

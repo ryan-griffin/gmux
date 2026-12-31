@@ -124,16 +124,16 @@ typedef struct {
 // clamps an erased partial page's tracked references to its first cell.
 typedef struct {
     GhosttyTrackedGridRef point, guard;
-    uint64_t prompt_id, rewrite;
+    uint64_t prompt_id, rewrite : 63, continued : 1;
 } OutputAnchor;
 // The end of the preceding command's output is kept only when a prompt hook may
 // have printed between it and the prompt. It is the last cell of the output, or
 // a cell in the first row after it when end_before is set.
 typedef struct { GhosttyTrackedGridRef point, end; uint64_t id : 63, end_before : 1; } PromptAnchor;
 // The end of the output since the last prompt. An unset end keeps its handle. If
-// the cursor returned to the start of a row with text, a hook can overwrite it,
-// so remember the first character to notice that.
-typedef struct { GhosttyTrackedGridRef point; bool set, before, returned; uint32_t first; } OutputEnd;
+// the cursor moved back over text, a hook can overwrite that text, so remember the
+// character at the cursor to notice that.
+typedef struct { GhosttyTrackedGridRef point; bool set, before, returned; uint16_t column, cols; uint32_t character; } OutputEnd;
 
 struct GmuxEngine {
     GhosttyTerminal terminal;
