@@ -229,6 +229,15 @@ with AppFixture(dict(desktop_notifications=False, show_pane_titles=True), prefix
         time.sleep(1.2)
         type_text("end\n")
         main.expect("back\nnext\nlast\nend\n", "A discarded accent changed later input")
+        # One that was typed before the shortcut stays in its line.
+        type_text("x´")
+        shortcut("w")
+        wait_for(lambda: not focused(main.pane))
+        time.sleep(.6)
+        native.tap(ESCAPE)
+        wait_for(lambda: focused(main.pane))
+        type_text("e\n")
+        main.expect("back\nnext\nlast\nend\nxé\n", "The line lost its accent")
 
     with scenario("input typed while a pane closes reaches the pane that takes over once, in order"):
         for confirm in (False, True):
@@ -302,16 +311,16 @@ with AppFixture(dict(desktop_notifications=False, show_pane_titles=True), prefix
             expect_file(f"{name}-next", f"{name}: Input stayed blocked")
             left = {p.name for p in fixture.home.glob(f"{name}*")}
             assert left == {f"{name}-next"}, f"{name}: Part of a command ran: {left}"
-        # An accent typed just before New Tab must not change the command for the new pane.
+        # An accent typed just before New Tab stays out of the command for the new pane.
         before = panes()
         type_text("´")
         with delayed_saves(fixture):
             shortcut("t")
-            type_text("touch new1; touch new2\ntouch new-next\n")
+            type_text("touch new1; touch new2\n")
             time.sleep(.2)
         pane, = created_since(before)
-        expect_file("new-next", "Input stayed blocked")
-        assert not list(fixture.home.glob("new?")), "Part of a command ran"
+        expect_file("new2", "The command did not run")
+        assert (fixture.home / "new1").exists(), "Part of a command ran"
         close(pane)
         close(shell)
         select(main.pane)
@@ -335,30 +344,21 @@ with AppFixture(dict(desktop_notifications=False, show_pane_titles=True), prefix
         close(shell)
         select(main.pane)
 
-    with scenario("an accent left in another pane does not affect the line being typed"):
+    with scenario("accents stay in their own line while another tab closes"):
         shell, left = new_tab("Shell"), new_tab("Left")
         type_text("´")
         time.sleep(.2)
         select(shell)
+        type_text("touch a´")
         with delayed_saves(fixture):
             close_in_background(left)
-            type_text("touch aban")
+            type_text("eb´")
             time.sleep(.2)
             assert left in panes()
         wait_for(lambda: left not in shown())
-        type_text("doned\n")
-        expect_file("abandoned", "The line was discarded")
-        # Nor does one left in the pane that takes over.
-        type_text("´")
         time.sleep(.2)
-        closing = new_tab("Closing")
-        with delayed_saves(fixture):
-            shortcut("w")
-            type_text("touch tak")
-            time.sleep(.2)
-        wait_for(lambda: closing not in shown())
-        type_text("eover\n")
-        expect_file("takeover", "The earlier accent changed the line")
+        type_text("ec\n")
+        expect_file("aébéc", "The line was discarded or lost an accent")
         close(shell)
         select(main.pane)
 

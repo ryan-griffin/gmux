@@ -31,8 +31,6 @@ impl Ui {
             }
         });
         let weak = Rc::downgrade(self);
-        let holds = weak.clone();
-        let composes = weak.clone();
         Ok(Terminal::new(
             id,
             session,
@@ -44,17 +42,7 @@ impl Ui {
                 keyboard: self.keyboard.clone(),
                 clipboard: self.clipboard.clone(),
                 on_input,
-                hold: Rc::new(move |pane, key| {
-                    holds.upgrade().is_some_and(|ui| match key {
-                        Some(key) => ui.hold_key(Some(pane), key),
-                        None => ui.discard_input(Some(pane)),
-                    })
-                }),
-                on_compose: Rc::new(move |composing| {
-                    if let Some(ui) = composes.upgrade() {
-                        ui.composition_changed(composing);
-                    }
-                }),
+                hold: Rc::new(weak.clone()),
                 on_error: Rc::new(move |pane, source, summary, details| {
                     if let Some(ui) = weak.upgrade() {
                         ui.pane_error(pane, source, summary, details);
@@ -605,7 +593,9 @@ impl Ui {
         let focused = self.focus_widget();
         // Its terminal cannot notice the focus leaving while it is being removed.
         let closing = self.pane(Some(id))?;
-        closing.discard_composition(closing.area.has_focus());
+        if closing.area.has_focus() {
+            closing.stop_composing(true);
+        }
         self.sessions.borrow_mut().close(id);
         let was_active = self.active.get() == Some(tab);
         let remaining = {

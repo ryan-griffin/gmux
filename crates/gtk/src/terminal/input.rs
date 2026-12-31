@@ -433,9 +433,10 @@ impl Terminal {
         let weak = Rc::downgrade(self);
         focus.connect_enter(move |_| {
             if let Some(t) = weak.upgrade() {
-                t.im.focus_in();
-                // An earlier composition can still be open here.
-                (t.on_compose)(t.composes());
+                t.hold.focus_moves(false);
+                if t.hold.input_method(t.id).is_none() {
+                    t.im.focus_in();
+                }
                 if t.session.borrow().mode(1004) {
                     let _ = t.session.borrow().report_focus(true);
                 }
@@ -445,9 +446,7 @@ impl Terminal {
         let weak = Rc::downgrade(self);
         focus.connect_leave(move |_| {
             if let Some(t) = weak.upgrade() {
-                t.discard_composition(true);
-                t.im.focus_out();
-                (t.on_compose)(false);
+                t.stop_composing(false);
                 if t.session.borrow().mode(1004) {
                     let _ = t.session.borrow().report_focus(false);
                 }
@@ -502,12 +501,32 @@ impl Terminal {
         }
     }
 
+    /// Take text from an input method.
+    pub(crate) fn commit(&self, text: &str) {
+        (self.on_input)();
+        self.clear_selection_for_key();
+        // Only a synchronous, unchanged text commit belongs to this
+        // physical key. Composition and asynchronous commits are text
+        // input, with no stale key identity, modifiers, or repeat action.
+        if let Some((key, layout, mods, action)) = self.pending_key.take()
+            && let Some(cp) = key.to_unicode()
+            && text.len() == cp.len_utf8()
+            && text.starts_with(cp)
+        {
+            self.key_input(
+                key.name().as_deref().unwrap_or(""),
+                layout,
+                mods,
+                action,
+                text,
+            );
+        } else {
+            self.key_input("", KeyLayout::default(), 0, KeyAction::Press, text);
+        }
+    }
+
     pub(super) fn install_keyboard(self: &Rc<Self>, keyboard: Rc<RefCell<KeyboardState>>) {
         let key = gtk::EventControllerKey::new();
-        let pending_key = Rc::new(ValueCell::new(
-            None::<(gdk::Key, KeyLayout, u16, KeyAction)>,
-        ));
-        let pending = pending_key.clone();
         // Input methods can compose and commit text without any key events.
         let weak = Rc::downgrade(self);
         self.im.connect_preedit_start(move |_| {
@@ -517,33 +536,14 @@ impl Terminal {
         });
         let weak = Rc::downgrade(self);
         self.im.connect_preedit_changed(move |_| {
-            if let Some(t) = weak.upgrade().filter(|t| t.area.has_focus()) {
-                (t.on_compose)(t.composes());
+            if let Some(t) = weak.upgrade() {
+                t.hold.composition_changed(t.composes());
             }
         });
         let weak = Rc::downgrade(self);
         self.im.connect_commit(move |_, text| {
             if let Some(t) = weak.upgrade() {
-                (t.on_input)();
-                t.clear_selection_for_key();
-                // Only a synchronous, unchanged text commit belongs to this
-                // physical key. Composition and asynchronous commits are text
-                // input, with no stale key identity, modifiers, or repeat action.
-                if let Some((key, layout, mods, action)) = pending.take()
-                    && let Some(cp) = key.to_unicode()
-                    && text.len() == cp.len_utf8()
-                    && text.starts_with(cp)
-                {
-                    t.key_input(
-                        key.name().as_deref().unwrap_or(""),
-                        layout,
-                        mods,
-                        action,
-                        text,
-                    );
-                } else {
-                    t.key_input("", KeyLayout::default(), 0, KeyAction::Press, text);
-                }
+                t.commit(text);
             }
         });
         let weak = Rc::downgrade(self);
@@ -618,9 +618,11 @@ impl Terminal {
                     | gdk::ModifierType::SUPER_MASK,
             ) && let Some(event) = controller.current_event()
             {
-                pending_key.set(Some((key, layout, encoded_modifiers, action)));
-                let filtered = t.im.filter_keypress(&event);
-                let committed = pending_key.take().is_none();
+                let other = t.hold.input_method(t.id);
+                let im = other.as_ref().unwrap_or(&t.im);
+                (t.pending_key).set(Some((key, layout, encoded_modifiers, action)));
+                let filtered = im.filter_keypress(&event);
+                let committed = t.pending_key.take().is_none();
                 if filtered || committed {
                     return glib::Propagation::Stop;
                 }

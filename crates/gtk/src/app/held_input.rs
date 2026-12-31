@@ -4,10 +4,15 @@
 //! action can change that place, it receives the whole queue before GTK handles another
 //! event. If the place becomes unclear, the queue is discarded with the rest of its line, so
 //! that no command runs in part.
+//!
+//! Text being composed belongs to the line where its composition started. A terminal's input
+//! method therefore only composes for that terminal, and the window's own one for a place that
+//! an action still decides. A composition cannot move, so its held line is discarded with it
+//! if the focus or the action ends it.
 use super::dialogs::Closing;
 use super::*;
 use crate::client::control::CommandOutput;
-use crate::terminal::HeldKey;
+use crate::terminal::{HeldKey, HoldInput};
 use std::time::Instant;
 
 /// How long typing pauses before it no longer continues a discarded line.
@@ -39,8 +44,10 @@ pub(super) struct HeldInput {
     composing: bool,
     /// An alert received the start of that line, and the user was not told.
     unreported: bool,
-    /// Composes text while no terminal has the focus to do so.
+    /// Composes text for the place that an action decides.
     im: Option<gtk::IMMulticontext>,
+    /// Whether it does so instead of the terminal that has the focus.
+    replaces_im: bool,
 }
 impl HeldInput {
     fn next_id(&mut self) -> u64 {
@@ -95,6 +102,14 @@ impl Ui {
             Closing::Quit => !self.focus_edits_text(),
         }
     }
+    /// Whether pending actions send what is typed in `pane` elsewhere.
+    fn redirects(&self, held: &HeldInput, pane: Option<PaneRef>) -> bool {
+        let focus = self.focus_serial();
+        (held.actions.iter()).any(|action| match action.closing {
+            Some(closing) => self.closes(closing, pane),
+            None => action.focus == focus,
+        })
+    }
     /// Whether pending actions decide where keys typed in `pane` go, and close that pane or,
     /// without one, the widget that has the focus.
     fn undecided(&self, held: &HeldInput, pane: Option<PaneRef>) -> Option<bool> {
@@ -124,12 +139,6 @@ impl Ui {
         {
             held.continues_discarded(false);
         }
-    }
-    /// Text being composed changed, possibly without a key, and ends if `composing` is false.
-    pub(super) fn composition_changed(&self, composing: bool) {
-        let mut held = self.held.borrow_mut();
-        held.continues_discarded(false);
-        held.composing = composing;
     }
     fn focus_edits_text(&self) -> bool {
         self.focus_widget()
@@ -220,17 +229,18 @@ impl Ui {
     /// Hold keys until an action finishes. Returns nothing if the same one is pending.
     pub(super) fn begin_action(self: &Rc<Self>, closing: Option<Closing>) -> Option<u64> {
         let focus = self.focus_serial();
-        let mut held = self.held.borrow_mut();
-        if closing.is_some() && held.actions.iter().any(|a| a.closing == closing) {
+        if closing.is_some() && (self.held.borrow().actions.iter()).any(|a| a.closing == closing) {
             return None;
         }
         // Earlier keys were for another place.
-        let discarded = held.discard();
+        let mut discarded = self.end_composing();
+        let mut held = self.held.borrow_mut();
+        discarded |= held.discard();
         let id = held.next_id();
         held.actions.push(Action { id, closing, focus });
         drop(held);
-        if let Some(pane) = self.active_pane() {
-            pane.discard_composition(pane.area.has_focus());
+        if let Some(pane) = self.active_pane().filter(|pane| pane.area.has_focus()) {
+            self.input_method(pane.id);
         }
         if discarded {
             self.report_discarded();
@@ -254,12 +264,13 @@ impl Ui {
             known &= shown == Some(created);
             (held.pane, held.closing) = (Some(created), false);
         }
-        if (known || held.keys.is_empty()) && self.undecided(&held, shown).is_some() {
+        let redirects = self.redirects(&held, shown);
+        drop(held);
+        let composing = !redirects && self.end_composing();
+        let mut held = self.held.borrow_mut();
+        if !composing && (known || held.keys.is_empty()) && self.undecided(&held, shown).is_some() {
             return;
         }
-        drop(held);
-        let composing = self.end_composing();
-        let mut held = self.held.borrow_mut();
         // The window chose the pane that takes over from a closed one.
         let took_over = held.closing && held.pane.is_none_or(|pane| self.pane(Some(pane)).is_err());
         let focus = self.focus_widget();
@@ -272,30 +283,56 @@ impl Ui {
         if let Some(pane) = pane {
             let keys = std::mem::take(&mut held.keys);
             drop(held);
-            if !keys.is_empty() {
-                // An accent left here earlier is not part of this line.
-                pane.discard_composition(false);
-            }
             for key in keys {
                 pane.send_key(&key);
             }
         } else if held.discard() || composing {
-            if composing {
-                held.discarding = Some(Instant::now());
-            }
             drop(held);
             self.report_discarded();
         }
     }
-    /// Stop composing text without a terminal. Returns whether that lost any.
+    /// The window's input method, if keys typed in `pane` are for another place.
+    fn input_method(&self, pane: PaneRef) -> Option<gtk::IMMulticontext> {
+        if self.held.borrow().actions.is_empty() {
+            return None;
+        }
+        let mut held = self.held.borrow_mut();
+        let im = held.im.clone()?;
+        if !self.redirects(&held, Some(pane)) {
+            return None;
+        }
+        let replaced = std::mem::replace(&mut held.replaces_im, true);
+        drop(held);
+        if !replaced {
+            if let Ok(pane) = self.pane(Some(pane)) {
+                pane.use_input_method(false);
+            }
+            im.focus_in();
+            self.held.borrow_mut().composing = false;
+        }
+        Some(im)
+    }
+    /// Stop composing text for a place that an action decides. If that loses any, discard its
+    /// line and return true.
     fn end_composing(&self) -> bool {
-        let im = self.held.borrow().im.clone();
-        im.is_some_and(|im| {
-            let composing = !im.preedit_string().0.is_empty();
-            im.focus_out();
-            im.reset();
-            composing
-        })
+        let Some(im) = self.held.borrow().im.clone() else {
+            return false;
+        };
+        let lost = !im.preedit_string().0.is_empty();
+        if lost {
+            let mut held = self.held.borrow_mut();
+            held.keys.clear();
+            held.discarding = Some(Instant::now());
+        }
+        im.focus_out();
+        im.reset();
+        if std::mem::take(&mut self.held.borrow_mut().replaces_im) {
+            self.held.borrow_mut().composing = false;
+            if let Some(pane) = self.active_pane().filter(|pane| pane.area.has_focus()) {
+                pane.use_input_method(true);
+            }
+        }
+        lost
     }
     /// Take the keys that a close action's confirmation receives. The action stays pending.
     pub(super) fn take_held(&self, id: u64) -> Vec<HeldKey> {
@@ -405,14 +442,17 @@ impl Ui {
         let weak = Rc::downgrade(self);
         im.connect_commit(move |_, text| {
             if let Some(ui) = weak.upgrade() {
-                ui.hold_key(None, &|| HeldKey::from_text(text));
+                let pane = (ui.active_pane()).filter(|pane| pane.area.has_focus());
+                if let Some(pane) = pane {
+                    pane.commit(text);
+                } else {
+                    ui.hold_key(None, &|| HeldKey::from_text(text));
+                }
             }
         });
         let weak = Rc::downgrade(self);
         im.connect_preedit_changed(move |im| {
-            if let Some(ui) = weak.upgrade() {
-                ui.composition_changed(!im.preedit_string().0.is_empty());
-            }
+            weak.composition_changed(!im.preedit_string().0.is_empty());
         });
         self.held.borrow_mut().im = Some(im.clone());
         let keys = gtk::EventControllerKey::new();
@@ -451,5 +491,46 @@ impl Ui {
             hold(keys, key);
         });
         self.window.add_controller(keys);
+    }
+}
+
+impl HoldInput for std::rc::Weak<Ui> {
+    fn hold(&self, pane: PaneRef, key: &dyn Fn() -> HeldKey) -> bool {
+        self.upgrade()
+            .is_some_and(|ui| ui.hold_key(Some(pane), key))
+    }
+    fn refuse_paste(&self, pane: PaneRef) -> bool {
+        self.upgrade()
+            .is_some_and(|ui| ui.discard_input(Some(pane)))
+    }
+    fn input_method(&self, pane: PaneRef) -> Option<gtk::IMMulticontext> {
+        self.upgrade()?.input_method(pane)
+    }
+    fn composition_changed(&self, composing: bool) {
+        if let Some(ui) = self.upgrade() {
+            let mut held = ui.held.borrow_mut();
+            held.continues_discarded(false);
+            held.composing = composing;
+        }
+    }
+    fn focus_moves(&self, composes: bool) -> bool {
+        let Some(ui) = self.upgrade() else {
+            return false;
+        };
+        let mut held = ui.held.borrow_mut();
+        // While the window composes, the terminal keeps an unrelated earlier composition.
+        let held_line = composes
+            && !held.replaces_im
+            && (!held.keys.is_empty() || held.continues_discarded(false));
+        if held_line {
+            held.keys.clear();
+            held.discarding = Some(Instant::now());
+        }
+        held.composing = false;
+        drop(held);
+        if ui.end_composing() || held_line {
+            ui.report_discarded();
+        }
+        held_line
     }
 }
