@@ -37,6 +37,33 @@ pub fn pane_method(method: &str) -> bool {
     )
 }
 
+/// The option that names a request's target explicitly.
+pub fn target_option(method: &str) -> &'static str {
+    if pane_method(method) {
+        "--pane"
+    } else {
+        "--tab"
+    }
+}
+
+/// Take the identity a local request expects its daemon to have. Pane and tab IDs
+/// repeat across daemons, so the receiver passes this to `ensure_expected_daemon`.
+pub fn take_expected_daemon(request: &mut serde_json::Value) -> anyhow::Result<Option<DaemonId>> {
+    request
+        .as_object_mut()
+        .and_then(|fields| fields.remove("daemon"))
+        .map(|daemon| serde_json::from_value(daemon).context("Invalid daemon identity"))
+        .transpose()
+}
+
+pub fn ensure_expected_daemon(expected: DaemonId, daemon: DaemonId) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        expected == daemon,
+        "The target belongs to another daemon; select one on this daemon with an explicit --pane or --tab"
+    );
+    Ok(())
+}
+
 /// Reject destination fields that this request cannot honor. Ignoring one would
 /// run the command on whichever daemon received it. Internal requests nest another
 /// request, whose own type ignores extra fields on methods without any.
@@ -416,6 +443,11 @@ impl Request {
             .as_str()
             .context("Request requires a method")?;
         reject_destination(&value)?;
+        // Receivers that check this field take it first. Never ignore it.
+        anyhow::ensure!(
+            value.get("daemon").is_none(),
+            "Only local requests accept a daemon field"
+        );
         Ok(if Command::supports(method) {
             Self::Layout(serde_json::from_value(value)?)
         } else if matches!(method, "state" | "busy" | "copy" | "scrollback") {
@@ -572,6 +604,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_expected_daemon_is_checked_or_refused_but_never_ignored() {
+        let [own, other] = [1, 2].map(|byte| DaemonId::from_bytes([byte; 16]));
+        let mut body = json!({"method":"send", "pane":2, "text":"hello", "daemon":own});
+        assert!(Request::decode(body.clone()).is_err());
+        assert_eq!(take_expected_daemon(&mut body).unwrap(), Some(own));
+        assert!(Request::decode(body.clone()).is_ok());
+        assert!(ensure_expected_daemon(own, own).is_ok());
+        assert!(ensure_expected_daemon(own, other).is_err());
+        body["daemon"] = json!(null);
+        assert!(take_expected_daemon(&mut body).is_err());
     }
 
     #[test]

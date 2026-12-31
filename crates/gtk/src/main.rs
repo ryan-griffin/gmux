@@ -21,10 +21,14 @@ type LayoutCommand = crate::client::control::Command<u64, u64>;
 use crate::client::model;
 use clap::{Parser, Subcommand, parser::ValueSource};
 use gmux_client::{
-    cli::{TerminalCommand, View, inherits_target, print_response},
+    cli::{TerminalCommand, View, expect_calling_daemon, inherits_target, print_response},
     ipc,
 };
-use gmux_protocol::{control::pane_method, directory::Directory, theme};
+use gmux_protocol::{
+    control::{pane_method, target_option},
+    directory::Directory,
+    theme,
+};
 use serde::Deserialize as _;
 use std::{
     ffi::{OsStr, OsString},
@@ -363,6 +367,9 @@ fn main() -> anyhow::Result<()> {
             Command::Rpc { request } => gmux_protocol::json::parse(request.as_bytes())?,
         };
         resolve_directory(&mut request)?;
+        if source == Some(ValueSource::EnvVariable) && cli.connection.as_deref() == Some("local") {
+            expect_calling_daemon(&mut request)?;
+        }
         let response = if inherited && matches!(request["method"].as_str(), Some("read" | "links"))
         {
             crate::client::ipc::inspect_local(request)?
@@ -385,8 +392,8 @@ fn main() -> anyhow::Result<()> {
                 } else {
                     anyhow::ensure!(
                         !inherits_target(method) || source == Some(ValueSource::CommandLine),
-                        "Remote commands require an explicit --{}",
-                        if pane_method(method) { "pane" } else { "tab" }
+                        "Remote commands require an explicit {}",
+                        target_option(method)
                     );
                 }
                 anyhow::ensure!(

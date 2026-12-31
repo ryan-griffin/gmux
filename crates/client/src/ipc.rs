@@ -414,39 +414,6 @@ impl Endpoint {
         .await?
         .into_snapshot()
     }
-    /// Return only the typed command result. Local commands avoid transferring
-    /// an execution snapshot; TCP replies are reduced at the control API boundary.
-    pub fn command_result(
-        &self,
-        command: gmux_protocol::control::Command,
-        cancellation: Option<&Cancellation>,
-    ) -> anyhow::Result<gmux_protocol::control::CommandOutcome> {
-        runtime::block_on(self.command_result_async(command, cancellation))
-    }
-    pub async fn command_result_async(
-        &self,
-        command: gmux_protocol::control::Command,
-        cancellation: Option<&Cancellation>,
-    ) -> anyhow::Result<gmux_protocol::control::CommandOutcome> {
-        let context = RequestContext::from_cancellation(cancellation);
-        runtime::cancellable(cancellation, self.command_result_inner(command, &context)).await
-    }
-    async fn command_result_inner(
-        &self,
-        command: gmux_protocol::control::Command,
-        context: &RequestContext,
-    ) -> anyhow::Result<gmux_protocol::control::CommandOutcome> {
-        match self
-            .execute_control_request_inner(
-                gmux_protocol::control::Request::Layout(command),
-                context,
-            )
-            .await?
-        {
-            ExecutionReply::Outcome(outcome) => Ok(outcome),
-            _ => anyhow::bail!("Expected a command outcome reply"),
-        }
-    }
     /// Stop execution and return after this daemon has shut down. With `if_idle`, a
     /// busy pane keeps it running and the reply's `ok` is false.
     pub fn stop(

@@ -2,8 +2,12 @@
 mod output;
 pub use output::{View, print_response};
 
+use anyhow::Context as _;
 use clap::parser::ValueSource;
-use gmux_protocol::control::{PaneRequest, pane_method};
+use gmux_protocol::{
+    control::{PaneRequest, pane_method, target_option},
+    model::DaemonId,
+};
 use serde_json::Value;
 type TabCommand = gmux_protocol::control::TabCommand;
 
@@ -38,6 +42,25 @@ pub fn parse<T: clap::Parser>() -> anyhow::Result<(T, Option<ValueSource>)> {
 /// Whether an omitted target could be inherited from the calling shell.
 pub fn inherits_target(method: &str) -> bool {
     pane_method(method) || matches!(method, "move" | "rename" | "reset-name")
+}
+
+/// The daemon that owns the calling shell's pane and tab.
+pub fn calling_daemon() -> Option<DaemonId> {
+    std::env::var("GMUX_DAEMON").ok()?.parse().ok()
+}
+
+/// Make the receiver refuse a target inherited from the calling shell unless that
+/// shell belongs to the daemon it addresses.
+pub fn expect_calling_daemon(request: &mut Value) -> anyhow::Result<()> {
+    let method = request["method"].as_str().unwrap_or_default();
+    let daemon = calling_daemon().with_context(|| {
+        format!(
+            "Cannot tell which daemon the calling shell's target belongs to, because GMUX_DAEMON is missing or invalid; use an explicit {}",
+            target_option(method)
+        )
+    })?;
+    request["daemon"] = serde_json::to_value(daemon)?;
+    Ok(())
 }
 
 #[derive(clap::Subcommand)]

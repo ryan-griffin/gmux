@@ -125,6 +125,31 @@ with AppFixture(prefix="gmux-execution-", env={"GTK_A11Y": "none"}) as fixture:
             subprocess.run([str(cargo_binary("gmux")), "close", "--tab", str(disposable["tab"])],
                            env=dict(env, GMUX_PANE=str(pane)), check=True, timeout=10)
             assert len(cli("list")["tabs"]) == 1
+            # An inherited target counts only on the daemon its shell belongs to.
+            identity = rpc("status")["daemon"]
+            tab = first["tab"]
+            def inside(owner, *args):
+                shell = dict(env, GMUX_PANE=str(pane), GMUX_TAB=str(tab))
+                shell.pop("GMUX_DAEMON", None)
+                if owner:
+                    shell["GMUX_DAEMON"] = owner
+                return subprocess.run([str(cargo_binary("gmux")), *args], env=shell, capture_output=True, text=True, timeout=10)
+            def execution():
+                return rpc("_state", client=False)["execution"]
+            before = execution()
+            for owner, reason in (("0" * 32, "another daemon"), (None, "GMUX_DAEMON is missing")):
+                for attempt in (("split",), ("send", "WRONG"), ("read",), ("links",), ("notify", "Wrong"), ("close",),
+                                ("rename", "Wrong"), ("rename", "--reset"), ("info",), ("output",),
+                                ("--connection", "local", "close")):
+                    refused = inside(owner, *attempt)
+                    option = "--tab" if attempt[0] == "rename" else "--pane"
+                    assert refused.returncode == 1 and reason in refused.stderr and "explicit" in refused.stderr and option in refused.stderr, refused
+            assert execution() == before, "A refused command must not change anything"
+            for owner in ("0" * 32, None):
+                assert inside(owner, "read", "--pane", str(pane)).returncode == 0
+                assert inside(owner, "rename", "--tab", str(tab), "--reset").returncode == 0
+            assert inside(identity, "read").returncode == 0
+            assert inside(identity, "rename", "--reset").returncode == 0
             try:
                 client_socket.accept()
             except BlockingIOError:

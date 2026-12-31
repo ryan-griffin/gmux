@@ -259,7 +259,7 @@ impl Connections {
             .map(|o| o.machine.daemon)
             .with_context(|| format!("Connection {name} does not exist"))
     }
-    fn selected_daemon(&self, connection: Option<&str>) -> anyhow::Result<DaemonId> {
+    pub fn selected_daemon(&self, connection: Option<&str>) -> anyhow::Result<DaemonId> {
         connection
             .map(|name| self.connection_id(name))
             .transpose()?

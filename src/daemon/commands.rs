@@ -68,11 +68,20 @@ pub(super) struct ControlRequest {
     cancellation: Cancellation,
 }
 impl ControlRequest {
-    pub(super) fn decode(request: gmux_platform::unix::ipc::Request) -> Option<Self> {
+    pub(super) fn decode(
+        mut request: gmux_platform::unix::ipc::Request,
+        daemon: DaemonId,
+    ) -> Option<Self> {
         if request.state.is_expired() {
             return None;
         }
-        match Request::decode(request.body) {
+        let body = take_expected_daemon(&mut request.body).and_then(|expected| {
+            if let Some(expected) = expected {
+                ensure_expected_daemon(expected, daemon)?;
+            }
+            Request::decode(request.body)
+        });
+        match body {
             Ok(body) => Some(Self {
                 body,
                 reply: Reply::local(request.reply),
@@ -1068,11 +1077,14 @@ mod tests {
 
         let (reply, rx) = mpsc::sync_channel(1);
         assert!(
-            ControlRequest::decode(gmux_platform::unix::ipc::Request {
-                body: json!({"method":"rename", "tab":1, "name":"Expired"}),
-                reply,
-                state: gmux_platform::unix::ipc::RequestState::with_deadline(Instant::now()),
-            })
+            ControlRequest::decode(
+                gmux_platform::unix::ipc::Request {
+                    body: json!({"method":"rename", "tab":1, "name":"Expired"}),
+                    reply,
+                    state: gmux_platform::unix::ipc::RequestState::with_deadline(Instant::now()),
+                },
+                daemon.id,
+            )
             .is_none()
         );
         assert!(rx.try_recv().is_err());

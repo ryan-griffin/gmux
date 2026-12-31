@@ -461,7 +461,7 @@ pub fn run() -> anyhow::Result<()> {
                     daemon.remote_access.handle(daemon.id, request);
                     continue;
                 }
-                let Some(request) = ControlRequest::decode(request) else {
+                let Some(request) = ControlRequest::decode(request, daemon.id) else {
                     continue;
                 };
                 request
