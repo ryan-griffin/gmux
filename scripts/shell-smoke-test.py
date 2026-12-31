@@ -589,6 +589,44 @@ with scenario("Zsh Clear Screen keeps earlier input lines when a theme replaces 
         finally:
             client.close()
 
+with scenario("Zsh keeps outputs when a theme's hook always sets the prompt last"):
+    with AppFixture(prefix="gmux-zsh-late-theme-") as f:
+        f.env.update(SHELL=shutil.which("zsh"), ZDOTDIR=str(f.home), GMUX_RESOURCES_DIR=str(root / "data"))
+        # Zsh takes unwrapped color codes for text and thinks that the prompt wraps.
+        (f.home / ".zshrc").write_text(
+            "colors=$'\\e[1;38;2;1;2;3m'; repeat 3 colors+=$colors\n"
+            "theme() { PS1=$'TOP\\n'$colors$'LATE\\e[0m> '; precmd_functions=(${precmd_functions:#theme} theme) }\n"
+            "precmd() { print -n temporary; precmd_functions+=(theme); unfunction precmd }\n"
+            "redraw() { zle reset-prompt }\nzle -N redraw\nbindkey '^X' redraw\n")
+        f.start_server(binary, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        pane = f.rpc("new", directory=str(f.home))["pane"]
+        client = Client(f, pane)
+        state = lambda: f.rpc("metadata", pane=pane)["meta"]["command"]
+        text = lambda: f.rpc("read", pane=pane)["text"]
+        def run(command, code, output):
+            f.rpc("send", pane=pane, text=command, enter=True)
+            wait_for(lambda: state()["phase"] == "input" and state()["last_exit_code"] == code)
+            assert f.rpc("command-output", pane=pane)["text"] == output, text()
+        try:
+            wait_for(lambda: state()["phase"] == "input")
+            run("echo one; echo two; (exit 3)", 3, "one\ntwo")
+            run("print -z echo queued; echo three; (exit 4)", 4, "three")
+            wait_for(lambda: text().rstrip().endswith("LATE> echo queued"))
+            assert "temporary" not in text(), text()
+            assert "one\ntwo\nTOP\n" in text() and "\nthree\nTOP\n" in text(), text()
+            client.send("clear-screen")
+            client.barrier("cleared")
+            assert text().split() == ["TOP", "LATE>", "echo", "queued"], text()
+            run("; colors=; (exit 5)", 5, "queued")
+            # A redraw keeps the outputs apart.
+            client.send("input", bytes=list(b"echo typed\x18"))
+            run("; (exit 6)", 6, "typed")
+            client.send("input", bytes=list(b"echo typed\x18"))
+            wait_for(lambda: text().rstrip().endswith("LATE> echo typed"))
+            assert f.rpc("command-output", pane=pane)["text"] == "typed", text()
+        finally:
+            client.close()
+
 with AppFixture(prefix="gmux-semantic-") as f:
     address = f.start_server(binary, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pane = f.rpc("new", directory=str(f.path))["pane"]

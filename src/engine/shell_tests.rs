@@ -352,6 +352,45 @@ fn text_written_over_the_end_of_a_line_is_not_output() {
 }
 
 #[test]
+fn output_after_an_unmarked_prompt_leaves_out_the_prompt() {
+    let mut e = terminal();
+    // A theme replaced the prompt, so markers follow its text.
+    e.write(b"$ \x1b]133;P;k=i\x07\x1b]133;B\x07run\r\n\x1b]133;C\x07one\r\ntwo\r\n");
+    for next in ["", "\x1b]133;D;0\x07hook\r\n\x1b]133;A\x07$ \x1b]133;B\x07"] {
+        e.write(next.as_bytes());
+        e.select_output(None).unwrap();
+        assert_eq!(e.copy().unwrap(), "one\ntwo");
+    }
+}
+
+#[test]
+fn a_prompt_can_start_again_before_its_input() {
+    let mut e = terminal();
+    e.resize(12, 8, 0, 0).unwrap();
+    for text in ["one", "two"] {
+        // A theme draws two lines, and a single one when the line is accepted.
+        e.write(b"\x1b]133;A\x07\r\x1b[Jtop\r\n> \x1b]133;P;k=i\x07\x1b]133;B\x07run");
+        e.clear_screen().unwrap();
+        assert_eq!(e.text().unwrap(), "top\n> run");
+        e.write(b"\r\x1b[A\x1b[J> run\r\n\x1b]133;C\x07");
+        e.write(format!("{text}\r\n\x1b]133;D;0\x07").as_bytes());
+        e.select_output(None).unwrap();
+        assert_eq!(e.copy().unwrap(), text);
+    }
+    // Other prompts are separate, also in a shell without input markers.
+    for input in ["\x1b]133;B\x07", ""] {
+        for before in ["", "\r\n", "text"] {
+            e.write(b"\x1bc");
+            for _ in 0..3 {
+                e.write(format!("{before}\x1b]133;A\x07$ {input}").as_bytes());
+            }
+            e.clear_screen().unwrap();
+            assert_eq!(e.text().unwrap(), "$");
+        }
+    }
+}
+
+#[test]
 fn clear_screen_keeps_text_from_prompt_hooks_out_of_the_next_output() {
     let mut e = terminal();
     let hook = b"\x1b]133;D;0\x07hook\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07";

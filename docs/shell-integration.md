@@ -51,11 +51,11 @@ default, and a `PROMPT_EOL_MARK` that is not read-only. Otherwise the text is
 included. It is also included for a command that sets `PROMPT_EOL_MARK` itself,
 such as sourcing `~/.zshrc`.
 
-Zsh prompts have no markers of their own when the `prompt_percent` option is off,
-or when a theme's `precmd` hook always moves itself last and sets `PS1`. Gmux then
-adds them when the line editor starts. If a line starts with text there, such as
-after `print -z`, `push-line`, or `!!` with `HIST_VERIFY`, the output of that command
-may not be available, and the command state can be unknown until it finishes.
+Themes can also set `PS1` in a `precmd` hook that runs after Gmux's, and the
+`prompt_percent` option can be off. Such a prompt has no markers of its own, so Gmux
+prints them around it, and a redraw can remove them. The output of a pane's first command
+is not available when such a theme shortens a prompt of several lines on Enter. Clear
+Screen keeps text that a later hook printed above the prompt.
 
 ## Cursor style
 

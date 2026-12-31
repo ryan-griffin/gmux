@@ -252,7 +252,7 @@ static int shell_output_track(GmuxEngine *e, OutputAnchor *anchor, GhosttyPoint 
     if (result) { shell_output_clear(anchor); return result; }
     anchor->prompt_id = 0;
     anchor->rewrite = e->prompt_rewrites;
-    anchor->continued = false;
+    anchor->continued = anchor->secondary = false;
     if (point.tag == GHOSTTY_POINT_TAG_ACTIVE) {
         if (e->prompt_count) anchor->prompt_id = shell_prompt(e, e->prompt_count - 1)->id;
     } else {
@@ -370,13 +370,25 @@ static void semantic_prompt(GhosttyTerminal terminal, void *ud,
     switch (event->kind) {
     case GHOSTTY_SEMANTIC_PROMPT_PROMPT_START:
         e->auxiliary_prompt = event->prompt_kind != GHOSTTY_SEMANTIC_PROMPT_PROMPT_PRIMARY;
-        if (e->auxiliary_prompt) return;
+        if (e->auxiliary_prompt) {
+            e->output.secondary |= e->output_open;
+            return;
+        }
         shell_finish_output(e);
         point.value.coordinate.x = 0;
         GhosttyPointCoordinate previous;
         bool previous_active = e->prompt_count && !ghostty_tracked_grid_ref_point(
             shell_prompt(e, e->prompt_count - 1)->point, GHOSTTY_POINT_TAG_ACTIVE, &previous);
         bool same_row = previous_active && previous.y == y;
+        bool drawn = x && e->prompt_open && previous_active && previous.y < y &&
+            shell_prompt_valid(shell_prompt(e, e->prompt_count - 1)->point);
+        e->prompt_open = !x;
+        if (drawn) {
+            // Zsh adds this marker after it has drawn a prompt of several lines.
+            // Keep the first line, since a redraw can move the prompt back up.
+            report.kind = 1;
+            break;
+        }
         // An erased screen can be repainted below the former prompt, too.
         // Check only its active row, never a retained history page, so older
         // captured targets outside the index also see this rewrite epoch.
@@ -440,6 +452,7 @@ static void semantic_prompt(GhosttyTerminal terminal, void *ud,
         report.kind = 1;
         break;
     case GHOSTTY_SEMANTIC_PROMPT_INPUT_START:
+        e->prompt_open = false;
         // A B without A is useful, but B after a right/secondary prompt is
         // not a new primary lifecycle stage.
         if (e->auxiliary_prompt) return;
@@ -454,7 +467,7 @@ static void semantic_prompt(GhosttyTerminal terminal, void *ud,
         e->output_open = true;
         e->output_end.set = false;
         e->prompt_executed = true;
-        e->auxiliary_prompt = false;
+        e->auxiliary_prompt = e->prompt_open = false;
         report.kind = 3;
         report.command = event->command.ptr;
         report.command_len = event->command.len;
@@ -463,6 +476,7 @@ static void semantic_prompt(GhosttyTerminal terminal, void *ud,
         shell_finish_output(e);
         shell_output_end(e, point);
         e->auxiliary_prompt = false;
+        e->prompt_open = false;
         report.kind = 4;
         report.has_exit_code = event->has_exit_code;
         report.exit_code = event->exit_code;
@@ -613,11 +627,20 @@ static GhosttyResult shell_output_select(GmuxEngine *e, OutputAnchor *anchor,
     GhosttyPointCoordinate *start, GhosttyPointCoordinate *end) {
     GhosttyGridRef ref = {0};
     if (!shell_output_get(e, anchor, &ref)) return GHOSTTY_NO_VALUE;
-    if (!anchor->continued) return shell_output_at(e, &ref, start, end);
+    GhosttyPointCoordinate first;
+    if (ghostty_terminal_point_from_grid_ref(e->terminal, &ref, GHOSTTY_POINT_TAG_SCREEN, &first))
+        return GHOSTTY_INVALID_VALUE;
+    if (!anchor->continued) {
+        GhosttyResult result = shell_output_at(e, &ref, start, end);
+        // A Zsh theme can replace the first prompt of a shell before it is marked.
+        // libghostty then takes the text of that prompt for the output. Only the
+        // start of the output helps, and no input at a secondary prompt may follow.
+        if (result || !shell_point_before(*end, first) || anchor->secondary ||
+            anchor == &e->output_anchor) return result;
+    }
     // Bash asked for more input after running the first commands of a paste.
     // libghostty stops at that prompt, so select all rows up to the next command.
-    if (ghostty_terminal_point_from_grid_ref(e->terminal, &ref, GHOSTTY_POINT_TAG_SCREEN, start))
-        return GHOSTTY_INVALID_VALUE;
+    *start = first;
     GhosttyPointCoordinate last = {UINT16_MAX, 0};
     size_t i = shell_prompt_below(e, start->y), total = 0;
     if (i < e->prompt_count) {
