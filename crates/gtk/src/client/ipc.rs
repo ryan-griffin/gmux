@@ -100,12 +100,19 @@ pub fn default_endpoint() -> anyhow::Result<ipc::Endpoint> {
     let daemon = serde_json::from_value(list["daemon"].clone())
         .context("The window has no default connection; use --connection")?;
     let remotes = Catalog::load()?.connections();
-    Ok(
-        match remotes.into_iter().find(|remote| remote.daemon == daemon) {
-            Some(remote) => ipc::Endpoint::remote(remote.name, Some(daemon)),
-            None => ipc::Endpoint::local(),
-        },
-    )
+    if let Some(remote) = remotes.into_iter().find(|remote| remote.daemon == daemon) {
+        return Ok(ipc::Endpoint::remote(remote.name, Some(daemon)));
+    }
+    // The window can still show a remote whose connection is gone from the catalog.
+    // Pane IDs repeat across daemons, so do not take it for this computer.
+    let local = ipc::Endpoint::local();
+    let unknown = "The window's default connection is neither saved nor the running \
+        local daemon; use --connection";
+    let hello = local
+        .call(serde_json::json!({"method":"_hello"}))
+        .context(unknown)?;
+    anyhow::ensure!(hello["daemon"] == list["daemon"], unknown);
+    Ok(local)
 }
 
 /// Inspect a pane on this computer as the active window shows it, or through the
