@@ -1,13 +1,17 @@
 use anyhow::Context as _;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum, parser::ValueSource};
 use gmux_client::{
-    cli::{TerminalCommand, View, inherits_target, print_response},
+    cli::{
+        TerminalCommand, View, calling_daemon, expect_calling_daemon, inherits_target,
+        print_response,
+    },
     ipc,
 };
 use gmux_protocol::control::{
     Command as LayoutCommand, ExecutionList, ExecutionRequest, ListPane, OutputFormat, PaneRequest,
-    PublicRequest, StopReply, pane_method,
+    PublicRequest, StopReply, target_option,
 };
+use gmux_protocol::directory::Directory;
 use serde_json::{Value, json};
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -270,9 +274,8 @@ fn stop_daemon(endpoint: &ipc::Endpoint, force: bool) -> anyhow::Result<StopRepl
     let mut own = std::env::var("GMUX_PANE")
         .ok()
         .and_then(|pane| pane.parse::<u64>().ok());
-    if own.is_some() {
-        let daemon = list()?.daemon.to_string();
-        own = own.filter(|_| std::env::var("GMUX_DAEMON").is_ok_and(|id| id == daemon));
+    if own.is_some() && calling_daemon() != Some(list()?.daemon) {
+        own = None;
     }
     let others = || -> anyhow::Result<Vec<ListPane>> {
         let panes = list()?.tabs.into_iter().flat_map(|tab| tab.panes);
@@ -373,7 +376,7 @@ fn run() -> anyhow::Result<()> {
     } else {
         cli.command.view(remote)?
     };
-    let request = match cli.command {
+    let mut request = match cli.command {
         Command::Serve(_) => unreachable!(),
         Command::HistoryLimit {
             max_bytes,
@@ -476,8 +479,10 @@ fn run() -> anyhow::Result<()> {
             }
         },
     };
-    let method = request["method"].as_str().unwrap_or_default();
-    if gmux_client::connections::handles(method) {
+    let method = request["method"].as_str().unwrap_or_default().to_owned();
+    let method = method.as_str();
+    let configuration = gmux_client::connections::handles(method);
+    if configuration {
         anyhow::ensure!(
             !remote,
             "{method} is handled by this client; omit --connection"
@@ -489,9 +494,18 @@ fn run() -> anyhow::Result<()> {
     if remote && !rpc && inherits_target(method) {
         anyhow::ensure!(
             source == Some(ValueSource::CommandLine),
-            "Remote commands require an explicit --{}",
-            if pane_method(method) { "pane" } else { "tab" }
+            "Remote commands require an explicit {}",
+            target_option(method)
         );
+    }
+    // The daemon has its own working directory, so resolve local paths here.
+    if !remote && method == "new" && !request["directory"].is_null() {
+        let Directory(path) = serde_json::from_value(request["directory"].take())?;
+        let path = gmux_platform::unix::paths::absolute(&path)?;
+        request["directory"] = serde_json::to_value(Directory(path))?;
+    }
+    if !remote && source == Some(ValueSource::EnvVariable) {
+        expect_calling_daemon(&mut request)?;
     }
     let endpoint = || {
         connection.map_or_else(ipc::Endpoint::local, |name| {
@@ -500,22 +514,10 @@ fn run() -> anyhow::Result<()> {
     };
     let response = if let Some(force) = stop {
         serde_json::to_value(stop_daemon(&endpoint(), force)?)?
-    } else if LayoutCommand::<u64, u64>::supports(method) {
-        let mut command = serde_json::from_value(request)?;
-        // The daemon has its own working directory, so resolve local paths here.
-        if !remote
-            && let LayoutCommand::New {
-                directory: Some(directory),
-                ..
-            } = &mut command
-        {
-            *directory = gmux_platform::unix::paths::absolute(directory)?;
-        }
-        serde_json::to_value(endpoint().command_result(command, None)?)?
-    } else if remote {
-        endpoint().call(request)?
-    } else {
+    } else if configuration {
         gmux_client::connections::call(request)?
+    } else {
+        endpoint().call(request)?
     };
     print_response(response, view)
 }

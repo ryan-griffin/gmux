@@ -14,6 +14,7 @@ fn client_request(body: &Value) -> anyhow::Result<Option<Request>> {
             if let Some(fields) = execution.as_object_mut() {
                 fields.remove("connection");
                 fields.remove("window");
+                fields.remove("daemon");
             }
             if gmux_protocol::control::Request::decode(execution).is_ok() {
                 Ok(None)
@@ -41,19 +42,16 @@ pub fn call(body: impl serde::Serialize) -> anyhow::Result<Value> {
     if let Some(message) = decoded.as_ref().and_then(Request::ui_requirement) {
         anyhow::bail!(message);
     }
-    let endpoint = if let Some(connection) = body
+    let mut endpoint = ipc::Endpoint::local();
+    if let Some(connection) = body
         .as_object_mut()
         .and_then(|body| body.remove("connection"))
     {
         let name = connection.as_str().context("Invalid connection name")?;
         if name != "local" {
-            Some(ipc::Endpoint::remote(name.to_owned(), None))
-        } else {
-            None
+            endpoint = ipc::Endpoint::remote(name.to_owned(), None);
         }
-    } else {
-        None
-    };
+    }
     // The window decides which daemon its numeric IDs belong to, so the request
     // cannot continue to a daemon without it.
     anyhow::ensure!(
@@ -68,17 +66,14 @@ pub fn call(body: impl serde::Serialize) -> anyhow::Result<Value> {
         let Some(Request::Layout(mut command)) = decoded else {
             anyhow::bail!("Invalid new tab request");
         };
-        command.resolve_directory(endpoint.is_none())?;
+        command.resolve_directory(endpoint.is_local())?;
         body = serde_json::to_value(
             command
                 .into_execution()
                 .map_err(|_| anyhow::anyhow!("Command requires a running GTK app"))?,
         )?;
     }
-    if let Some(endpoint) = endpoint {
-        return endpoint.call(body);
-    }
-    gmux_client::connections::call(body)
+    endpoint.call(body)
 }
 
 /// Workspaces of the active window. They belong to GTK, so there is no daemon fallback.

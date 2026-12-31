@@ -118,7 +118,8 @@ the daemon does not restore links.
 prints its text. Both use the active window's scroll position if the pane is in that
 window's selected tab. For other panes, or with no running GTK client, they use the
 daemon's default viewport, like `gmux links` and `gmux read`. A pane ID from
-`GMUX_PANE` behaves like `--pane`, but always means this computer. With an explicit
+`GMUX_PANE` behaves like `--pane`, but always means this computer and is refused
+unless `GMUX_DAEMON` matches its daemon. With an explicit
 `--connection`, both commands ask that daemon directly. No command opens a target.
 
 Arrow navigation keeps focus in the sidebar. Clicking a tab or pressing Enter

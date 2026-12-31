@@ -84,7 +84,11 @@ on the client machine. The destination must be running a daemon. Remote pane
 commands require an explicit `--pane`, and `rename` requires `--tab`.
 Remote directories must be absolute or begin with `~/`; the destination expands
 its own home directory. Local commands resolve relative paths in the calling shell
-and may use `GMUX_PANE` or `GMUX_TAB` for an implicit target.
+and may use `GMUX_PANE` or `GMUX_TAB` for an implicit target. IDs repeat across
+daemons, so an inherited target works only on the daemon that `GMUX_DAEMON`
+identifies. If it does not match, for example after changing `GMUX_SOCKET` in a
+pane's shell, or is missing, the command fails and asks for an explicit `--pane`
+or `--tab`. Explicit options are not checked.
 
 Names default to the server's hostname. Adding a destination authenticates it and
 pins its persistent daemon identity. Address and credential edits must reach the
@@ -108,8 +112,8 @@ fails. Use `local`, or rename the local entry with
 `gmux connection edit local --name NEW_NAME`. Selecting a connection does not
 start a daemon. The local entry can be renamed, but cannot be removed.
 Targets inherited from `GMUX_PANE` or `GMUX_TAB` select local execution even when
-the window defaults to a remote. To select a remote target instead, pass
-`--connection` and an explicit ID.
+the window defaults to a remote, and require a matching `GMUX_DAEMON`. To select a
+remote target instead, pass `--connection` and an explicit ID.
 
 ## Graphical clients
 

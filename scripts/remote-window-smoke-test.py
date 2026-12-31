@@ -358,7 +358,7 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
         receiver.start(daemon, "serve", stdout=log, stderr=log)
         wait_for(lambda: receiver.rpc("status"))
         unseen = receiver.rpc("new")["pane"]
-        inherited = dict(receiver.env, GMUX_PANE=str(unseen))
+        inherited = dict(receiver.env, GMUX_PANE=str(unseen), GMUX_DAEMON=receiver.rpc("status")["daemon"])
         for running in (False, True):
             if running:
                 receiver.start(standalone, stdout=log, stderr=log)
@@ -366,6 +366,10 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
                 assert receiver.rpc("list")["tabs"] == []
             assert command(receiver, "links", env=inherited)["hyperlinks"]["targets"] == []
             subprocess.run([str(cli), "read"], env=inherited, check=True, stdout=subprocess.DEVNULL, timeout=10)
+            # Neither the app nor the daemon accepts a target from another daemon's shell.
+            for method in ("read", "links"):
+                refused = command(receiver, method, env=dict(inherited, GMUX_DAEMON="0" * 32), check=False)
+                assert "another daemon" in refused, refused
         assert "does not exist" in command(receiver, "links", env=dict(inherited, GMUX_PANE="999"), check=False)
 
 
@@ -674,11 +678,28 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         a.rpc("action", name="split-down")
         assert len(tab(identities[0], created_local["tab"])["panes"]) == 2
         command(a, "close", "--connection", "local", "--tab", created_local["tab"])
-        inherited = dict(a.env, GMUX_PANE=str(own[0]["pane"]), GMUX_TAB=str(own[0]["tab"]))
+        inherited = dict(a.env, GMUX_PANE=str(own[0]["pane"]), GMUX_TAB=str(own[0]["tab"]),
+                         GMUX_DAEMON=identities[0])
         split = command(a, "split", env=inherited)
         assert split["daemon"] == identities[0]
         command(a, "close", env=dict(inherited, GMUX_PANE=str(split["pane"])))
         workspace = a.rpc("workspace-add", name="Shell target")["workspace"]
+        # The same IDs from another daemon's shell are refused, unless given as options.
+        before = a.rpc("_state", client=False)["execution"]
+        foreign = dict(inherited, GMUX_DAEMON=identities[1])
+        unknown = {key: value for key, value in inherited.items() if key != "GMUX_DAEMON"}
+        for env, reason in ((foreign, "another daemon"), (unknown, "GMUX_DAEMON is missing")):
+            for selector in ((), ("--connection", "local")):
+                for args in (("split",), ("send", "WRONG"), ("read",), ("links",), ("notify", "Wrong"), ("close",),
+                             ("rename", "Wrong"), ("move", "--workspace", workspace)):
+                    refused = command(a, *args, *selector, env=env, check=False)
+                    option = "--tab" if args[0] in ("rename", "move") else "--pane"
+                    assert reason in refused and "explicit" in refused and option in refused, refused
+        assert a.rpc("_state", client=False)["execution"] == before
+        assert tab(identities[0], own[0]["tab"])["workspace"] is None
+        command(a, "move", "--connection", "local", "--tab", own[0]["tab"], "--workspace", workspace, env=foreign)
+        assert tab(identities[0], own[0]["tab"])["workspace"] == workspace
+        command(a, "move", "--connection", "local", "--tab", own[0]["tab"], env=foreign)
         command(a, "move", "--workspace", workspace, env=inherited)
         assert tab(identities[0], own[0]["tab"])["workspace"] == workspace
         a.rpc("workspace-remove", workspace=workspace)
@@ -690,7 +711,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
 
     with scenario("read and links use the displayed viewport for inherited and explicit pane IDs"):
         shown = a.rpc("new", connection="local", name="Links")
-        inherited = dict(a.env, GMUX_PANE=str(shown["pane"]))
+        inherited = dict(a.env, GMUX_PANE=str(shown["pane"]), GMUX_DAEMON=identities[0])
 
         def inspect(*selector, env=a.env):
             text = subprocess.run([str(cli), "read", *selector], env=env, check=True, text=True,

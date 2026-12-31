@@ -203,29 +203,16 @@ fn command_outcomes_keep_warnings_and_rpc_json_keeps_qualified_identity() {
         } else {
             outcome.clone()
         };
-        let (endpoint, server) = peer(
-            tcp,
-            vec![wire.clone(), wire, json!({"error":"Cannot split"})],
-        );
+        let (endpoint, server) = peer(tcp, vec![wire, json!({"error":"Cannot split"})]);
         let command = || {
-            Command::Tab(TabCommand::Split {
+            Command::<u64, u64>::Tab(TabCommand::Split {
                 pane: Some(7),
                 down: false,
             })
         };
-        let reply = runtime::block_on(endpoint.command_result_async(command(), None)).unwrap();
-        assert_eq!(reply.daemon, daemon);
-        assert_eq!(
-            reply.result.warning.as_deref(),
-            Some("Could not save execution")
-        );
         assert_eq!(endpoint.call(command()).unwrap(), outcome);
         assert_eq!(
-            endpoint
-                .command_result(command(), None)
-                .err()
-                .unwrap()
-                .to_string(),
+            endpoint.call(command()).unwrap_err().to_string(),
             "Cannot split"
         );
         server.join().unwrap();
@@ -287,7 +274,8 @@ fn canceled_commands_do_not_resolve_or_connect_to_saved_endpoints() {
         "Request canceled"
     );
     assert_eq!(
-        runtime::block_on(endpoint.command_result_async(command(), Some(&cancellation)))
+        endpoint
+            .call_cancellable(command(), &cancellation)
             .err()
             .unwrap()
             .to_string(),

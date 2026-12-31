@@ -198,6 +198,7 @@ impl Request {
             if let Some(fields) = value.as_object_mut() {
                 fields.remove("window");
                 fields.remove("connection");
+                fields.remove("daemon");
             }
             Self::Layout(serde_json::from_value(value)?)
         } else if method.starts_with('_') {

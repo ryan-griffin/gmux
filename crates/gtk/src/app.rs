@@ -322,7 +322,7 @@ impl Windows {
         ui.window.present();
         Ok(ui)
     }
-    fn route(self: &Rc<Self>, request: gmux_platform::unix::ipc::Request) {
+    fn route(self: &Rc<Self>, mut request: gmux_platform::unix::ipc::Request) {
         if request.state.is_expired() {
             return;
         }
@@ -332,8 +332,10 @@ impl Windows {
             .get("connection")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let body = match Request::decode(request.body) {
-            Ok(body) => body,
+        let decoded = control::take_expected_daemon(&mut request.body)
+            .and_then(|expected| Ok((expected, Request::decode(request.body)?)));
+        let (expected, body) = match decoded {
+            Ok(decoded) => decoded,
             Err(error) => {
                 let _ = request
                     .reply
@@ -416,6 +418,19 @@ impl Windows {
                 self.active()
             };
             if let Some(ui) = ui {
+                let checked = expected.map_or(Ok(()), |expected| {
+                    let daemon = ui
+                        .sessions
+                        .borrow()
+                        .selected_daemon(connection.as_deref())?;
+                    control::ensure_expected_daemon(expected, daemon)
+                });
+                if let Err(error) = checked {
+                    let _ = request
+                        .reply
+                        .try_send(gmux_platform::unix::ipc::error_response(&error));
+                    return;
+                }
                 ui.handle_control_on(body, request.reply, request.state, connection);
             } else {
                 let _ = request

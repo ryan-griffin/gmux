@@ -16,8 +16,9 @@ The Linux client library separates execution from saved connection configuration
 `ipc::Endpoint::remote` selects a saved connection. `ipc::Endpoint::tcp` accepts
 `network::Credentials` directly, so another client can use its own secret store
 without writing a token file. Both Unix and TCP endpoints provide the same typed
-`state`, `command`, and `execute` operations. `command_result` returns only result
-IDs and warnings, avoiding a local execution snapshot when it is unnecessary:
+`state`, `command`, and `execute` operations. `call` sends a JSON
+control request; for layout commands its reply has only result IDs and warnings,
+without an execution snapshot:
 
 ```rust
 use gmux_client::{control::Command, ipc::Endpoint, network::Credentials};
@@ -54,6 +55,12 @@ addresses that daemon's execution, even when a GUI is running.
 ```json
 {"method":"new","directory":"/srv/project","name":"Build"}
 ```
+
+Requests for a pane or tab accept an optional `daemon` field on the local socket.
+The daemon refuses the request unless the field matches its own identity. Both CLIs
+send `GMUX_DAEMON` in it when the target comes from `GMUX_PANE` or `GMUX_TAB`. GTK's
+`.ui` socket checks it against the connection the request selects. TCP control
+requests reject the field, because the handshake already carries the identity.
 
 Local layout replies contain their result IDs and the daemon identity:
 
