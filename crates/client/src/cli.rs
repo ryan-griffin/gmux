@@ -12,7 +12,7 @@ type TabCommand = gmux_protocol::control::TabCommand;
 pub fn parse<T: clap::Parser>() -> anyhow::Result<(T, Option<ValueSource>)> {
     let mut command = T::command();
     let mut matches = command.get_matches_mut();
-    let source = matches.subcommand().and_then(|(_, args)| {
+    let source = matches.subcommand().and_then(|(name, args)| {
         let source = |id| {
             args.try_contains_id(id)
                 .is_ok_and(|given| given)
@@ -21,6 +21,8 @@ pub fn parse<T: clap::Parser>() -> anyhow::Result<(T, Option<ValueSource>)> {
         };
         match (source("pane"), source("tab")) {
             (Some(ValueSource::CommandLine), Some(ValueSource::CommandLine)) => command
+                .find_subcommand_mut(name)
+                .expect("The matched subcommand exists")
                 .error(
                     clap::error::ErrorKind::ArgumentConflict,
                     "--pane and --tab cannot be used together",

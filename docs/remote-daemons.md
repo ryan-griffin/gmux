@@ -81,10 +81,10 @@ gmux --connection server read --pane 2
 
 All these commands are short-lived clients. They do not require `gmux serve`
 on the client machine. The destination must be running a daemon. Remote pane
-commands require an explicit `--pane`.
+commands require an explicit `--pane`, and `rename` requires `--tab`.
 Remote directories must be absolute or begin with `~/`; the destination expands
 its own home directory. Local commands resolve relative paths in the calling shell
-and may use `GMUX_PANE` for an implicit pane target.
+and may use `GMUX_PANE` or `GMUX_TAB` for an implicit target.
 
 Names default to the server's hostname. Adding a destination authenticates it and
 pins its persistent daemon identity. Address and credential edits must reach the
