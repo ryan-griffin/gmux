@@ -124,7 +124,7 @@ typedef struct {
 // clamps an erased partial page's tracked references to its first cell.
 typedef struct {
     GhosttyTrackedGridRef point, guard;
-    uint64_t prompt_id, rewrite : 63, continued : 1;
+    uint64_t prompt_id, rewrite : 62, continued : 1, secondary : 1;
 } OutputAnchor;
 // The end of the preceding command's output is kept only when a prompt hook may
 // have printed between it and the prompt. It is the last cell of the output, or
@@ -192,6 +192,7 @@ struct GmuxEngine {
     size_t prompt_head, prompt_count, prompt_capacity;
     uint64_t prompt_sequence, prompt_rewrites;
     bool auxiliary_prompt, output_open, prompt_executed;
+    bool prompt_open; // whether nothing followed the marker that starts the newest prompt's row
     bool defer_kitty_media;
     GmuxKittyMediaRequest *kitty_media;
 };

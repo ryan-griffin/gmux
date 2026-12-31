@@ -53,6 +53,7 @@ _entrypoint() {
     # 0: no OSC 133 [AC] marks have been written yet.
     # 1: the last written OSC 133 C has not been closed with D yet.
     # 2: none of the above.
+    # 3: Gmux: like 2, and a mark outside of PS1 starts the current prompt.
     builtin typeset -gi _ghostty_state
 
     # Attempt to create a writable file descriptor to the TTY so that we can print
@@ -205,7 +206,7 @@ _ghostty_deferred_init() {
                 # it. If it doesn't, there is nothing we can do.
                 if ! builtin zle; then
                     builtin print -rnu $_ghostty_fd -- $mark1[3,-3]
-                    (( _ghostty_state = 2 ))
+                    (( _ghostty_state = 3 )) # Gmux: the start is marked
                 fi
             fi
         elif ! builtin zle; then
@@ -213,7 +214,7 @@ _ghostty_deferred_init() {
             # mark, except when we are invoked from zle. In the latter case we
             # cannot do anything.
             builtin print -rnu $_ghostty_fd -- $mark1[3,-3]
-            (( _ghostty_state = 2 ))
+            (( _ghostty_state = 3 ))
         fi
     }
 
@@ -307,11 +308,18 @@ _ghostty_deferred_init() {
         if [[ \$CONTEXT != vared && \$CONTEXT != select && \$PS1 != *$'%{\\e]133;A'* ]]; then
             # Gmux: the cursor is not at the start of the input on a PS2 line, or
             # when the line starts with text, such as from print -z. Do not start
-            # a new prompt there. Redraw such text so that it is marked as input.
+            # a new prompt there.
             builtin local kind=i
             [[ \$CONTEXT == cont || -n \$BUFFER ]] && kind=s
-            builtin print -nu \$_ghostty_fd '\\e]133;P;k='\$kind'\\a\\e]133;B\\a'
-            [[ \$CONTEXT != cont && -n \$BUFFER ]] && builtin zle reset-prompt
+            if [[ \$CONTEXT != cont && -n \$BUFFER ]] && (( _ghostty_state == 3 )); then
+                # Our precmd hook has marked the start of the prompt.
+                builtin print -nu \$_ghostty_fd '\\e]133;B\\a'
+            else
+                builtin print -nu \$_ghostty_fd '\\e]133;P;k='\$kind'\\a\\e]133;B\\a'
+                # Redraw such text so that it is marked as input. Zsh can be wrong
+                # about the height of the prompt and erase output.
+                [[ \$CONTEXT != cont && -n \$BUFFER ]] && builtin zle reset-prompt
+            fi
         fi
     "${functions[_ghostty_zle_line_init]}
 
