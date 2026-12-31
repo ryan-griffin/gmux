@@ -43,6 +43,31 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-multi-window-", 
         result["fds"] = len(list(Path(f"/proc/{app.pid}/fd").iterdir()))
         return result
 
+    def wait_for_resources(ready, message):
+        result = {}
+        def check():
+            result.update(resources())
+            return ready(result)
+        try:
+            wait_for(check)
+        except AssertionError as error:
+            raise AssertionError(f"{message}: {result}") from error
+        return result
+
+    def settled_resources():
+        """Wait for state saves, which can outlive their window, and for steady counts."""
+        saves = (fixture.config / "clients/gtk").resolve()
+        previous, since = None, 0
+        def settled(result):
+            nonlocal previous, since
+            saving = any(Path(os.readlink(fd)).is_relative_to(saves) for fd in Path(f"/proc/{app.pid}/fd").iterdir())
+            counts = None if saving else (result["fds"], result["Threads"])
+            if counts is None or counts != previous:
+                previous, since = counts, time.monotonic()
+                return False
+            return time.monotonic() - since >= .3
+        return wait_for_resources(settled, "Open files and threads did not settle")
+
     with scenario("CLI and window action create additional windows over existing sessions"):
         launcher = fixture.start(cargo_binary("gmux-gtk"), "--new-window", stdout=log, stderr=log)
         assert launcher.wait(timeout=8) == 0
@@ -974,16 +999,16 @@ app.run()
             fixture.rpc("detach", window=created)
             wait_for(lambda: fixture.rpc("status")["local_clients"] == 2)
         for _ in range(2): cycle()
-        time.sleep(0.1)
-        before = resources()
+        before = settled_resources()
+        def released_resources():
+            # A leak stays above the limits, but a slow save only delays the release.
+            return wait_for_resources(lambda after: after["fds"] <= before["fds"] + 2
+                                      and after["Threads"] <= before["Threads"] + 2,
+                                      f"Closed windows kept files or threads. Before: {before}, after")
         for _ in range(8): cycle()
-        time.sleep(0.1)
-        after_warmup = resources()
+        after_warmup = released_resources()
         for _ in range(8): cycle()
-        time.sleep(0.1)
-        after = resources()
-        assert after["fds"] <= before["fds"] + 2, (before,after)
-        assert after["Threads"] <= before["Threads"] + 2, (before,after)
+        after = released_resources()
         (artifacts / "client-window-resources.json").write_text(json.dumps(dict(before=before, after_eight_cycles=after_warmup, after_sixteen_cycles=after), indent=2) + "\n")
 
     with scenario("returning to a window keeps alerts unread until its terminal has focus"), WaylandInput() as native:
