@@ -33,7 +33,15 @@ impl std::error::Error for DaemonAlreadyRunning {}
 pub fn pane_method(method: &str) -> bool {
     matches!(
         method,
-        "split" | "close" | "send" | "read" | "links" | "notify" | "metadata" | "command-output"
+        "split"
+            | "close"
+            | "send"
+            | "key"
+            | "read"
+            | "links"
+            | "notify"
+            | "metadata"
+            | "command-output"
     )
 }
 
@@ -169,6 +177,10 @@ pub enum ExecutionRequest<P = u64, T = u64> {
         paste: bool,
         #[serde(default)]
         enter: bool,
+    },
+    Key {
+        pane: P,
+        keys: Vec<String>,
     },
     Notify {
         pane: P,
@@ -331,6 +343,11 @@ pub enum PaneRequest<P = u64> {
         #[serde(default)]
         enter: bool,
     },
+    /// Press keys in order. The daemon parses their names.
+    Key {
+        pane: Option<P>,
+        keys: Vec<String>,
+    },
     Notify {
         pane: Option<P>,
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -398,6 +415,7 @@ impl Request {
                     | ExecutionRequest::Read { pane: id, .. }
                     | ExecutionRequest::Links { pane: id }
                     | ExecutionRequest::Send { pane: id, .. }
+                    | ExecutionRequest::Key { pane: id, .. }
                     | ExecutionRequest::Notify { pane: id, .. }
                     | ExecutionRequest::Metadata { pane: id }
                     | ExecutionRequest::CommandOutput { pane: id, .. }

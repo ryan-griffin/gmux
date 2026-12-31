@@ -62,6 +62,10 @@ impl<P, T> ExecutionRequest<P, T> {
                 paste,
                 enter,
             },
+            Self::Key { pane, keys } => ExecutionRequest::Key {
+                pane: map_pane(pane)?,
+                keys,
+            },
             Self::Notify {
                 pane,
                 title,
@@ -226,6 +230,7 @@ pane_targets! {
     Read { ansi, start, end },
     Links {},
     Send { text, paste, enter },
+    Key { keys },
     Notify { title, message },
 }
 

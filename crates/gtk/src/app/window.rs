@@ -1136,6 +1136,7 @@ impl Ui {
                         | PaneRequest::Read { pane, .. }
                         | PaneRequest::Links { pane }
                         | PaneRequest::Send { pane, .. }
+                        | PaneRequest::Key { pane, .. }
                         | PaneRequest::Notify { pane, .. } => pane,
                     };
                     let pane = ui.pane(*target)?;

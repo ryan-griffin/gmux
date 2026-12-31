@@ -845,6 +845,13 @@ impl Daemon {
                     Acknowledgement { ok: true },
                 )))
             }
+            ExecutionRequest::Key { pane: id, keys } => {
+                anyhow::ensure!(!self.quitting, "Daemon is shutting down");
+                self.sessions.get_mut(&id).unwrap().send_keys(&keys)?;
+                Ok(ControlValue::Execution(ExecutionReply::Done(
+                    Acknowledgement { ok: true },
+                )))
+            }
             ExecutionRequest::Notify {
                 pane: id,
                 title,

@@ -107,6 +107,7 @@ gmux list
 gmux new --name server --directory ~/Projects/my-app
 gmux split --down
 gmux send 'cargo test' --enter
+gmux key ctrl+c
 gmux info
 gmux output
 gmux notify --title 'Tests finished' 'All 32 tests passed'
@@ -114,6 +115,10 @@ gmux notify --title 'Tests finished' 'All 32 tests passed'
 
 Commands print readable text. For scripts, add `--json` to any management command,
 as in `gmux new --json`, to get its complete reply with IDs. The text layout may change.
+
+`gmux key` presses keys the way the program in the pane expects them. Give several
+to press them in order, as in `gmux key escape : w q enter`. See
+[key names](docs/daemon-api.md#key-names).
 
 Use `gmux read --ansi` to save the visible screen with colors and text styles,
 or `gmux read --start 0 --ansi > pane.ansi` to include retained scrollback.
