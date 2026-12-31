@@ -316,6 +316,52 @@ with AppFixture(dict(desktop_notifications=False, show_pane_titles=True), prefix
         close(shell)
         select(main.pane)
 
+    with scenario("slowly composed text still belongs to its discarded line"):
+        shell = new_tab("Shell")
+        # Accents half a second after other keys, and text that is composed for longer than a pause
+        for name, keys, gap in (("slow", "x´e´e", .55), ("long", "´", 1.5)):
+            closing = split(shell)
+            with delayed_saves(fixture):
+                shortcut("w")
+                type_text("echo ´")
+                time.sleep(.3)
+            wait_for(lambda: closing not in shown())
+            for key in keys:
+                type_text(key)
+                time.sleep(gap)
+            type_text(f"e; touch {name}1\ntouch {name}-next\n")
+            expect_file(f"{name}-next", f"{name}: Input stayed blocked")
+            assert not (fixture.home / f"{name}1").exists(), f"{name}: Part of a command ran"
+        close(shell)
+        select(main.pane)
+
+    with scenario("an accent left in another pane does not affect the line being typed"):
+        shell, left = new_tab("Shell"), new_tab("Left")
+        type_text("´")
+        time.sleep(.2)
+        select(shell)
+        with delayed_saves(fixture):
+            close_in_background(left)
+            type_text("touch aban")
+            time.sleep(.2)
+            assert left in panes()
+        wait_for(lambda: left not in shown())
+        type_text("doned\n")
+        expect_file("abandoned", "The line was discarded")
+        # Nor does one left in the pane that takes over.
+        type_text("´")
+        time.sleep(.2)
+        closing = new_tab("Closing")
+        with delayed_saves(fixture):
+            shortcut("w")
+            type_text("touch tak")
+            time.sleep(.2)
+        wait_for(lambda: closing not in shown())
+        type_text("eover\n")
+        expect_file("takeover", "The earlier accent changed the line")
+        close(shell)
+        select(main.pane)
+
     with scenario("a line is discarded whole if its place becomes unclear"):
         @contextmanager
         def delayed_reply(fixture):

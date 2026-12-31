@@ -94,6 +94,7 @@ pub struct Terminal {
     progress: crate::progress::PaneProgress,
     on_input: Rc<dyn Fn()>,
     hold: HoldInput,
+    on_compose: Rc<dyn Fn(bool)>,
     on_error: ErrorHandler,
     size_label: gtk::Label,
     size_revealer: gtk::Revealer,
@@ -157,6 +158,8 @@ pub(crate) struct InputContext {
     /// Called when the user types, pastes, or clicks in the program.
     pub on_input: Rc<dyn Fn()>,
     pub hold: HoldInput,
+    /// Called when the text being composed at the focus changes, with whether there is any.
+    pub on_compose: Rc<dyn Fn(bool)>,
     pub on_error: ErrorHandler,
 }
 
@@ -185,6 +188,7 @@ impl Terminal {
             clipboard,
             on_input,
             hold,
+            on_compose,
             on_error,
         } = input;
         clipboard.track(&session);
@@ -319,6 +323,7 @@ impl Terminal {
             progress,
             on_input,
             hold,
+            on_compose,
             on_error,
             size_label,
             size_revealer,
@@ -621,12 +626,16 @@ impl Terminal {
             self.encode_key(name, layout, mods, action, text);
         }
     }
-    /// Lose text that is being composed, with its line, if an action decides where input goes.
-    /// It would otherwise change what is typed later, or in another pane.
-    pub fn discard_composition(&self) {
-        if !self.im.preedit_string().0.is_empty() && (self.hold)(self.id, None) {
+    /// Lose text that is being composed if an action decides where input goes, along with its
+    /// line if the user is typing here. It would otherwise change what is typed later, or in
+    /// another pane.
+    pub fn discard_composition(&self, typing: bool) {
+        if self.composes() && (!typing || (self.hold)(self.id, None)) {
             self.im.reset();
         }
+    }
+    fn composes(&self) -> bool {
+        !self.im.preedit_string().0.is_empty()
     }
     /// Send a key that was held until this terminal was ready for it.
     pub fn send_key(&self, key: &HeldKey) {

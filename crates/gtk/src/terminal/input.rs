@@ -434,6 +434,8 @@ impl Terminal {
         focus.connect_enter(move |_| {
             if let Some(t) = weak.upgrade() {
                 t.im.focus_in();
+                // An earlier composition can still be open here.
+                (t.on_compose)(t.composes());
                 if t.session.borrow().mode(1004) {
                     let _ = t.session.borrow().report_focus(true);
                 }
@@ -443,8 +445,9 @@ impl Terminal {
         let weak = Rc::downgrade(self);
         focus.connect_leave(move |_| {
             if let Some(t) = weak.upgrade() {
-                t.discard_composition();
+                t.discard_composition(true);
                 t.im.focus_out();
+                (t.on_compose)(false);
                 if t.session.borrow().mode(1004) {
                     let _ = t.session.borrow().report_focus(false);
                 }
@@ -510,6 +513,12 @@ impl Terminal {
         self.im.connect_preedit_start(move |_| {
             if let Some(t) = weak.upgrade() {
                 (t.on_input)();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.im.connect_preedit_changed(move |_| {
+            if let Some(t) = weak.upgrade().filter(|t| t.area.has_focus()) {
+                (t.on_compose)(t.composes());
             }
         });
         let weak = Rc::downgrade(self);
