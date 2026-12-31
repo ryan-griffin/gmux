@@ -232,6 +232,13 @@ impl Ui {
         if closing.is_some() && (self.held.borrow().actions.iter()).any(|a| a.closing == closing) {
             return None;
         }
+        let active = self.active_pane().filter(|pane| pane.area.has_focus());
+        if let Some(pane) = &active
+            && closing.is_none_or(|closing| self.closes(closing, Some(pane.id)))
+        {
+            // Text being composed there is not for the place that the action leads to.
+            pane.stop_composing(false);
+        }
         // Earlier keys were for another place.
         let mut discarded = self.end_composing();
         let mut held = self.held.borrow_mut();
@@ -239,7 +246,7 @@ impl Ui {
         let id = held.next_id();
         held.actions.push(Action { id, closing, focus });
         drop(held);
-        if let Some(pane) = self.active_pane().filter(|pane| pane.area.has_focus()) {
+        if let Some(pane) = active {
             self.input_method(pane.id);
         }
         if discarded {
@@ -444,7 +451,7 @@ impl Ui {
             if let Some(ui) = weak.upgrade() {
                 let pane = (ui.active_pane()).filter(|pane| pane.area.has_focus());
                 if let Some(pane) = pane {
-                    pane.commit(text);
+                    pane.commit(text, true);
                 } else {
                     ui.hold_key(None, &|| HeldKey::from_text(text));
                 }

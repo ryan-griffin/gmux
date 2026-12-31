@@ -435,7 +435,7 @@ impl Terminal {
             if let Some(t) = weak.upgrade() {
                 t.hold.focus_moves(false);
                 if t.hold.input_method(t.id).is_none() {
-                    t.im.focus_in();
+                    t.use_input_method(true);
                 }
                 if t.session.borrow().mode(1004) {
                     let _ = t.session.borrow().report_focus(true);
@@ -501,8 +501,13 @@ impl Terminal {
         }
     }
 
-    /// Take text from an input method.
-    pub(crate) fn commit(&self, text: &str) {
+    /// Take text from an input method. An action can hold it if `holds`.
+    pub(crate) fn commit(&self, text: &str, holds: bool) {
+        let input = if holds {
+            Self::key_input
+        } else {
+            Self::encode_key
+        };
         (self.on_input)();
         self.clear_selection_for_key();
         // Only a synchronous, unchanged text commit belongs to this
@@ -513,7 +518,8 @@ impl Terminal {
             && text.len() == cp.len_utf8()
             && text.starts_with(cp)
         {
-            self.key_input(
+            input(
+                self,
                 key.name().as_deref().unwrap_or(""),
                 layout,
                 mods,
@@ -521,7 +527,7 @@ impl Terminal {
                 text,
             );
         } else {
-            self.key_input("", KeyLayout::default(), 0, KeyAction::Press, text);
+            input(self, "", KeyLayout::default(), 0, KeyAction::Press, text);
         }
     }
 
@@ -543,7 +549,7 @@ impl Terminal {
         let weak = Rc::downgrade(self);
         self.im.connect_commit(move |_, text| {
             if let Some(t) = weak.upgrade() {
-                t.commit(text);
+                t.commit(text, t.im_used.get());
             }
         });
         let weak = Rc::downgrade(self);
