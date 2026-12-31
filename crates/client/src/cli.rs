@@ -84,6 +84,17 @@ pub enum TerminalCommand {
         #[arg(long)]
         enter: bool,
     },
+    /// Press keys in a pane, such as ctrl+c, or several in order: escape : w q enter
+    #[command(
+        after_help = "Keys are single characters, enter, escape, tab, backspace, insert, delete, up, down, left, right, home, end, page-up, page-down, space, and f1 to f25. Names ignore case.\nPut ctrl, alt, shift, or super before a key with +, as in ctrl+shift+up. Press + itself with + or ctrl++.\nLetters keep their case on their own. After a modifier, add shift for a capital."
+    )]
+    Key {
+        #[arg(required = true, value_name = "KEY")]
+        keys: Vec<String>,
+        /// Pane ID; defaults to GMUX_PANE, then the active pane in GTK or the only local pane.
+        #[arg(short, long, env = "GMUX_PANE")]
+        pane: Option<u64>,
+    },
     /// Read the visible screen or a range of retained rows.
     Read {
         /// Pane ID; defaults to GMUX_PANE, then the active pane in GTK or the only local pane.
@@ -141,9 +152,11 @@ impl TerminalCommand {
             Self::Read { .. } => View::Text,
             Self::Links { .. } => View::Links,
             Self::Split { .. } => View::Created(&["pane"]),
-            Self::Send { .. } | Self::Notify { .. } | Self::Close { .. } | Self::Rename { .. } => {
-                View::Quiet
-            }
+            Self::Send { .. }
+            | Self::Key { .. }
+            | Self::Notify { .. }
+            | Self::Close { .. }
+            | Self::Rename { .. } => View::Quiet,
         }
     }
     #[inline]
@@ -172,6 +185,7 @@ impl TerminalCommand {
                 paste: true,
                 enter,
             })?,
+            Self::Key { keys, pane } => serde_json::to_value(PaneRequest::Key { pane, keys })?,
             Self::Links { pane } => serde_json::to_value(PaneRequest::Links { pane })?,
             Self::Read {
                 pane,

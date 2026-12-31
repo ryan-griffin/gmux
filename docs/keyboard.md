@@ -32,7 +32,8 @@ encoder cannot give every international function or level-selection key a
 separate protocol identity. Dead keys without a Unicode base report that base
 as unavailable. Callers without a hardware event report an unavailable physical
 identity while retaining text and any layout information they can supply.
-CLI/socket callers without a hardware event use the same explicit fallback.
+The `key` command has no keyboard to ask, so it supplies US positions and base
+characters. See [key names](daemon-api.md#key-names).
 
 Programs that enable the [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/)
 can receive play/pause, stop, next/previous track, volume down/up, and mute.

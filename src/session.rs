@@ -1,5 +1,6 @@
 //! Terminal processes and state, independent of GTK widgets and rendering.
 
+mod keys;
 mod pty;
 mod shell;
 
@@ -659,6 +660,12 @@ impl TerminalSession {
     pub(crate) fn send_text(&mut self, text: &str, enter: bool) -> anyhow::Result<()> {
         let bytes = self.paste(text)?;
         self.send_with_enter(&bytes, enter)
+    }
+
+    /// Press named keys in order, or send nothing if any is unknown.
+    pub(crate) fn send_keys(&mut self, keys: &[String]) -> anyhow::Result<()> {
+        let bytes = keys::encode(&mut self.engine, keys)?;
+        self.send(&bytes)
     }
 
     pub(crate) fn clipboard_queue_budget(&self) -> usize {

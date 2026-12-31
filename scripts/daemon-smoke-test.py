@@ -138,7 +138,7 @@ with AppFixture(prefix="gmux-execution-", env={"GTK_A11Y": "none"}) as fixture:
                 return rpc("_state", client=False)["execution"]
             before = execution()
             for owner, reason in (("0" * 32, "another daemon"), (None, "GMUX_DAEMON is missing")):
-                for attempt in (("split",), ("send", "WRONG"), ("read",), ("links",), ("notify", "Wrong"), ("close",),
+                for attempt in (("split",), ("send", "WRONG"), ("key", "x"), ("read",), ("links",), ("notify", "Wrong"), ("close",),
                                 ("rename", "Wrong"), ("rename", "--reset"), ("info",), ("output",),
                                 ("--connection", "local", "close")):
                     refused = inside(owner, *attempt)
@@ -161,6 +161,18 @@ with AppFixture(prefix="gmux-execution-", env={"GTK_A11Y": "none"}) as fixture:
         time.sleep(0.1)
         cli("send", "--pane", pane, "printf '\\033[2J\\033[HHEADLESS_READY'", "--enter")
         wait_for(lambda: "HEADLESS_READY" in cli("read", "--pane", pane, text=True))
+        # Keys can interrupt a program. An unknown key keeps the whole request from being sent.
+        send(pane, "sleep 60")
+        wait_for(lambda: rpc("busy", client=False, panes=[pane])["busy"])
+        assert cli("key", "--pane", pane, "ctrl+c") == {"ok": True}
+        wait_for(lambda: not rpc("busy", client=False, panes=[pane])["busy"])
+        refused = subprocess.run([str(cargo_binary("gmux")), "key", "--pane", str(pane), "W", "nope"],
+                                 env=env, capture_output=True, text=True, timeout=10)
+        assert refused.returncode == 1 and 'Unknown key "nope"' in refused.stderr, refused
+        assert cli("key", *"echo", "space", *"KEYS+", "enter", "--pane", pane, text=True) == ""
+        wait_for(lambda: "KEYS+" in cli("read", "--pane", pane, text=True).splitlines())
+        send(pane, "printf '\\033[2J\\033[HHEADLESS_READY'")
+        wait_for(lambda: cli("read", "--pane", pane, text=True).startswith("HEADLESS_READY"))
         # Without --json, replies are readable text on stdout with nothing on stderr.
         extra = cli("split", "--pane", pane, text=True)
         assert re.fullmatch(r"Created pane \d+\n", extra), extra

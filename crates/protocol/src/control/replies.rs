@@ -141,7 +141,9 @@ impl ExecutionRequest {
             Self::Status => Reply::Status(crate::json::parse(bytes)?),
             Self::Scrollback { .. } => Reply::Scrollback(serde_json::from_slice(bytes)?),
             Self::Stop { .. } => Reply::Stopped(serde_json::from_slice(bytes)?),
-            Self::Send { .. } | Self::Notify { .. } => Reply::Done(serde_json::from_slice(bytes)?),
+            Self::Send { .. } | Self::Key { .. } | Self::Notify { .. } => {
+                Reply::Done(serde_json::from_slice(bytes)?)
+            }
             Self::Busy { .. } => Reply::Busy(serde_json::from_slice(bytes)?),
             Self::Metadata { .. } => Reply::Metadata(serde_json::from_slice(bytes)?),
             Self::Read { .. } | Self::CommandOutput { .. } | Self::Copy { .. } => {
@@ -181,7 +183,7 @@ impl Request {
                 Reply::Links(serde_json::from_slice(bytes)?)
             }
             Self::Public(PublicRequest::Pane(
-                PaneRequest::Send { .. } | PaneRequest::Notify { .. },
+                PaneRequest::Send { .. } | PaneRequest::Key { .. } | PaneRequest::Notify { .. },
             )) => Reply::Done(serde_json::from_slice(bytes)?),
             Self::Public(PublicRequest::Status) => Reply::Status(crate::json::parse(bytes)?),
             Self::Public(PublicRequest::List) => Reply::List(serde_json::from_slice(bytes)?),

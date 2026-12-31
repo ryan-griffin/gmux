@@ -690,7 +690,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         unknown = {key: value for key, value in inherited.items() if key != "GMUX_DAEMON"}
         for env, reason in ((foreign, "another daemon"), (unknown, "GMUX_DAEMON is missing")):
             for selector in ((), ("--connection", "local")):
-                for args in (("split",), ("send", "WRONG"), ("read",), ("links",), ("notify", "Wrong"), ("close",),
+                for args in (("split",), ("send", "WRONG"), ("key", "x"), ("read",), ("links",), ("notify", "Wrong"), ("close",),
                              ("rename", "Wrong"), ("move", "--workspace", workspace)):
                     refused = command(a, *args, *selector, env=env, check=False)
                     option = "--tab" if args[0] in ("rename", "move") else "--pane"

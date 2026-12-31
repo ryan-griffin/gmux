@@ -172,6 +172,8 @@ Local and TCP control connections support these methods:
 - `send` writes `text` to `pane`. Set `paste` for terminal paste handling and
   `enter` to append a carriage return and submit the text as a command.
   `enter` works with both raw input and paste handling.
+- `key` presses `keys`, an array of [key names](#key-names), in `pane` in order.
+  Keys from one request stay together in the pane's input.
 - `read` returns a pane's visible terminal contents in `text`. Optional `start`,
   `end`, and `ansi` fields control [terminal export](#terminal-export).
 - `links` returns `frame` and `hyperlinks` for the daemon's default viewport.
@@ -245,6 +247,30 @@ duplicate keys and extra fields.
 Control replies, handshakes, stream events, saved directories, and
 authentication token file paths use the same encoding. Titles and labels may
 show replacement characters for invalid bytes.
+
+### Key names
+
+```sh
+gmux key ctrl+c
+gmux key --pane 2 escape : w q enter
+gmux rpc '{"method":"key","pane":2,"keys":["ctrl+shift+up"]}'
+```
+
+A key is a single character or one of these names, in any case: `enter`, `escape`,
+`tab`, `backspace`, `insert`, `delete`, `up`, `down`, `left`, `right`, `home`, `end`,
+`page-up`, `page-down`, `space`, and `f1` to `f25`. Join `ctrl`, `alt`, `shift`, or
+`super` before it with `+`. Press `+` itself with `+`, or `ctrl++` with a modifier.
+
+A letter on its own keeps its case. After a modifier its case is ignored, so `Ctrl+C`
+is `ctrl+c`; add `shift` for a capital. If any key is unknown, the request fails and
+sends nothing.
+
+The daemon encodes keys for the modes the program has set, like keys pressed in a
+window. Characters use the positions of a US keyboard, so `:` is Shift and the
+semicolon key. Each press is followed by a release, which only programs that asked for
+release events receive. Modifiers are not reported as separate key events. As on a
+keyboard, a combination can send nothing, or only its character, if the program's
+modes cannot express it.
 
 ### Terminal export
 
