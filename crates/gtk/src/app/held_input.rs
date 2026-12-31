@@ -35,6 +35,8 @@ pub(super) struct HeldInput {
     closing: bool,
     /// The last key of a line that is being discarded.
     discarding: Option<Instant>,
+    /// Whether the focus is composing text, which continues its line however long it takes.
+    composing: bool,
     /// An alert received the start of that line, and the user was not told.
     unreported: bool,
     /// Composes text while no terminal has the focus to do so.
@@ -58,7 +60,8 @@ impl HeldInput {
     }
     /// Whether to drop a key as part of a discarded line.
     fn continues_discarded(&mut self, ends_line: bool) -> bool {
-        let continues = (self.discarding).is_some_and(|last| last.elapsed() < TYPING_PAUSE);
+        let continues =
+            (self.discarding).is_some_and(|last| self.composing || last.elapsed() < TYPING_PAUSE);
         self.discarding = (continues && !ends_line).then(Instant::now);
         continues
     }
@@ -112,6 +115,21 @@ impl Ui {
     fn passes_input(&self) -> bool {
         let held = self.held.borrow();
         held.actions.is_empty() && held.discarding.is_none()
+    }
+    /// A key was pressed. Keep discarding its line while an input method handles the key.
+    fn key_pressed(&self) {
+        let mut held = self.held.borrow_mut();
+        if held.discarding.is_some()
+            && (!self.focus_edits_text() || self.undecided(&held, None).is_some())
+        {
+            held.continues_discarded(false);
+        }
+    }
+    /// Text being composed changed, possibly without a key, and ends if `composing` is false.
+    pub(super) fn composition_changed(&self, composing: bool) {
+        let mut held = self.held.borrow_mut();
+        held.continues_discarded(false);
+        held.composing = composing;
     }
     fn focus_edits_text(&self) -> bool {
         self.focus_widget()
@@ -212,7 +230,7 @@ impl Ui {
         held.actions.push(Action { id, closing, focus });
         drop(held);
         if let Some(pane) = self.active_pane() {
-            pane.discard_composition();
+            pane.discard_composition(pane.area.has_focus());
         }
         if discarded {
             self.report_discarded();
@@ -254,6 +272,10 @@ impl Ui {
         if let Some(pane) = pane {
             let keys = std::mem::take(&mut held.keys);
             drop(held);
+            if !keys.is_empty() {
+                // An accent left here earlier is not part of this line.
+                pane.discard_composition(false);
+            }
             for key in keys {
                 pane.send_key(&key);
             }
@@ -386,6 +408,12 @@ impl Ui {
                 ui.hold_key(None, &|| HeldKey::from_text(text));
             }
         });
+        let weak = Rc::downgrade(self);
+        im.connect_preedit_changed(move |im| {
+            if let Some(ui) = weak.upgrade() {
+                ui.composition_changed(!im.preedit_string().0.is_empty());
+            }
+        });
         self.held.borrow_mut().im = Some(im.clone());
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -412,7 +440,13 @@ impl Ui {
                 || ui.hold_key(None, &|| key.clone())
         };
         let pressed = hold.clone();
-        keys.connect_key_pressed(move |keys, key, _, _| pressed(keys, key).into());
+        let weak = Rc::downgrade(self);
+        keys.connect_key_pressed(move |keys, key, _, _| {
+            if let Some(ui) = weak.upgrade().filter(|ui| !ui.passes_input()) {
+                ui.key_pressed();
+            }
+            pressed(keys, key).into()
+        });
         keys.connect_key_released(move |keys, key, _, _| {
             hold(keys, key);
         });
