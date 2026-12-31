@@ -53,6 +53,10 @@ impl Controls {
                 {
                     break;
                 }
+                for (control, fd) in controls.iter_mut().zip(&fds[1..]) {
+                    control.hangup = control.waiting
+                        && fd.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0;
+                }
             }
         });
         Self {
@@ -86,6 +90,10 @@ pub(super) struct Control {
     slot: Option<gmux_platform::unix::ipc::ControlSlot>,
     pub(super) deadline: Option<Instant>,
     eof: bool,
+    /// A pending wait has no deadline or slot, sends several lines, and ends with its
+    /// connection.
+    waiting: bool,
+    hangup: bool,
 }
 impl Control {
     pub(super) fn new(connection: Arc<Connection>, input: Vec<u8>, receipts: bool) -> Self {
@@ -101,6 +109,8 @@ impl Control {
             slot: None,
             deadline,
             eof: false,
+            waiting: false,
+            hangup: false,
         }
     }
     fn buffered_request(&self) -> bool {
@@ -109,6 +119,9 @@ impl Control {
     fn pollfd(&self) -> libc::pollfd {
         let events = if !self.output.is_empty() {
             libc::POLLOUT
+        } else if self.waiting {
+            // Only this shows that the caller left. It closes both directions at once.
+            libc::POLLRDHUP
         } else if self.pending.is_none() && !self.eof {
             libc::POLLIN
         } else {
@@ -139,6 +152,21 @@ impl Control {
         self.deadline = Some(Instant::now() + TIMEOUT);
         Ok(())
     }
+    /// Queue what the daemon has reported. It drops its sender after the reply.
+    fn service_wait(&mut self) -> anyhow::Result<()> {
+        while let Some(pending) = &self.pending {
+            match pending.try_recv() {
+                Ok(value) => self.reply(value)?,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
+            }
+        }
+        anyhow::ensure!(
+            self.pending.is_some() || !self.output.is_empty(),
+            "Remote wait ended"
+        );
+        Ok(())
+    }
     pub(super) fn service(
         &mut self,
         dispatch: &Dispatch,
@@ -149,7 +177,13 @@ impl Control {
             !self.deadline.is_some_and(|at| Instant::now() >= at),
             "Remote request timed out"
         );
-        if let Some(pending) = &self.pending {
+        anyhow::ensure!(!self.hangup, "Remote control disconnected");
+        if self.waiting {
+            self.service_wait()?;
+            if self.output.is_empty() {
+                return Ok(());
+            }
+        } else if let Some(pending) = &self.pending {
             // Read the reply first: a receipt recorded before it is then visible too.
             let reply = pending.try_recv();
             if let Some(created) = self.receipt.as_ref().and_then(RemoteReceipt::get) {
@@ -187,6 +221,11 @@ impl Control {
             }
             self.output = Vec::new();
             self.offset = 0;
+            if self.waiting {
+                self.deadline = None;
+                anyhow::ensure!(self.pending.is_some(), "Remote wait ended");
+                return Ok(());
+            }
             if self.pending.is_some() {
                 return Ok(());
             }
@@ -227,12 +266,14 @@ impl Control {
             }
             match request {
                 Ok(request) => {
+                    let waiting = matches!(request, ExecutionRequest::Wait { .. });
                     let Some(slot) = dispatch.admission.acquire() else {
                         self.reply(json!({"error":"Control admission limit reached"}))?;
                         return Ok(());
                     };
                     self.slot = Some(slot);
-                    let (reply, result) = mpsc::sync_channel(1);
+                    // A wait can report that its text was sent before its reply.
+                    let (reply, result) = mpsc::sync_channel(2);
                     let receipt = self.receipts.then(|| RemoteReceipt::new(wake.clone()));
                     let request = super::super::commands::ControlRequest::remote(
                         request,
@@ -243,6 +284,12 @@ impl Control {
                     if let Err(error) = dispatch.send(Incoming::Control(request)) {
                         self.slot = None;
                         self.reply(json!({"error":error.to_string()}))?;
+                    } else if waiting {
+                        self.pending = Some(result);
+                        self.waiting = true;
+                        self.slot = None;
+                        self.deadline = None;
+                        self.connection.start_waiting();
                     } else {
                         self.pending = Some(result);
                         self.receipt = receipt;

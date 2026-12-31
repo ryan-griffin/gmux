@@ -335,12 +335,26 @@ static void shell_output_end_check(GmuxEngine *e) {
         !shell_track(e, &e->output_end.point, row);
 }
 
+// Report every marker, even while a program has left the alternate screen on.
+static void shell_lifecycle(GmuxEngine *e, const GhosttyTerminalSemanticPrompt *event) {
+    GmuxCommandEvent report = {.has_exit_code = event->has_exit_code, .exit_code = event->exit_code};
+    switch (event->kind) {
+    case GHOSTTY_SEMANTIC_PROMPT_PROMPT_START:
+        if (event->prompt_kind == GHOSTTY_SEMANTIC_PROMPT_PROMPT_RIGHT) return;
+        report.kind = event->prompt_kind == GHOSTTY_SEMANTIC_PROMPT_PROMPT_PRIMARY ? 1 : 5;
+        break;
+    case GHOSTTY_SEMANTIC_PROMPT_INPUT_START: report.kind = 2; break;
+    case GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START: report.kind = 3; break;
+    case GHOSTTY_SEMANTIC_PROMPT_COMMAND_END: report.kind = 4; break;
+    default: return;
+    }
+    e->callback(e->userdata, 8, (const uint8_t *)&report, sizeof(report));
+}
+
 static void semantic_prompt(GhosttyTerminal terminal, void *ud,
     const GhosttyTerminalSemanticPrompt *event) {
     GmuxEngine *e = ud;
-    if (event->kind == GHOSTTY_SEMANTIC_PROMPT_PROMPT_START &&
-        event->prompt_kind == GHOSTTY_SEMANTIC_PROMPT_PROMPT_PRIMARY)
-        e->callback(e->userdata, 8, NULL, 0);
+    shell_lifecycle(e, event);
     if (!shell_primary(e)) return;
     GmuxCommandEvent report = {0};
     uint16_t x = 0, y = 0;

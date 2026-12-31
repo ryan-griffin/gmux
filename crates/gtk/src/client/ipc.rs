@@ -88,6 +88,26 @@ pub fn workspaces() -> anyhow::Result<Value> {
     Ok(serde_json::json!({"workspaces":list["workspaces"].take()}))
 }
 
+/// The daemon that a numeric pane ID belongs to when no connection is named: the active
+/// window's default, or this computer's if GTK is closed.
+pub fn default_endpoint() -> anyhow::Result<ipc::Endpoint> {
+    use gmux_client::connections::Catalog;
+    use gmux_platform::unix::ipc::{call_if_running, companion_path};
+    let list = serde_json::json!({"method":"list"});
+    let Some(list) = call_if_running(&companion_path(".ui"), list, None)? else {
+        return Ok(ipc::Endpoint::local());
+    };
+    let daemon = serde_json::from_value(list["daemon"].clone())
+        .context("The window has no default connection; use --connection")?;
+    let remotes = Catalog::load()?.connections();
+    Ok(
+        match remotes.into_iter().find(|remote| remote.daemon == daemon) {
+            Some(remote) => ipc::Endpoint::remote(remote.name, Some(daemon)),
+            None => ipc::Endpoint::local(),
+        },
+    )
+}
+
 /// Inspect a pane on this computer as the active window shows it, or through the
 /// daemon if GTK is closed or the window does not have the pane.
 pub fn inspect_local(body: Value) -> anyhow::Result<Value> {

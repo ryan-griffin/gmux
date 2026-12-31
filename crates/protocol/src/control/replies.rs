@@ -17,6 +17,66 @@ pub enum ExecutionReply {
     Metadata(Box<PaneMetadata>),
     Content(crate::clipboard::Content),
     Links(PaneLinks),
+    Waited(WaitReply),
+}
+
+/// How a wait ended. Only `Finished` has the command's exit status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WaitOutcome {
+    Finished,
+    /// The caller's time limit passed. The command may still be running.
+    Timeout,
+    /// The pane was not at a prompt, so nothing was sent.
+    Busy,
+    /// The submitted text did not start a command.
+    NotStarted,
+    /// The command ended, or none ran, without an exit status being reported.
+    NoStatus,
+    /// The shell does not report its commands.
+    Unsupported,
+    /// The pane closed or its shell exited.
+    Closed,
+    DaemonStopped,
+    /// The connection to the daemon was lost.
+    Disconnected,
+    /// The wait could not begin.
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitReply {
+    pub pane: u64,
+    pub outcome: WaitOutcome,
+    pub exit_code: Option<i32>,
+    /// Whether the text reached the pane. Missing without text, or if that is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+impl WaitReply {
+    pub const TIMEOUT_STATUS: u8 = 124;
+    pub const FAILURE_STATUS: u8 = 125;
+
+    /// The process exit status of a client that waited, like that of `timeout`.
+    pub fn exit_status(&self) -> u8 {
+        match self.outcome {
+            WaitOutcome::Finished => self
+                .exit_code
+                .and_then(|code| u8::try_from(code).ok())
+                .unwrap_or(u8::MAX),
+            WaitOutcome::Timeout => Self::TIMEOUT_STATUS,
+            _ => Self::FAILURE_STATUS,
+        }
+    }
+}
+
+/// Precedes a wait's reply once its text is in the pane's input.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaitSent {
+    pub sent: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -150,6 +210,7 @@ impl ExecutionRequest {
                 Reply::Content(serde_json::from_slice(bytes)?)
             }
             Self::Links { .. } => Reply::Links(serde_json::from_slice(bytes)?),
+            Self::Wait { .. } => Reply::Waited(serde_json::from_slice(bytes)?),
         })
     }
 }

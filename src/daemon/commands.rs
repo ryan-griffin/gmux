@@ -49,6 +49,21 @@ impl Cancellation {
             Self::Remote { cancelled, .. } => !cancelled.load(std::sync::atomic::Ordering::Acquire),
         }
     }
+    /// Start a request that is answered whenever it finishes. A local caller's socket
+    /// moves here, which frees its handler and control slot.
+    fn into_peer(self, reply: Reply) -> Option<waits::Peer> {
+        if !self.begin() {
+            return None;
+        }
+        match self {
+            Self::Local(state) => state.detach().map(waits::Peer::Local),
+            Self::Remote { cancelled, .. } => Some(waits::Peer::Remote {
+                reply: reply.sender,
+                wake: waits::WakeOnDrop(reply.wake?),
+                cancelled,
+            }),
+        }
+    }
     fn record_started(&self, ids: CommittedCreation) {
         match self {
             Self::Local(state) => state.record_started(ids),
@@ -114,6 +129,8 @@ impl Reply {
     }
     fn send(self, value: Value) {
         let _ = self.sender.try_send(value);
+        // A refused wait closes its connection once the sender is gone.
+        drop(self.sender);
         if let Some(wake) = self.wake {
             wake.notify();
         }
@@ -299,6 +316,12 @@ impl PendingControl {
         daemon: &mut Daemon,
         worker: &Worker,
     ) -> StartOutcome {
+        if let ExecutionRequest::Wait { pane, text } = request {
+            if let Some(peer) = cancellation.into_peer(sender) {
+                daemon.start_wait(pane, text, peer);
+            }
+            return StartOutcome::Complete;
+        }
         let result = match daemon.control(request, &cancellation) {
             Ok(ControlStep::Cancelled) => return StartOutcome::Complete,
             Ok(ControlStep::NeedIds { request, count }) => {
@@ -705,6 +728,7 @@ impl Daemon {
                     "local_clients": self.frontends.values().filter(|f| f.attached && !f.remote).count(),
                     "remote_clients": self.frontends.values().filter(|f| f.attached && f.remote).count(),
                     "panes": self.sessions.len(),
+                    "waits": self.waits.len(),
                     "uptime_seconds": self.started.elapsed().as_secs(),
                     "snapshots": self.snapshots,
                     "sent_rows": self.sent_rows,
@@ -852,6 +876,7 @@ impl Daemon {
                     Acknowledgement { ok: true },
                 )))
             }
+            ExecutionRequest::Wait { .. } => unreachable!("Waits are not answered at once"),
             ExecutionRequest::Notify {
                 pane: id,
                 title,

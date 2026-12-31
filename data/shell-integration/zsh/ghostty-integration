@@ -303,7 +303,8 @@ _ghostty_deferred_init() {
     # emit 133;B to mark the input area, which is needed for click-to-move.
     (( $+functions[_ghostty_zle_line_init] )) || _ghostty_zle_line_init() { builtin true; }
     functions[_ghostty_zle_line_init]="
-        if [[ \$PS1 != *$'%{\\e]133;A'* ]]; then
+        # Gmux: vared and select prompt inside a running command, not for a new one.
+        if [[ \$CONTEXT != vared && \$CONTEXT != select && \$PS1 != *$'%{\\e]133;A'* ]]; then
             # Gmux: the cursor is not at the start of the input on a PS2 line, or
             # when the line starts with text, such as from print -z. Do not start
             # a new prompt there. Redraw such text so that it is marked as input.

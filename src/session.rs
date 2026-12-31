@@ -653,6 +653,13 @@ impl TerminalSession {
         }
         if !reply {
             self.shell.record_input(bytes, enter);
+            // A paste keeps its line breaks until Enter follows it.
+            if enter
+                || (bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n'))
+                    && !bytes.starts_with(b"\x1b[200~"))
+            {
+                self.engine.commands().submit(Instant::now());
+            }
         }
         Ok(())
     }
@@ -1103,6 +1110,12 @@ impl TerminalSession {
         })
     }
 
+    pub(crate) fn commands(&self) -> &crate::commands::CommandTracker {
+        self.engine.commands()
+    }
+    pub(crate) fn commands_mut(&mut self) -> &mut crate::commands::CommandTracker {
+        self.engine.commands_mut()
+    }
     pub(crate) fn command_state(&self) -> gmux_protocol::shell::CommandState {
         self.engine.command_state()
     }

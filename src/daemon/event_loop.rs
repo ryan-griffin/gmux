@@ -129,6 +129,8 @@ pub fn run() -> anyhow::Result<()> {
                 });
             }
         }
+        let waits_index = fds.len();
+        fds.extend(daemon.waits.poll_fds());
         drop(readiness_cost);
         let deadline_cost = profile::scope(
             profile::Stage::Deadlines,
@@ -189,6 +191,7 @@ pub fn run() -> anyhow::Result<()> {
                 })
                 .min(),
             held.then_some(next_held),
+            daemon.waits.deadline(),
             daemon
                 .git
                 .as_ref()
@@ -218,6 +221,7 @@ pub fn run() -> anyhow::Result<()> {
             }
             return Err(error.into());
         }
+        daemon.waits.disconnect(&fds[waits_index..]);
         if fds[0].revents & libc::POLLIN != 0 {
             for _ in 0..8 {
                 match listener.accept() {
@@ -284,6 +288,7 @@ pub fn run() -> anyhow::Result<()> {
             for launch in launching.drain(..) {
                 launch.fail(&daemon, "Daemon is shutting down".into());
             }
+            daemon.stop_waits();
         }
         for (requested, result) in id_worker.results() {
             match daemon.ids.complete_refill(requested, result) {
@@ -603,6 +608,8 @@ pub fn run() -> anyhow::Result<()> {
             let mut budget = gmux_platform::work::Budget::new(Duration::from_millis(1), 16);
             daemon.flush_frontends_budgeted(&mut budget);
         }
+        // Report commands that finished before removing panes that exited.
+        daemon.advance_waits();
         save_exits(&mut daemon, &persistence, exited.drain(..));
         // The topology is unchanged, so this needs no new revision.
         if daemon.drop_cleared_checkpoints()

@@ -153,6 +153,64 @@ removes all anchors except the open prompt's, and keeps execution metadata. Daem
 restoration starts a fresh shell and restores text history without old command state
 or prompt anchors.
 
+## Waiting for commands
+
+```sh
+gmux send 'cargo test' --wait --pane 2
+gmux wait --pane 2 --timeout 60
+```
+
+`send --wait` runs the text as a command, waits for it, and exits with its status.
+`wait` does the same for the command that is running, or for a line that was just
+submitted. When the pane is idle, it returns the last command's status at once. Both
+need an explicit `--pane` and refuse the pane they run in. They print nothing on
+success; use `gmux output` for the command's output.
+
+| Exit status | Meaning |
+|---|---|
+| 0–255 | The command's own status. Values outside this range become 255. |
+| 124 | `--timeout` passed. |
+| 125 | Any other failure to wait, with the reason on standard error. |
+
+A command can also exit with 124 or 125. `--json` tells them apart, and prints its
+object on failure too, unless the request is invalid, such as one without `--pane`:
+
+```json
+{"pane":2,"outcome":"finished","exit_code":101,"sent":true}
+```
+
+| `outcome` | Meaning |
+|---|---|
+| `finished` | `exit_code` has the command's status. It is `null` otherwise. |
+| `timeout` | `--timeout` passed. |
+| `busy` | The pane is running a command or has an unfinished line. Nothing was sent. |
+| `not-started` | The line started no command, such as a syntax error or an open quote. |
+| `no-status` | The command ended without a status, or no command has run. |
+| `unsupported` | The shell reports no markers, or cannot take several lines as one paste. |
+| `closed` | The pane closed or its shell exited. |
+| `daemon-stopped` | The daemon stopped. |
+| `disconnected` | The connection to the daemon was lost. |
+| `error` | The wait could not begin. |
+
+`error` describes every outcome except `finished`. `sent` tells whether the text
+reached the pane. It is missing for `wait`, and when a timeout or lost connection
+leaves that unknown.
+
+Stopping a wait, with Ctrl+C or a timeout, leaves the command running. Text is held for
+up to five seconds while the shell starts or draws its prompt, and is not sent if the
+caller leaves first. A line that starts nothing is reported a second after the next
+prompt, because Zsh themes can redraw the prompt before a command starts.
+
+- Several lines count as one command and return the last status. Text that is already
+  typed at the prompt becomes part of the command, as with `send --enter`.
+- A suspended job ends the wait with the shell's status, such as 148. A background job
+  ends it at once.
+- A nested or SSH shell without markers keeps the wait going until it exits. One with
+  markers ends it with `no-status` at its first prompt, and later waits apply to
+  commands inside it.
+- Input typed ahead while a command runs is not tracked. A wait ends with the running
+  command.
+
 ## Manual and nested shells
 
 For Bash, source this in `~/.bashrc`, after any `PROMPT_COMMAND` assignments:

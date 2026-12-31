@@ -2,8 +2,8 @@ use anyhow::Context as _;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum, parser::ValueSource};
 use gmux_client::{
     cli::{
-        TerminalCommand, View, calling_daemon, expect_calling_daemon, inherits_target,
-        print_response,
+        TerminalCommand, View, WaitCommand, calling_daemon, expect_calling_daemon, inherits_target,
+        print_response, run_wait,
     },
     ipc,
 };
@@ -13,7 +13,7 @@ use gmux_protocol::control::{
 };
 use gmux_protocol::directory::Directory;
 use serde_json::{Value, json};
-use std::{net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
 #[command(
@@ -307,29 +307,28 @@ fn stop_daemon(endpoint: &ipc::Endpoint, force: bool) -> anyhow::Result<StopRepl
     anyhow::bail!("{panes} busy. Use --force to stop the daemon anyway")
 }
 
-fn main() -> std::process::ExitCode {
+fn main() -> ExitCode {
     match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("Error: {error:#}");
             if error.is::<gmux_protocol::control::DaemonAlreadyRunning>() {
-                std::process::ExitCode::from(
-                    gmux_protocol::control::DaemonAlreadyRunning::EXIT_CODE,
-                )
+                ExitCode::from(gmux_protocol::control::DaemonAlreadyRunning::EXIT_CODE)
             } else {
-                std::process::ExitCode::FAILURE
+                ExitCode::FAILURE
             }
         }
     }
 }
 
-fn run() -> anyhow::Result<()> {
+fn run() -> anyhow::Result<ExitCode> {
     if std::env::args_os().len() == 1 {
         use std::io::Write;
         let result = Cli::command()
             .print_help()
             .and_then(|()| writeln!(std::io::stdout()));
-        return gmux_client::cli::finish_output(result);
+        gmux_client::cli::finish_output(result)?;
+        return Ok(ExitCode::SUCCESS);
     }
     // Serving only needs launch options. Avoid constructing the management
     // command parser and touching its code pages in the resident process.
@@ -339,7 +338,8 @@ fn run() -> anyhow::Result<()> {
         } else {
             ServeCli::parse_from(std::env::args_os().skip(1)).options
         };
-        return options.run();
+        options.run()?;
+        return Ok(ExitCode::SUCCESS);
     }
     let (cli, source) = gmux_client::cli::parse::<Cli>()?;
     if let Command::Serve(options) = cli.command {
@@ -347,7 +347,26 @@ fn run() -> anyhow::Result<()> {
             cli.connection.is_none(),
             "serve runs locally; connection selectors require a management command"
         );
-        return options.run();
+        options.run()?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let wait = match cli.command {
+        Command::Terminal(command) if command.waits() => {
+            return Ok(run_wait(
+                command.into_wait(source),
+                move || ipc::Endpoint::named(cli.connection),
+                cli.json,
+            ));
+        }
+        Command::Rpc { ref request } => WaitCommand::from_rpc(request),
+        _ => None,
+    };
+    if let Some(command) = wait {
+        return Ok(run_wait(
+            command,
+            move || ipc::Endpoint::named(cli.connection),
+            true,
+        ));
     }
     let connection = match cli.connection {
         Some(name) if gmux_client::connections::Catalog::selects_local(&name)? => None,
@@ -519,5 +538,6 @@ fn run() -> anyhow::Result<()> {
     } else {
         endpoint().call(request)?
     };
-    print_response(response, view)
+    print_response(response, view)?;
+    Ok(ExitCode::SUCCESS)
 }

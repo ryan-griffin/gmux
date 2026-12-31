@@ -50,6 +50,15 @@ impl Endpoint {
     pub fn remote(name: String, daemon: Option<gmux_protocol::model::DaemonId>) -> Self {
         Self::Saved { name, daemon }
     }
+    /// Select a connection as a user names it. No name means this computer.
+    pub fn named(name: Option<String>) -> anyhow::Result<Self> {
+        Ok(match name {
+            Some(name) if !crate::connections::Catalog::selects_local(&name)? => {
+                Self::remote(name, None)
+            }
+            _ => Self::local(),
+        })
+    }
     pub fn tcp(
         address: String,
         credentials: crate::network::Credentials,
@@ -119,6 +128,71 @@ impl Endpoint {
     ) -> anyhow::Result<Self> {
         let name = name.to_owned();
         runtime::blocking(move || Self::resolve(&name, daemon)).await
+    }
+    /// Send a wait and return its connection, which carries replies until it closes.
+    /// Runs `sending` just before the daemon can receive it. Fails unless the endpoint is
+    /// `expected`, if given.
+    pub(crate) async fn open_wait(
+        &self,
+        request: &ExecutionRequest,
+        pane: u64,
+        expected: Option<gmux_protocol::model::DaemonId>,
+        sending: impl Fn(),
+    ) -> anyhow::Result<Box<dyn tokio::io::AsyncBufRead + Unpin>> {
+        let deadline = Instant::now() + gmux_protocol::network::TIMEOUT;
+        match self {
+            Self::Unix { control, .. } => {
+                if crate::wait::may_be_own_pane(pane) {
+                    let hello = Self::call_unix(
+                        control,
+                        serde_json::json!({"method":"_hello"}),
+                        &RequestContext::default(),
+                    )
+                    .await?;
+                    crate::wait::refuse_own_pane(serde_json::from_value(hello["daemon"].clone())?)?;
+                }
+                let mut stream = unix::connect_unix_with_deadline(control, deadline, false)
+                    .await?
+                    .expect("An absent socket is an error");
+                let mut request = serde_json::to_value(request)?;
+                if let Some(expected) = expected {
+                    request["daemon"] = serde_json::to_value(expected)?;
+                }
+                let bytes = gmux_platform::unix::ipc::encode_request(&request, Some(deadline))?;
+                sending();
+                unix::write_request(&mut stream, &bytes, deadline).await?;
+                Ok(Box::new(tokio::io::BufReader::new(stream)))
+            }
+            Self::Tcp {
+                address,
+                credentials,
+                daemon,
+            } => {
+                let (mut stream, hello) = crate::network::connect_async(
+                    address,
+                    credentials,
+                    gmux_protocol::network::Channel::Control,
+                    *daemon,
+                    deadline,
+                )
+                .await?;
+                if let Some(expected) = expected {
+                    gmux_protocol::control::ensure_expected_daemon(expected, hello.daemon)?;
+                }
+                if crate::wait::may_be_own_pane(pane) {
+                    crate::wait::refuse_own_pane(hello.daemon)?;
+                }
+                // Notice a broken path, as nothing else limits the wait.
+                gmux_platform::unix::network::configure_liveness(&stream)?;
+                sending();
+                runtime::deadline(deadline, io::write_json(&mut stream, request)).await?;
+                Ok(Box::new(tokio::io::BufReader::new(stream)))
+            }
+            Self::Saved { name, daemon } => {
+                let endpoint = Self::resolve_async(name, *daemon).await?;
+                Box::pin(endpoint.open_wait(request, pane, expected, sending)).await
+            }
+        }
     }
     async fn call_inner(&self, body: Value, context: &RequestContext) -> anyhow::Result<Value> {
         match self {

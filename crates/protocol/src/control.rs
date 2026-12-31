@@ -42,6 +42,7 @@ pub fn pane_method(method: &str) -> bool {
             | "notify"
             | "metadata"
             | "command-output"
+            | "wait"
     )
 }
 
@@ -181,6 +182,13 @@ pub enum ExecutionRequest<P = u64, T = u64> {
     Key {
         pane: P,
         keys: Vec<String>,
+    },
+    /// Wait for a command to finish, after sending `text` as a command line if given.
+    /// The reply has no deadline. Closing the connection cancels the wait.
+    Wait {
+        pane: P,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     Notify {
         pane: P,
@@ -416,6 +424,7 @@ impl Request {
                     | ExecutionRequest::Links { pane: id }
                     | ExecutionRequest::Send { pane: id, .. }
                     | ExecutionRequest::Key { pane: id, .. }
+                    | ExecutionRequest::Wait { pane: id, .. }
                     | ExecutionRequest::Notify { pane: id, .. }
                     | ExecutionRequest::Metadata { pane: id }
                     | ExecutionRequest::CommandOutput { pane: id, .. }
@@ -468,7 +477,7 @@ impl Request {
         );
         Ok(if Command::supports(method) {
             Self::Layout(serde_json::from_value(value)?)
-        } else if matches!(method, "state" | "busy" | "copy" | "scrollback") {
+        } else if matches!(method, "state" | "busy" | "copy" | "scrollback" | "wait") {
             Self::Execution(serde_json::from_value(value)?)
         } else if method.starts_with('_') {
             Self::Internal(serde_json::from_value(value)?)
