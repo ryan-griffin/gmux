@@ -634,7 +634,8 @@ impl Terminal {
                 // after a Hangul syllable.
                 let used = match &other {
                     Some(im) => t.hold.compose(im, key, &event),
-                    None => t.im.filter_keypress(&event),
+                    None if passes => t.im.filter_keypress(&event),
+                    None => t.hold.filter(&t.im, &event),
                 };
                 t.pending_key.take();
                 if used {

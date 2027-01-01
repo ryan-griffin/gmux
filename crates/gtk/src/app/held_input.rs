@@ -49,7 +49,10 @@ pub(super) struct HeldInput {
     /// Whether it does so instead of the terminal that has the focus.
     replaces_im: bool,
     composition: Composition,
-    /// How many keys it is handling, each while it handles the one before.
+    /// How many keys any input method is handling for this window, if input is held or
+    /// discarded. That time is not a pause in typing.
+    filtering: u32,
+    /// How many keys the window's input method is handling, each while it handles the one before.
     handling: u32,
     /// Whether something happened meanwhile that discards the line.
     interrupted: bool,
@@ -129,8 +132,9 @@ impl HeldInput {
     }
     /// Whether to drop a key as part of a discarded line.
     fn continues_discarded(&mut self, ends_line: bool) -> bool {
+        let typing = self.composing || self.filtering > 0;
         let continues =
-            (self.discarding).is_some_and(|last| self.composing || last.elapsed() < TYPING_PAUSE);
+            (self.discarding).is_some_and(|last| typing || last.elapsed() < TYPING_PAUSE);
         self.discarding = (continues && !ends_line).then(Instant::now);
         continues
     }
@@ -388,6 +392,18 @@ impl Ui {
         held.keys.clear();
         held.discarding = Some(Instant::now());
     }
+    /// Let an input method handle a key while input is held or discarded.
+    fn filter(&self, im: &gtk::IMMulticontext, event: &gdk::Event) -> bool {
+        self.held.borrow_mut().filtering += 1;
+        let used = im.filter_keypress(event);
+        let mut held = self.held.borrow_mut();
+        // Closing the window resets this.
+        held.filtering = held.filtering.saturating_sub(1);
+        if held.discarding.is_some() {
+            held.discarding = Some(Instant::now());
+        }
+        used
+    }
     /// Let the window's input method `im` handle a key. Returns whether the key needs nothing
     /// more. Other events can run meanwhile, and any that matter to the line discard it.
     fn compose(&self, im: &gtk::IMMulticontext, key: gdk::Key, event: &gdk::Event) -> bool {
@@ -405,7 +421,10 @@ impl Ui {
         held.composition.key_pressed(key);
         held.handling += 1;
         drop(held);
-        let used = im.filter_keypress(event);
+        let used = self.filter(im, event);
+        if self.held.borrow().handling == 0 {
+            return true; // The window closed.
+        }
         if self.focus_serial() != focus {
             self.interrupt();
         }
@@ -687,6 +706,9 @@ impl HoldInput for std::rc::Weak<Ui> {
     fn compose(&self, im: &gtk::IMMulticontext, key: gdk::Key, event: &gdk::Event) -> bool {
         self.upgrade().is_some_and(|ui| ui.compose(im, key, event))
     }
+    fn filter(&self, im: &gtk::IMMulticontext, event: &gdk::Event) -> bool {
+        self.upgrade().is_some_and(|ui| ui.filter(im, event))
+    }
     fn passes_input(&self) -> bool {
         self.upgrade().is_none_or(|ui| ui.passes_input())
     }
@@ -721,8 +743,28 @@ impl HoldInput for std::rc::Weak<Ui> {
 
 #[cfg(test)]
 mod tests {
-    use super::Composition;
+    use super::{Composition, HeldInput, TYPING_PAUSE};
     use gtk::gdk;
+
+    #[test]
+    fn a_slow_input_method_does_not_end_a_discarded_line() {
+        let mut held = HeldInput {
+            discarding: Some(std::time::Instant::now() - 2 * TYPING_PAUSE),
+            filtering: 1,
+            ..Default::default()
+        };
+        assert!(held.continues_discarded(true));
+        assert!(
+            !held.continues_discarded(false),
+            "Enter did not end the line"
+        );
+        held.discarding = Some(std::time::Instant::now() - 2 * TYPING_PAUSE);
+        held.filtering = 0;
+        assert!(
+            !held.continues_discarded(false),
+            "A pause did not end the line"
+        );
+    }
 
     #[test]
     fn composed_text_that_goes_away_by_itself_is_lost() {

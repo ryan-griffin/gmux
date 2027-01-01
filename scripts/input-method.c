@@ -54,7 +54,7 @@ static gboolean filter_keypress(GtkIMContext *context, GdkEvent *event) {
     gboolean used = TRUE;
     if (key == '!') {
         if (!self->drop)
-            self->drop = g_idle_add(drop, self);
+            self->drop = g_idle_add_full(G_PRIORITY_HIGH, drop, self, NULL); // Before later keys
     } else if (key == '@') {
         self->drop_next = TRUE;
     } else if (key == '~') {

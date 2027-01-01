@@ -175,6 +175,8 @@ pub(crate) trait HoldInput {
     fn input_method(&self, pane: PaneRef) -> Option<gtk::IMMulticontext>;
     /// Let that input method handle a key. Returns whether the key needs nothing more.
     fn compose(&self, im: &gtk::IMMulticontext, key: gdk::Key, event: &gdk::Event) -> bool;
+    /// Let the pane's own input method handle a key that the program may not get.
+    fn filter(&self, im: &gtk::IMMulticontext, event: &gdk::Event) -> bool;
     /// Whether the program gets every key now.
     fn passes_input(&self) -> bool;
     /// The text being composed at the focus changed. `composing` is whether there is any.

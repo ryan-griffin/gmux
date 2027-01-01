@@ -22,7 +22,7 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-im-") as fixture
     subprocess.run(["cc", "-shared", "-fPIC", "-O1", "-Wall", "-Werror", ROOT / "scripts/input-method.c",
                     "-o", modules / "libim-gmux-test.so", *flags], check=True)
     fixture.env.update(GTK_A11Y="none", GTK_IM_MODULE="gmux-test", GTK_PATH=str(fixture.path / "gtk"))
-    fixture.start_app(cargo_binary("gmux-gtk"), stdout=log, stderr=log)
+    app = fixture.start_app(cargo_binary("gmux-gtk"), stdout=log, stderr=log)
     create_tab_when_connected(fixture.env["GMUX_SOCKET"], name="First", directory=str(fixture.home))
 
     def panes():
@@ -132,7 +132,6 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-im-") as fixture
             time.sleep(.2)
             fixture.rpc("action", name="search-tabs")
             time.sleep(1)
-        select_first()
         # The input method does not get keys with Ctrl.
         select_first()
         with created_tab():
@@ -159,3 +158,11 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-im-") as fixture
         type_text("\n")
         wait_for(lambda: len(received()) > len(earlier))
         assert received() == earlier + "1\n", received()
+
+    with scenario("the window can close while the input method handles a key"):
+        with delayed_saves(fixture):
+            new_tab()
+            type_text("~\n")
+            time.sleep(.2)
+            fixture.rpc("action", name="close-window")
+            assert app.wait(10) == 0, "Gmux crashed"
