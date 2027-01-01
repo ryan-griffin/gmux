@@ -8,8 +8,6 @@ const SMALL_BYTES: usize = 64 * 1024;
 const SMALL_PROCESS_BYTES: usize = 8 * 1024 * 1024;
 const BULK_PROCESS_BYTES: usize = gmux_protocol::transport::MAX_DECODE_BYTES;
 const IMAGE_PROCESS_BYTES: usize = gmux_protocol::transport::MAX_IMAGE_DECODE_BYTES;
-#[cfg(test)]
-pub const PROCESS_BYTES: usize = SMALL_PROCESS_BYTES + BULK_PROCESS_BYTES + IMAGE_PROCESS_BYTES;
 
 fn process_budget() -> Arc<Semaphore> {
     static BUDGET: OnceLock<Arc<Semaphore>> = OnceLock::new();

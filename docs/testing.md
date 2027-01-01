@@ -51,9 +51,9 @@ Search matching, index, and storage-admission tests belong to the daemon:
 cargo test --locked -p gmux-daemon search::
 ```
 
-Protocol Find values and codec tests remain in `gmux-protocol`. See the
-[dense-search storage benchmark](resource-budgets.md#retained-views-and-searches)
-for retained-capacity measurements.
+Protocol Find values and codec tests remain in `gmux-protocol`. See
+[measuring pressure](resource-budgets.md#measuring-pressure) to measure searches
+of large histories.
 
 All workspace packages inherit the lint policy in the root `Cargo.toml`.
 Compiler warnings fail normal checks, builds, and tests. Clippy warnings fail
@@ -157,23 +157,6 @@ The `shell` suite requires Bash and Zsh. The Wayland fixture uses a US keymap, s
 only engine tests cover other layouts, `Refresh`, and the browser `Stop` key.
 Desktops with system key grabs may not deliver every key that the fixture does.
 
-## Execution snapshot benchmark
-
-Measure the daemon's snapshot projection and retained packet storage without PTYs
-or GTK:
-
-```sh
-cargo run --locked --release -p gmux-daemon --example execution-benchmark
-```
-
-The benchmark clones 0, 1, 8, and 32 four-pane tabs, with and without saved
-checkpoint references. It reports allocation calls, requested bytes, construction
-and destruction latency, wire size, and retained source/decoded packet estimates.
-Each case uses 10,000 iterations. Snapshot allocations depend only on topology.
-The daemon stores checkpoint filenames in `execution.json` and ID reservations
-in `daemon-id.json`.
-Latency excludes serialization, transport I/O, and client reconciliation.
-
 ## Native prerequisites
 
 The native suites need PyGObject and these installed components:
@@ -263,27 +246,3 @@ run fails out of 100, the failure rate is probably below 3%.
 The workflow is a measurement, not a check, so suite failures leave it green. It turns
 red when the request is invalid or when runs are missing because a job failed or ran
 out of time. Missing runs never count as passes. Do not make it a required check.
-
-## Synchronized-output cache benchmark
-
-The native benchmark replays a 160 × 48 colored Unicode terminal with visible
-and previously visited hidden views. It checks complete frames during holds and
-updated frames after release. Build it with:
-
-```sh
-ghostty_prefix=${GHOSTTY_PREFIX:-"$PWD/.deps/ghostty"}
-mkdir -p artifacts
-cc -O2 -std=c11 -DGMUX_VERSION='"benchmark"' -I"$ghostty_prefix/include" \
-  scripts/sync-output-benchmark.c src/ghostty_bridge.c \
-  -L"$ghostty_prefix/lib" -Wl,-rpath,"$ghostty_prefix/lib" \
-  -Wl,--wrap=ghostty_render_state_new -lghostty-vt -o artifacts/sync-output-benchmark
-artifacts/sync-output-benchmark 2 24 2000 0
-artifacts/sync-output-benchmark 2 24 2000 1
-```
-
-Arguments select visible views, hidden views, iterations, and allocation counting.
-Use counting off for process CPU measurements with the production allocator.
-Counting on substitutes a render-state allocator and reports allocation calls,
-requested bytes, and live bytes after warmup. These counts exclude terminal,
-Rust, transport, and GTK allocations. This benchmark measures the native engine;
-it does not measure complete daemon or desktop frame latency.

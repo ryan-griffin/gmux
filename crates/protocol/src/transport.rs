@@ -265,7 +265,7 @@ pub struct PaneError {
 /// One framed stream event. Only pane updates can carry terminal cells.
 // Pane updates dominate traffic. Keep their metadata inline to avoid an extra
 // allocation on every update; retained accounting charges the full enum size
-// for every variant. The stream-codec probe measures this choice.
+// for every variant.
 #[allow(clippy::large_enum_variant)]
 pub enum Packet {
     Pane(PaneUpdate),

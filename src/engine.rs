@@ -3914,6 +3914,27 @@ mod tests {
                 "\x1b[1089::99;;1089u",
                 "\x1b[1089::99;1:2;1089u",
             ),
+            // ISO and JIS keys have no US alternate. Neither have unknown keys,
+            // even when their character is on the US layout.
+            (86, '<', "<", 0, "\x1b[60;;60u", "\x1b[60;1:2;60u"),
+            (
+                89,
+                'ろ',
+                "ろ",
+                0,
+                "\x1b[12429;;12429u",
+                "\x1b[12429;1:2;12429u",
+            ),
+            (
+                124,
+                'ー',
+                "ー",
+                0,
+                "\x1b[12540;;12540u",
+                "\x1b[12540;1:2;12540u",
+            ),
+            (0, 'a', "a", 0, "\x1b[97;;97u", "\x1b[97;1:2;97u"),
+            (65535, 'a', "a", 0, "\x1b[97;;97u", "\x1b[97;1:2;97u"),
         ] {
             let layout = KeyLayout {
                 physical,

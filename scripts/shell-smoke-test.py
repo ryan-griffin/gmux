@@ -12,10 +12,11 @@ from clipboard_test_support import check_html
 from cargo_test_support import cargo_binary
 from progress_test_support import ProgressProbe
 from stream_test_support import Client
-from test_support import AppFixture, assert_stays, scenario, wait_for
+from test_support import AppFixture, assert_stays, native_check, scenario, wait_for
 
 root = Path(__file__).resolve().parent.parent
 binary = cargo_binary("gmux")
+native_check("shell-check", '-DGMUX_VERSION="test"')
 
 
 def terminal_output(command, directory, env):

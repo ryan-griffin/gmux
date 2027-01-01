@@ -1673,8 +1673,6 @@ impl RemoteSession {
 mod tests;
 
 #[cfg(test)]
-mod admission_benchmark;
-#[cfg(test)]
 mod admission_tests;
 
 fn merge_presentation(current: &mut SessionUpdate, next: SessionUpdate) {

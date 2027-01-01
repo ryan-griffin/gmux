@@ -3879,7 +3879,3 @@ mod tests {
         assert!(!frontend.input_pending());
     }
 }
-
-#[cfg(test)]
-#[path = "frontend_benchmark.rs"]
-mod benchmark;

@@ -14,6 +14,3 @@ pub mod runtime;
 mod scroll_cache;
 pub mod unix;
 pub mod wait;
-
-#[cfg(test)]
-mod resource_benchmark;

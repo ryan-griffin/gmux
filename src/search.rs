@@ -409,57 +409,6 @@ fn reserve_highlights(highlights: &mut Vec<(usize, usize, u8)>, additional: usiz
 }
 
 #[cfg(test)]
-mod measurements {
-    use super::*;
-    #[test]
-    #[ignore]
-    fn dense_search_storage() {
-        let rows: u64 = std::env::var("GMUX_SEARCH_ROWS").map_or(12000, |n| n.parse().unwrap());
-        let mut cell = Cell::default();
-        cell.set_text_bytes(b"a").unwrap();
-        let row = vec![cell; 160];
-        let pool = SearchBudget::default();
-        let mut views: Vec<_> = (0..4)
-            .map(|_| HistorySearch::with_budget(pool.clone()))
-            .collect();
-        let mut peak = 0;
-        for view in &mut views {
-            view.set_query("a");
-            view.begin(rows, row.len());
-            while view.pending {
-                view.feed(&row, false);
-                peak = peak.max(pool.used());
-            }
-        }
-        eprintln!(
-            "dense retained bytes: {}, limited views: {}, observed peak: {}",
-            pool.used(),
-            views.iter().filter(|v| v.resource_limited).count(),
-            peak
-        );
-        for view in &mut views {
-            view.begin(rows, row.len());
-            for _ in 0..rows.saturating_sub(1) {
-                view.feed(&row, false);
-                peak = peak.max(pool.used());
-            }
-        }
-        eprintln!(
-            "rescan retained bytes: {}, observed peak: {}",
-            pool.used(),
-            peak
-        );
-        for view in &mut views {
-            if view.pending {
-                view.feed(&row, false);
-            }
-            view.set_query("");
-        }
-        eprintln!("cleared retained bytes: {}", pool.used());
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     fn retained(search: &HistorySearch) -> usize {
