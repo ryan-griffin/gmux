@@ -64,20 +64,27 @@ struct Composition {
     shown: bool,
     /// Whether text was shown that was neither committed nor removed by the user.
     uncommitted: bool,
+    /// The text shown last.
+    text: String,
     /// Keys that remove shown text, until it changes. That can follow the next key.
     removals: u32,
+    /// The character of the latest key.
+    key: Option<char>,
 }
 impl Composition {
     fn key_pressed(&mut self, key: gdk::Key) {
-        let removes = matches!(
-            key,
-            gdk::Key::BackSpace | gdk::Key::Delete | gdk::Key::KP_Delete | gdk::Key::Escape
-        );
+        // Delete usually has nothing to remove, since text is composed before the cursor.
+        let removes = matches!(key, gdk::Key::BackSpace | gdk::Key::Escape);
         self.removals += u32::from(removes && self.shown);
+        self.key = key.to_unicode();
     }
     /// The shown text changed. Returns whether earlier text was lost.
-    fn changed(&mut self, shown: bool) -> bool {
+    fn changed(&mut self, text: &str) -> bool {
+        let shown = !text.is_empty();
         let lost = shown && self.dropped();
+        if shown {
+            text.clone_into(&mut self.text);
+        }
         self.shown = shown;
         self.uncommitted = shown || self.uncommitted && self.removals == 0;
         self.removals = if shown {
@@ -87,8 +94,13 @@ impl Composition {
         };
         lost
     }
-    fn committed(&mut self) {
+    /// The input method committed text. Returns whether earlier text was lost, and this is
+    /// only the key that followed it, such as Space.
+    fn committed(&mut self, text: &str) -> bool {
+        let key = self.key.is_some_and(|key| text.chars().eq([key]));
+        let lost = key && text != self.text && self.dropped();
         self.uncommitted = false;
+        lost
     }
     /// Whether text went away by itself. It can still be committed until the next key.
     fn dropped(&self) -> bool {
@@ -424,7 +436,7 @@ impl Ui {
         used || shown
     }
     fn lose_composition(&self) {
-        self.held.borrow_mut().composition.committed();
+        self.held.borrow_mut().composition.uncommitted = false;
         self.discard_line();
         self.report_discarded();
     }
@@ -584,11 +596,14 @@ impl Ui {
         im.connect_commit(move |_, text| {
             if let Some(ui) = weak.upgrade() {
                 let mut held = ui.held.borrow_mut();
-                held.composition.committed();
+                let lost = held.composition.committed(text);
                 if held.interrupted {
                     return;
                 }
                 drop(held);
+                if lost {
+                    ui.lose_composition();
+                }
                 let pane = (ui.active_pane()).filter(|pane| pane.area.has_focus());
                 if let Some(pane) = pane {
                     pane.commit(text, true);
@@ -599,15 +614,15 @@ impl Ui {
         });
         let weak = Rc::downgrade(self);
         im.connect_preedit_changed(move |im| {
-            let shown = !im.preedit_string().0.is_empty();
+            let text = im.preedit_string().0;
             if let Some(ui) = weak.upgrade() {
-                let lost = ui.held.borrow_mut().composition.changed(shown);
+                let lost = ui.held.borrow_mut().composition.changed(&text);
                 if lost {
                     ui.lose_composition();
-                    ui.held.borrow_mut().composition.changed(shown);
+                    ui.held.borrow_mut().composition.changed(&text);
                 }
             }
-            weak.composition_changed(shown);
+            weak.composition_changed(!text.is_empty());
         });
         self.held.borrow_mut().im = Some(im.clone());
         let keys = gtk::EventControllerKey::new();
@@ -713,30 +728,36 @@ mod tests {
     fn composed_text_that_goes_away_by_itself_is_lost() {
         let composing = || {
             let mut composition = Composition::default();
-            assert!(!composition.changed(true));
+            assert!(!composition.changed("x"));
             composition
         };
         let mut dropped = composing();
-        assert!(!dropped.changed(false));
+        assert!(!dropped.changed(""));
         assert!(dropped.dropped());
-        assert!(dropped.changed(true), "New text hid the loss");
+        assert!(dropped.changed("y"), "New text hid the loss");
 
         // Input methods commit before or after they clear the shown text.
         for commit_first in [true, false] {
             let mut committed = composing();
+            committed.key_pressed(gdk::Key::x);
             if commit_first {
-                committed.committed();
+                assert!(!committed.committed("x"));
             }
-            committed.changed(false);
+            committed.changed("");
             if !commit_first {
-                committed.committed();
+                assert!(!committed.committed("x"));
             }
             assert!(!committed.unsettled());
         }
 
         let mut dropped = composing();
+        dropped.key_pressed(gdk::Key::space);
+        dropped.changed("");
+        assert!(dropped.committed(" "), "The next key hid the loss");
+
+        let mut dropped = composing();
         dropped.key_pressed(gdk::Key::Return);
-        dropped.changed(false);
+        dropped.changed("");
         assert!(dropped.unsettled(), "Enter does not remove text");
 
         // The input method can clear the text after the next key.
@@ -746,14 +767,14 @@ mod tests {
             if let Some(next) = next {
                 removed.key_pressed(next);
             }
-            removed.changed(false);
+            removed.changed("");
             assert!(!removed.unsettled());
         }
 
         let mut shortened = composing();
         shortened.key_pressed(gdk::Key::BackSpace);
-        shortened.changed(true);
-        shortened.changed(false);
+        shortened.changed("y");
+        shortened.changed("");
         assert!(shortened.unsettled(), "An earlier Backspace hid the loss");
     }
 }

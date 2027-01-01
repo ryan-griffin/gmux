@@ -97,6 +97,7 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-im-") as fixture
                 ("before", "t!", "rue; touch before1\n"),  # Before the tab appears
                 ("more", "t!r", "ue; touch more1\n"),  # Before more is typed
                 ("enter", "touch enter1; touch x@\n", ""),  # While Enter is handled
+                ("space", "touch space1x@ \n", ""),  # While Space is handled
                 ("shorter", "touch shorter1z\b@\n", "")):  # After Backspace changed it
             select_first()
             with created_tab():

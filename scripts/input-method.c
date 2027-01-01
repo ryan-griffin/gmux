@@ -1,7 +1,8 @@
 // An input method for tests, which treats keys as IBus and its Hangul engine do.
 //
 // A letter is composed until the next one commits it. Backspace turns z into y and removes any
-// other. Any other key commits it, and is left to the application. Three keys cause what otherwise depends on timing:
+// other. Any other key commits it. Then, if it has a character, the input method commits that
+// too, and otherwise leaves the key to the application. Three keys cause what otherwise depends on timing:
 //   !  drops the composed text once the key is handled, as when IBus resets its engine
 //   @  drops it while the next key is handled
 //   ~  lets the next key run other events for a while, as when IBus replies late
@@ -74,9 +75,11 @@ static gboolean filter_keypress(GtkIMContext *context, GdkEvent *event) {
             show(self, self->text[0] == 'z' ? 'y' : 0);
         } else {
             commit(self);
-            used = key >= 'a' && key <= 'z';
-            if (used)
+            used = key >= ' ' && key <= '~';
+            if (key >= 'a' && key <= 'z')
                 show(self, key);
+            else if (used)
+                g_signal_emit_by_name(self, "commit", (char[]){key, 0});
         }
     }
     g_object_unref(self);
