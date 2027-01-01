@@ -153,7 +153,7 @@ mod cursor;
 mod input;
 mod keyboard;
 mod links;
-pub(crate) use input::{HeldKey, KeyboardState, modifier_event};
+pub(crate) use input::{HeldKey, KeyboardState, MODIFIED, modifier_event};
 use keyboard::mods;
 
 pub(crate) struct InputContext {
@@ -169,14 +169,14 @@ pub(crate) struct InputContext {
 pub(crate) trait HoldInput {
     /// Take a key. Returns false if the program may have it.
     fn hold(&self, pane: PaneRef, key: &dyn Fn() -> HeldKey) -> bool;
-    /// Refuse a paste. Returns false if the program may have it.
+    /// Refuse input that cannot be held, such as a paste. Returns false if the program may have it.
     fn refuse_paste(&self, pane: PaneRef) -> bool;
     /// The input method for keys that are for another place than the pane with the focus.
     fn input_method(&self, pane: PaneRef) -> Option<gtk::IMMulticontext>;
     /// Let that input method handle a key. Returns whether the key needs nothing more.
     fn compose(&self, im: &gtk::IMMulticontext, key: gdk::Key, event: &gdk::Event) -> bool;
-    /// Take a key that does. The focus can have moved meanwhile.
-    fn enter_key(&self, key: &HeldKey);
+    /// Whether the program gets every key now.
+    fn passes_input(&self) -> bool;
     /// The text being composed at the focus changed. `composing` is whether there is any.
     fn composition_changed(&self, composing: bool);
     /// The focus enters or leaves a pane, which `composes` text if so. Returns whether that
@@ -643,12 +643,6 @@ impl Terminal {
         if !self.hold.hold(self.id, &held) {
             self.encode_key(name, layout, mods, action, text);
         }
-    }
-    /// Take a key as if it had been pressed here.
-    pub fn enter_key(&self, key: &HeldKey) {
-        (self.on_input)();
-        self.clear_selection_for_key();
-        self.key_input(&key.name, key.layout, key.mods, key.action, &key.text);
     }
     fn composes(&self) -> bool {
         !self.im.preedit_string().0.is_empty()

@@ -371,9 +371,9 @@ window has one queue, bound to the focus serial it began with. Terminals offer k
 after input methods have run. The callback that settles the last such action delivers
 the whole queue in one call, so GTK cannot handle a later key in between. Anything
 that makes the destination unclear discards the queue instead of splitting it.
-IBus runs other events while it handles a key and can drop composed text at any time.
-A key that it leaves unused therefore goes wherever the focus is afterwards, and a line
-that lost composed text or whose keys overtook each other is discarded too.
+IBus can drop composed text at any time, and runs other events while it handles a key.
+A line that lost text this way is discarded too, as is one whose key was still being
+handled when another key, a focus change, or the end of an action arrived.
 
 `Connections` remains the execution and organization authority. It rejects stale
 per-daemon execution and metadata before projecting replies. The controller checks

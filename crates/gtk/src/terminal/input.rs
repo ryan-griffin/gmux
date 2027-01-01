@@ -3,6 +3,11 @@ use super::*;
 use crate::model::PaneRef;
 use keyboard::{ALT, CAPS_LOCK, CONTROL, NUM_LOCK, SHIFT, SUPER, mods};
 
+/// Keys with these do not go through an input method.
+pub(crate) const MODIFIED: gdk::ModifierType = gdk::ModifierType::CONTROL_MASK
+    .union(gdk::ModifierType::ALT_MASK)
+    .union(gdk::ModifierType::SUPER_MASK);
+
 // Action-only modifiers, removed before encoding terminal input.
 const META: u16 = 1 << 14;
 const HYPER: u16 = 1 << 15;
@@ -492,7 +497,7 @@ impl Terminal {
             }
         });
     }
-    pub(super) fn clear_selection_for_key(&self) {
+    fn clear_selection_for_key(&self) {
         self.stop_selection_drag();
         if self.selection.borrow_mut().take().is_some()
             || self.session.borrow().selection_requested()
@@ -618,15 +623,12 @@ impl Terminal {
                 (t.on_input)();
             }
             let layout = press_keyboard.borrow().layout(controller);
-            if !modifiers.intersects(
-                gdk::ModifierType::CONTROL_MASK
-                    | gdk::ModifierType::ALT_MASK
-                    | gdk::ModifierType::SUPER_MASK,
-            ) && let Some(event) = controller.current_event()
+            let mut passes = false;
+            if !modifiers.intersects(MODIFIED)
+                && let Some(event) = controller.current_event()
             {
+                passes = t.hold.passes_input();
                 let other = t.hold.input_method(t.id);
-                let held = (other.as_ref())
-                    .and_then(|_| press_keyboard.borrow().held_key(controller, key));
                 (t.pending_key).set(Some((key, layout, encoded_modifiers, action)));
                 // An input method can commit text and leave the key to the program, as Enter
                 // after a Hangul syllable.
@@ -638,10 +640,10 @@ impl Terminal {
                 if used {
                     return glib::Propagation::Stop;
                 }
-                if let Some(held) = held
-                    && !modifier
-                {
-                    t.hold.enter_key(&held);
+                // An action that began meanwhile decides only where later keys go.
+                let redirected = other.is_none() && t.hold.input_method(t.id).is_some();
+                if redirected && !passes && !modifier {
+                    t.hold.refuse_paste(t.id);
                     return glib::Propagation::Stop;
                 }
             }
@@ -653,7 +655,13 @@ impl Terminal {
                 .filter(|c| !c.is_control())
                 .map(|c| c.to_string())
                 .unwrap_or_default();
-            t.key_input(
+            let input = if passes {
+                Terminal::encode_key
+            } else {
+                Terminal::key_input
+            };
+            input(
+                &t,
                 key.name().as_deref().unwrap_or(""),
                 layout,
                 encoded_modifiers,

@@ -51,15 +51,17 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-im-") as fixture
         wait_for(lambda: (fixture.home / name).exists(), message=message)
 
     @contextmanager
-    def created_tab():
-        """Type while a new tab is being created, then wait for it. Yields a list that gets its pane."""
-        before, created = panes(), []
+    def created_tab(first_keys="", shown=True):
+        """Type while a new tab is being created, then wait for it."""
+        before = panes()
         with delayed_saves(fixture):
+            type_text(first_keys)
             new_tab()
-            yield created
+            yield
             time.sleep(.2)
-        created.extend(wait_for(lambda: panes() - before))
-        wait_for(lambda: focused(created[0]))
+        created, = wait_for(lambda: panes() - before)
+        if shown:
+            wait_for(lambda: focused(created))
 
     first, = panes()
     wait_for(lambda: focused(first))
@@ -78,40 +80,75 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-im-") as fixture
             type_text("touch x\b whole\n")
         expect_file("whole", "The command did not run")
 
-    with scenario("Enter follows its line if the tab appears while the input method handles it"):
+    def select_first():
         fixture.rpc("focus", pane=first)
         wait_for(lambda: focused(first))
-        with created_tab():
-            type_text("touch moved1~\n")
-        expect_file("moved1", "Enter did not reach the new tab")
 
-    with scenario("keys typed while the input method is busy do not overtake an earlier one"):
-        fixture.rpc("focus", pane=first)
-        wait_for(lambda: focused(first))
-        with created_tab():
-            type_text("touch three1~\ntouch four1\n")
-        time.sleep(1)
-        type_text("touch five1\n")
-        expect_file("five1", "Input stayed blocked")
-        names = {path.name for path in fixture.home.iterdir()}
-        assert not {name for name in names if "three" in name or "four" in name}, names
+    def expect_discarded(name, rest=""):
+        """Finish a line that lost its start, and check that none of it runs."""
+        type_text(rest)
+        type_text(f"touch {name}2\n")
+        expect_file(f"{name}2", f"{name}: Input stayed blocked")
+        names = [path.name for path in fixture.home.iterdir() if name in path.name]
+        assert names == [f"{name}2"], f"{name}: Part of a command ran: {names}"
 
     with scenario("a line that lost composed text is discarded whole"):
-        # The text goes away before the tab appears, before more is typed, or during Enter.
-        for name, start, held, rest in (
-                ("before", "t!", "", "rue; touch before1\n"), ("after", "t!", "r", "ue; touch after1\n"),
-                ("during", "touch during1; touch x@\n", "", "")):
-            fixture.rpc("focus", pane=first)
-            wait_for(lambda: focused(first))
+        for name, start, rest in (
+                ("before", "t!", "rue; touch before1\n"),  # Before the tab appears
+                ("more", "t!r", "ue; touch more1\n"),  # Before more is typed
+                ("enter", "touch enter1; touch x@\n", ""),  # While Enter is handled
+                ("shorter", "touch shorter1z\b@\n", "")):  # After Backspace changed it
+            select_first()
+            with created_tab():
+                for char in start:
+                    type_text(char)
+                    time.sleep(.05 if char == "!" else 0)
+            expect_discarded(name, rest)
+
+    with scenario("a line is discarded whole if something happens while the input method handles its key"):
+        # The tab appears meanwhile.
+        for name, start, rest in (("letter", "touch letter1~v", "e\n"), ("return", "touch return1~\n", "")):
+            select_first()
             with created_tab():
                 type_text(start)
-                time.sleep(.1)
-                type_text(held)
-            type_text(rest)
+            time.sleep(1)
+            expect_discarded(name, rest)
+        # Later keys arrive meanwhile.
+        select_first()
+        with created_tab():
+            type_text("touch three1~\ntouch three3\n")
+            time.sleep(1.2)
+        expect_discarded("three")
+        # The focus moves to an earlier pane meanwhile, from the tab that is active now.
+        with created_tab(shown=False):
+            type_text("~7")
             time.sleep(.2)
-            type_text(f"touch {name}2\n")
-            expect_file(f"{name}2", "Input stayed blocked")
-            assert not (fixture.home / f"{name}1").exists(), "Part of a command ran"
+            select_first()
+            time.sleep(1)
+        select_first()
+        # The input method does not get keys with Ctrl.
+        select_first()
+        with created_tab():
+            type_text("touch control1xyw")
+            native.key(CONTROL, True)
+            type_text("j")
+            native.key(CONTROL, False)
+            type_text("q\n")
+        expect_discarded("control")
+        # The terminal passes a line on once it ends.
+        select_first()
+        type_text("\n")
+        wait_for(lambda: len(received()) > len(earlier))
+        assert received() == earlier + "\n", f"The earlier pane received input for a new one: {received()!r}"
+        earlier = received()
 
-    type_text("\n")
-    assert received() == earlier, "The earlier pane received input for a new one"
+    with scenario("a key typed before New Tab stays in its pane"):
+        select_first()
+        with created_tab("~1"):
+            type_text("touch early1\n")
+            time.sleep(1)
+        expect_file("early1", "The command did not run")
+        select_first()
+        type_text("\n")
+        wait_for(lambda: len(received()) > len(earlier))
+        assert received() == earlier + "1\n", received()

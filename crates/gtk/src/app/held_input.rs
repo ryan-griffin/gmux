@@ -12,7 +12,7 @@
 use super::dialogs::Closing;
 use super::*;
 use crate::client::control::CommandOutput;
-use crate::terminal::{HeldKey, HoldInput};
+use crate::terminal::{HeldKey, HoldInput, MODIFIED};
 use std::time::Instant;
 
 /// How long typing pauses before it no longer continues a discarded line.
@@ -51,7 +51,9 @@ pub(super) struct HeldInput {
     composition: Composition,
     /// How many keys it is handling, each while it handles the one before.
     handling: u32,
-    /// Whether a later key was pressed before it was done with the first.
+    /// Whether something happened meanwhile that discards the line.
+    interrupted: bool,
+    /// Whether that was a later key.
     overtaken: bool,
 }
 
@@ -62,25 +64,27 @@ struct Composition {
     shown: bool,
     /// Whether text was shown that was neither committed nor removed by the user.
     uncommitted: bool,
-    /// Whether the user removes shown text. The input method can answer after the next key.
-    removing: bool,
-    /// Whether the latest key was for that.
-    removal: bool,
+    /// Keys that remove shown text, until it changes. That can follow the next key.
+    removals: u32,
 }
 impl Composition {
     fn key_pressed(&mut self, key: gdk::Key) {
-        self.removal = matches!(
+        let removes = matches!(
             key,
             gdk::Key::BackSpace | gdk::Key::Delete | gdk::Key::KP_Delete | gdk::Key::Escape
         );
-        self.removing |= self.removal && self.shown;
+        self.removals += u32::from(removes && self.shown);
     }
     /// The shown text changed. Returns whether earlier text was lost.
     fn changed(&mut self, shown: bool) -> bool {
         let lost = shown && self.dropped();
         self.shown = shown;
-        self.uncommitted = shown || self.uncommitted && !self.removing;
-        self.removing &= shown && self.removal;
+        self.uncommitted = shown || self.uncommitted && self.removals == 0;
+        self.removals = if shown {
+            self.removals.saturating_sub(1)
+        } else {
+            0
+        };
         lost
     }
     fn committed(&mut self) {
@@ -90,10 +94,9 @@ impl Composition {
     fn dropped(&self) -> bool {
         self.uncommitted && !self.shown
     }
-    /// End it, and return whether that loses text.
-    fn end(&mut self) -> bool {
-        let composition = std::mem::take(self);
-        composition.shown || composition.uncommitted
+    /// Whether a key that the input method does not take would precede or skip text.
+    fn unsettled(&self) -> bool {
+        self.shown || self.uncommitted
     }
 }
 impl HeldInput {
@@ -304,6 +307,7 @@ impl Ui {
     /// Deliver or discard the queue, unless another action still decides where it goes.
     /// `outcome` is nothing if the action failed, or else the pane it created, if any.
     pub(super) fn finish_action(self: &Rc<Self>, id: u64, outcome: Option<Option<PaneRef>>) {
+        self.interrupt();
         let active = self.active_pane();
         let shown = active.as_ref().map(|pane| pane.id);
         let mut held = self.held.borrow_mut();
@@ -373,7 +377,7 @@ impl Ui {
         held.discarding = Some(Instant::now());
     }
     /// Let the window's input method `im` handle a key. Returns whether the key needs nothing
-    /// more. Other events can run meanwhile, which can move the focus or press more keys.
+    /// more. Other events can run meanwhile, and any that matter to the line discard it.
     fn compose(&self, im: &gtk::IMMulticontext, key: gdk::Key, event: &gdk::Event) -> bool {
         let pressed = (event.downcast_ref::<gdk::KeyEvent>()).is_some_and(|event| {
             event.event_type() == gdk::EventType::KeyPress && !event.is_modifier()
@@ -384,20 +388,38 @@ impl Ui {
         if self.held.borrow().composition.dropped() {
             self.lose_composition();
         }
+        let focus = self.focus_serial();
         let mut held = self.held.borrow_mut();
         held.composition.key_pressed(key);
         held.handling += 1;
         drop(held);
         let used = im.filter_keypress(event);
-        let mut held = self.held.borrow_mut();
-        held.handling -= 1;
-        if held.handling == 0 && std::mem::take(&mut held.overtaken) {
-            return true;
+        if self.focus_serial() != focus {
+            self.interrupt();
         }
-        // The key must not get ahead of text that is still composed, nor follow a gap.
-        let (shown, dropped) = (held.composition.shown, held.composition.dropped());
+        let mut held = self.held.borrow_mut();
+        if held.handling == 1 && held.interrupted {
+            let abandoned = !held.replaces_im && held.composition.unsettled();
+            drop(held);
+            if abandoned {
+                im.reset();
+            }
+            let mut held = self.held.borrow_mut();
+            (held.handling, held.interrupted) = (0, false);
+            if abandoned {
+                held.composition = Composition::default();
+            }
+            let overtaken = std::mem::take(&mut held.overtaken);
+            if !overtaken {
+                // The key itself can still end the line.
+                held.discarding = Some(Instant::now());
+            }
+            return used || overtaken;
+        }
+        held.handling -= 1;
+        let (shown, unsettled) = (held.composition.shown, held.composition.unsettled());
         drop(held);
-        if !used && (shown || dropped) {
+        if !used && unsettled {
             self.lose_composition();
         }
         used || shown
@@ -407,24 +429,26 @@ impl Ui {
         self.discard_line();
         self.report_discarded();
     }
-    /// A key was pressed while the input method handles an earlier one, whose place in the
-    /// line is lost.
-    fn overtake(&self) {
+    /// Something happened that decides where keys go or their order. If the input method is
+    /// handling a key, its place in the line is unclear.
+    fn interrupt(&self) {
         if self.held.borrow().handling > 0 {
             self.discard_line();
-            if !std::mem::replace(&mut self.held.borrow_mut().overtaken, true) {
+            if !std::mem::replace(&mut self.held.borrow_mut().interrupted, true) {
                 self.report_discarded();
             }
         }
     }
-    /// Take a key that the window's input method did not use, wherever the focus is now.
-    fn enter_key(self: &Rc<Self>, key: &HeldKey) -> bool {
-        let pane = (self.active_pane()).filter(|pane| pane.area.has_focus());
-        if let Some(pane) = pane {
-            pane.enter_key(key);
-            true
-        } else {
-            self.hold_key(None, &|| key.clone())
+    /// A key other than a modifier was pressed. `skips` is whether the input method does not
+    /// get it, as with Ctrl.
+    fn overtake(&self, skips: bool) {
+        self.interrupt();
+        let mut held = self.held.borrow_mut();
+        held.overtaken = held.handling > 0;
+        let lost = skips && held.composition.unsettled();
+        drop(held);
+        if lost {
+            self.lose_composition();
         }
     }
     /// Stop composing text for a place that an action decides. If that loses any, discard its
@@ -433,7 +457,11 @@ impl Ui {
         let Some(im) = self.held.borrow().im.clone() else {
             return false;
         };
-        let lost = self.held.borrow_mut().composition.end();
+        self.interrupt();
+        let mut held = self.held.borrow_mut();
+        // An interruption was reported already.
+        let lost = std::mem::take(&mut held.composition).unsettled() && !held.interrupted;
+        drop(held);
         if lost {
             self.discard_line();
         }
@@ -462,6 +490,7 @@ impl Ui {
     /// An alert took the focus, which does not count as moving. Keys that it was not given
     /// have no clear place any more.
     pub(super) fn alert_opened(self: &Rc<Self>, alert: &adw::Dialog) {
+        self.interrupt();
         let discarded = self.held.borrow_mut().discard();
         if discarded {
             self.report_discarded();
@@ -557,7 +586,7 @@ impl Ui {
             if let Some(ui) = weak.upgrade() {
                 let mut held = ui.held.borrow_mut();
                 held.composition.committed();
-                if held.overtaken {
+                if held.interrupted {
                     return;
                 }
                 drop(held);
@@ -596,23 +625,25 @@ impl Ui {
             }) {
                 return false;
             }
-            let keyval = key;
-            let Some(key) = ui.keyboard.borrow().held_key(keys, keyval) else {
+            let Some(held) = ui.keyboard.borrow().held_key(keys, key) else {
                 return false;
             };
-            let composes = key.plain().is_some() && ui.undecided(&ui.held.borrow(), None).is_some();
-            if composes && let Some(event) = keys.current_event() {
+            let composes =
+                held.plain().is_some() && ui.undecided(&ui.held.borrow(), None).is_some();
+            if composes {
                 im.focus_in();
-                return ui.compose(&im, keyval, &event) || ui.enter_key(&key);
             }
-            ui.hold_key(None, &|| key.clone())
+            composes && (keys.current_event()).is_some_and(|event| ui.compose(&im, key, &event))
+                || ui.hold_key(None, &|| held.clone())
         };
         let pressed = hold.clone();
         let weak = Rc::downgrade(self);
-        keys.connect_key_pressed(move |keys, key, _, _| {
+        keys.connect_key_pressed(move |keys, key, _, modifiers| {
             if let Some(ui) = weak.upgrade() {
                 if !crate::terminal::modifier_event(keys) {
-                    ui.overtake();
+                    let skips = modifiers.intersects(MODIFIED)
+                        && ui.keyboard.borrow().held_key(keys, key).is_some();
+                    ui.overtake(skips);
                 }
                 if !ui.passes_input() {
                     ui.key_pressed();
@@ -642,10 +673,8 @@ impl HoldInput for std::rc::Weak<Ui> {
     fn compose(&self, im: &gtk::IMMulticontext, key: gdk::Key, event: &gdk::Event) -> bool {
         self.upgrade().is_some_and(|ui| ui.compose(im, key, event))
     }
-    fn enter_key(&self, key: &HeldKey) {
-        if let Some(ui) = self.upgrade() {
-            ui.enter_key(key);
-        }
+    fn passes_input(&self) -> bool {
+        self.upgrade().is_none_or(|ui| ui.passes_input())
     }
     fn composition_changed(&self, composing: bool) {
         if let Some(ui) = self.upgrade() {
@@ -688,13 +717,10 @@ mod tests {
             assert!(!composition.changed(true));
             composition
         };
-        assert!(composing().end());
-
         let mut dropped = composing();
         assert!(!dropped.changed(false));
         assert!(dropped.dropped());
         assert!(dropped.changed(true), "New text hid the loss");
-        assert!(dropped.end());
 
         // Input methods commit before or after they clear the shown text.
         for commit_first in [true, false] {
@@ -706,13 +732,13 @@ mod tests {
             if !commit_first {
                 committed.committed();
             }
-            assert!(!committed.end());
+            assert!(!committed.unsettled());
         }
 
         let mut dropped = composing();
         dropped.key_pressed(gdk::Key::Return);
         dropped.changed(false);
-        assert!(dropped.end(), "Enter does not remove text");
+        assert!(dropped.unsettled(), "Enter does not remove text");
 
         // The input method can clear the text after the next key.
         for next in [None, Some(gdk::Key::a), Some(gdk::Key::BackSpace)] {
@@ -722,15 +748,13 @@ mod tests {
                 removed.key_pressed(next);
             }
             removed.changed(false);
-            assert!(!removed.end());
+            assert!(!removed.unsettled());
         }
 
         let mut shortened = composing();
         shortened.key_pressed(gdk::Key::BackSpace);
         shortened.changed(true);
-        shortened.key_pressed(gdk::Key::a);
-        shortened.changed(true);
         shortened.changed(false);
-        assert!(shortened.end(), "An earlier Backspace hid the loss");
+        assert!(shortened.unsettled(), "An earlier Backspace hid the loss");
     }
 }
