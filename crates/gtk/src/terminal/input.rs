@@ -3,6 +3,11 @@ use super::*;
 use crate::model::PaneRef;
 use keyboard::{ALT, CAPS_LOCK, CONTROL, NUM_LOCK, SHIFT, SUPER, mods};
 
+/// Keys with these do not go through an input method.
+pub(crate) const MODIFIED: gdk::ModifierType = gdk::ModifierType::CONTROL_MASK
+    .union(gdk::ModifierType::ALT_MASK)
+    .union(gdk::ModifierType::SUPER_MASK);
+
 // Action-only modifiers, removed before encoding terminal input.
 const META: u16 = 1 << 14;
 const HYPER: u16 = 1 << 15;
@@ -549,7 +554,7 @@ impl Terminal {
         let weak = Rc::downgrade(self);
         self.im.connect_commit(move |_, text| {
             if let Some(t) = weak.upgrade() {
-                t.commit(text, t.im_used.get());
+                t.commit(text, t.im_used.get() && !t.key_passes.get());
             }
         });
         let weak = Rc::downgrade(self);
@@ -618,18 +623,30 @@ impl Terminal {
                 (t.on_input)();
             }
             let layout = press_keyboard.borrow().layout(controller);
-            if !modifiers.intersects(
-                gdk::ModifierType::CONTROL_MASK
-                    | gdk::ModifierType::ALT_MASK
-                    | gdk::ModifierType::SUPER_MASK,
-            ) && let Some(event) = controller.current_event()
+            let mut passes = false;
+            if !modifiers.intersects(MODIFIED)
+                && let Some(event) = controller.current_event()
             {
+                passes = t.hold.passes_input();
                 let other = t.hold.input_method(t.id);
-                let im = other.as_ref().unwrap_or(&t.im);
                 (t.pending_key).set(Some((key, layout, encoded_modifiers, action)));
-                let filtered = im.filter_keypress(&event);
-                let committed = t.pending_key.take().is_none();
-                if filtered || committed {
+                // An input method can commit text and leave the key to the program, as Enter
+                // after a Hangul syllable.
+                let outer_passes = t.key_passes.replace(passes);
+                let used = match &other {
+                    Some(im) => t.hold.compose(im, key, &event),
+                    None if passes => t.im.filter_keypress(&event),
+                    None => t.hold.filter(&t.im, &event),
+                };
+                t.key_passes.set(outer_passes);
+                t.pending_key.take();
+                if used {
+                    return glib::Propagation::Stop;
+                }
+                // An action that began meanwhile decides only where later keys go.
+                let redirected = other.is_none() && t.hold.input_method(t.id).is_some();
+                if redirected && !passes && !modifier {
+                    t.hold.refuse_paste(t.id);
                     return glib::Propagation::Stop;
                 }
             }
@@ -641,7 +658,13 @@ impl Terminal {
                 .filter(|c| !c.is_control())
                 .map(|c| c.to_string())
                 .unwrap_or_default();
-            t.key_input(
+            let input = if passes {
+                Terminal::encode_key
+            } else {
+                Terminal::key_input
+            };
+            input(
+                &t,
                 key.name().as_deref().unwrap_or(""),
                 layout,
                 encoded_modifiers,
@@ -1099,7 +1122,7 @@ fn application_shortcut(
         })
 }
 
-fn modifier_event(controller: &gtk::EventControllerKey) -> bool {
+pub(crate) fn modifier_event(controller: &gtk::EventControllerKey) -> bool {
     controller.current_event().is_some_and(|event| {
         event
             .downcast_ref::<gdk::KeyEvent>()

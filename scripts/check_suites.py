@@ -9,8 +9,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # The runner starts suites in this order. Keep long ones first so none is left running alone.
 DESKTOP = ["remotes-ui", "local-execution", "remote-window", "terminal-input", "clipboard-read-ui",
-           "terminal-feedback", "progress-ui", "multi-window", "held-input", "closing", "renderer", "visibility-ui", "program-status-ui",
-           "desktop", "smoke", "clipboard-ui", "notifications"]
+           "terminal-feedback", "progress-ui", "multi-window", "held-input", "input-method", "closing", "renderer",
+           "visibility-ui", "program-status-ui", "desktop", "smoke", "clipboard-ui", "notifications"]
 HEADLESS = ["graphics", "clipboard-read", "hyperlinks", "scrollback", "shell", "wait", "pane-command", "multi-client",
             "scrollback-limits", "ownership", "remote", "directories", "graphics-local", "mutation", "text-blink", "glyphs", "grapheme",
             "remote-transport", "visibility", "serve", "daemon", "git", "frontend-input", "daemon-resource",

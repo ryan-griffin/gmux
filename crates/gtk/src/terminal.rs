@@ -97,6 +97,8 @@ pub struct Terminal {
     /// Whether this terminal's input method receives keys. What it commits later still belongs
     /// to the line here, whatever an action does with keys.
     im_used: ValueCell<bool>,
+    /// Whether the key it handles belongs to this pane, along with any text it commits.
+    key_passes: ValueCell<bool>,
     /// The key that the input method is handling.
     pending_key: ValueCell<Option<(gdk::Key, KeyLayout, u16, KeyAction)>>,
     on_error: ErrorHandler,
@@ -153,7 +155,7 @@ mod cursor;
 mod input;
 mod keyboard;
 mod links;
-pub(crate) use input::{HeldKey, KeyboardState};
+pub(crate) use input::{HeldKey, KeyboardState, MODIFIED, modifier_event};
 use keyboard::mods;
 
 pub(crate) struct InputContext {
@@ -169,10 +171,16 @@ pub(crate) struct InputContext {
 pub(crate) trait HoldInput {
     /// Take a key. Returns false if the program may have it.
     fn hold(&self, pane: PaneRef, key: &dyn Fn() -> HeldKey) -> bool;
-    /// Refuse a paste. Returns false if the program may have it.
+    /// Refuse input that cannot be held, such as a paste. Returns false if the program may have it.
     fn refuse_paste(&self, pane: PaneRef) -> bool;
     /// The input method for keys that are for another place than the pane with the focus.
     fn input_method(&self, pane: PaneRef) -> Option<gtk::IMMulticontext>;
+    /// Let that input method handle a key. Returns whether the key needs nothing more.
+    fn compose(&self, im: &gtk::IMMulticontext, key: gdk::Key, event: &gdk::Event) -> bool;
+    /// Let the pane's own input method handle a key that the program may not get.
+    fn filter(&self, im: &gtk::IMMulticontext, event: &gdk::Event) -> bool;
+    /// Whether the program gets every key now.
+    fn passes_input(&self) -> bool;
     /// The text being composed at the focus changed. `composing` is whether there is any.
     fn composition_changed(&self, composing: bool);
     /// The focus enters or leaves a pane, which `composes` text if so. Returns whether that
@@ -337,6 +345,7 @@ impl Terminal {
             on_input,
             hold,
             im_used: Default::default(),
+            key_passes: Default::default(),
             pending_key: Default::default(),
             on_error,
             size_label,
