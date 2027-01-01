@@ -123,6 +123,7 @@ with AppFixture() as fixture, scenario("only the gmux directory needs to be writ
         incoming(fixture, "--listen-address", "127.0.0.1:0")
         launch(fixture)
         assert fixture.rpc("remote-access-get")["remote_access"]["listen_address"] == "127.0.0.1:0"
+        assert "unknown field `pane`" in fixture.rpc("remote-access-get", check=False, pane=2)["error"]
     finally:
         fixture.config.parent.chmod(0o755)
 

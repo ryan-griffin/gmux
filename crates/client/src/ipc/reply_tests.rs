@@ -235,9 +235,9 @@ fn tcp_reply_identity_is_checked_after_the_authenticated_handshake() {
         ],
     );
     for request in [
-        ExecutionRequest::State,
-        ExecutionRequest::List,
-        ExecutionRequest::Status,
+        ExecutionRequest::State {},
+        ExecutionRequest::List {},
+        ExecutionRequest::Status {},
         ExecutionRequest::Notify {
             title: "Job".into(),
             pane: 7,
@@ -377,7 +377,7 @@ fn unix_control_paths_decode_structured_timeout_outcomes() {
     assert_eq!(timeout.created, Some(ids));
 
     let err = endpoint
-        .execute(&ExecutionRequest::State, None)
+        .execute(&ExecutionRequest::State {}, None)
         .err()
         .unwrap();
     let timeout = err.downcast_ref::<RequestTimeout>().unwrap();
@@ -431,9 +431,10 @@ fn forwarded_tcp_requests_can_be_canceled_until_sent_and_report_outcomes() {
         (RequestContext::default(), None),
     ] {
         let (endpoint, server) = peer(true, vec![Value::Null]);
-        let error = runtime::block_on(endpoint.execute_async(&ExecutionRequest::State, &context))
-            .err()
-            .unwrap();
+        let error =
+            runtime::block_on(endpoint.execute_async(&ExecutionRequest::State {}, &context))
+                .err()
+                .unwrap();
         assert_eq!(outcome(&error), expected, "{error}");
         server.join().unwrap();
     }
@@ -487,9 +488,10 @@ fn forwarded_tcp_requests_can_be_canceled_until_sent_and_report_outcomes() {
             assert!(sent.is_empty(), "A canceled request was sent");
         });
         let started = Instant::now();
-        let error = runtime::block_on(endpoint.execute_async(&ExecutionRequest::State, &context))
-            .err()
-            .unwrap();
+        let error =
+            runtime::block_on(endpoint.execute_async(&ExecutionRequest::State {}, &context))
+                .err()
+                .unwrap();
         assert_eq!(
             outcome(&error),
             Some(TimeoutOutcome::NotStarted),

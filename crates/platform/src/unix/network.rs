@@ -47,7 +47,7 @@ pub fn token(
     authentication: &gmux_protocol::network::Authentication,
 ) -> anyhow::Result<Option<String>> {
     match authentication {
-        gmux_protocol::network::Authentication::None => Ok(None),
+        gmux_protocol::network::Authentication::None {} => Ok(None),
         gmux_protocol::network::Authentication::Token { file } => {
             use std::os::unix::fs::OpenOptionsExt;
             // Open before checking the type so replacing the path cannot

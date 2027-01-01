@@ -104,8 +104,8 @@ impl Catalog {
 #[derive(Deserialize)]
 #[serde(tag = "method", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ConfigurationRequest {
-    ConnectionList,
-    RemoteAccessGet,
+    ConnectionList {},
+    RemoteAccessGet {},
     RemoteAccessSet {
         remote_access: gmux_protocol::network::RemoteAccessChanges,
     },
@@ -128,7 +128,7 @@ pub enum ConfigurationRequest {
         connection: String,
         daemon: Option<DaemonId>,
     },
-    LocalDaemonStart,
+    LocalDaemonStart {},
     LocalDaemonStop {
         /// Keep the daemon running, and reply with `ok` false, if any pane is busy.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -154,7 +154,6 @@ fn optional_name<'de, D: serde::Deserializer<'de>>(
     Option::<String>::deserialize(de).map(Some)
 }
 /// Decode a configuration request without dropping a destination it cannot honor.
-/// Serde ignores extra fields on requests that have none of their own.
 fn configuration_request(body: Value) -> anyhow::Result<ConfigurationRequest> {
     if !matches!(
         body["method"].as_str(),
@@ -261,7 +260,7 @@ pub async fn request_async(
     context: RequestContext,
 ) -> anyhow::Result<Reply> {
     match request {
-        ConfigurationRequest::LocalDaemonStart => {
+        ConfigurationRequest::LocalDaemonStart {} => {
             let cancellation = context.cancellation;
             crate::local::ensure_daemon(cancellation.as_ref()).await?;
             let mut state = ipc::Endpoint::local()
@@ -357,7 +356,7 @@ fn configure(
         c.check()?;
     }
     let result = match request {
-        ConfigurationRequest::ConnectionList => {
+        ConfigurationRequest::ConnectionList {} => {
             let catalog = Catalog::load()?;
             let mut result = remote_access_status(cancellation)?;
             result["local"]["name"] = json!(catalog.local_name());
@@ -365,11 +364,12 @@ fn configure(
             result["remotes"] = json!(catalog.remotes);
             result
         }
-        ConfigurationRequest::RemoteAccessGet => remote_access_status(cancellation)?,
+        ConfigurationRequest::RemoteAccessGet {} => remote_access_status(cancellation)?,
         ConfigurationRequest::RemoteAccessSet { remote_access } => {
             json!({"remote_access":set_remote_access(remote_access, cancellation)?})
         }
-        ConfigurationRequest::LocalDaemonStart | ConfigurationRequest::LocalDaemonStop { .. } => {
+        ConfigurationRequest::LocalDaemonStart {}
+        | ConfigurationRequest::LocalDaemonStop { .. } => {
             unreachable!("Local lifecycle requests are routed asynchronously")
         }
         ConfigurationRequest::ConnectionAdd {
@@ -745,7 +745,7 @@ mod tests {
             remotes: vec![Remote {
                 name: hostname.into(),
                 address: "server.example:7331".into(),
-                authentication: Authentication::None,
+                authentication: Authentication::None {},
                 daemon: gmux_platform::unix::identity::daemon_id().unwrap(),
                 machine_kind: MachineKind::Unknown,
             }],

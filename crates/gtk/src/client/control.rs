@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "method", rename_all = "kebab-case")]
+#[serde(tag = "method", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Command<P = PaneRef, T = TabRef> {
     New {
         #[serde(default, with = "directory::optional")]
@@ -78,10 +78,10 @@ fn workspace_selection<'de, D: serde::Deserializer<'de>>(
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "method")]
+#[serde(tag = "method", deny_unknown_fields)]
 pub enum InternalRequest<P = PaneRef, T = TabRef> {
     #[serde(rename = "_hello")]
-    Hello,
+    Hello {},
     #[serde(rename = "_execution")]
     Execution {
         request: gmux_protocol::control::ExecutionRequest<P, T>,
@@ -91,7 +91,7 @@ pub enum InternalRequest<P = PaneRef, T = TabRef> {
     #[serde(rename = "_command")]
     Command { command: Command<P, T> },
     #[serde(rename = "_state")]
-    State,
+    State {},
     #[serde(rename = "_metadata")]
     Metadata { pane: Option<P> },
     #[serde(rename = "_copy")]
@@ -101,11 +101,11 @@ pub enum InternalRequest<P = PaneRef, T = TabRef> {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "method", rename_all = "kebab-case")]
+#[serde(tag = "method", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum PublicRequest {
-    Status,
-    Quit,
-    List,
+    Status {},
+    Quit {},
+    List {},
     Launch {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         connection: Option<String>,
@@ -123,9 +123,9 @@ pub enum PublicRequest {
         tab: Option<u64>,
         workspace: Option<u64>,
     },
-    Windows,
-    NewWindow,
-    Detach,
+    Windows {},
+    NewWindow {},
+    Detach {},
     RendererInfo {
         pane: Option<u64>,
     },
@@ -146,8 +146,28 @@ pub enum PublicRequest {
     Action {
         name: String,
     },
-    #[serde(untagged)]
-    Pane(gmux_protocol::control::PaneRequest),
+}
+
+impl PublicRequest {
+    fn supports(method: &str) -> bool {
+        matches!(
+            method,
+            "status"
+                | "quit"
+                | "list"
+                | "launch"
+                | "focus"
+                | "windows"
+                | "new-window"
+                | "detach"
+                | "renderer-info"
+                | "search-tabs"
+                | "filter"
+                | "screenshot"
+                | "resize"
+                | "action"
+        )
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -185,10 +205,50 @@ pub fn focus_target(
     }
 }
 
+/// Name the field that a layout command does not accept. `Command` has an untagged variant,
+/// so Serde's own error does not.
+fn layout_command(value: serde_json::Value) -> anyhow::Result<Command<u64, u64>> {
+    let error = match Command::deserialize(&value) {
+        Ok(command) => return Ok(command),
+        Err(error) => error,
+    };
+    let method = value["method"].as_str().unwrap_or_default();
+    let accepted: &[&str] = match method {
+        "new" => &[
+            "directory",
+            "directory_base",
+            "name",
+            "workspace",
+            "command",
+        ],
+        "workspace-add" => &["name", "directory", "directories", "tab"],
+        "workspace-edit" => &[
+            "workspace",
+            "name",
+            "directory",
+            "directories",
+            "directory_updates",
+        ],
+        "workspace-remove" => &["workspace"],
+        "move" => &["tab", "workspace"],
+        _ => return Err(error.into()),
+    };
+    let unknown = value
+        .as_object()
+        .into_iter()
+        .flat_map(|fields| fields.keys())
+        .find(|name| *name != "method" && !accepted.contains(&name.as_str()));
+    match unknown {
+        Some(name) => anyhow::bail!("{method} has an unknown field `{name}`"),
+        None => Err(error.into()),
+    }
+}
+
 pub enum Request {
     Layout(Command<u64, u64>),
     Internal(InternalRequest<u64, u64>),
     Public(PublicRequest),
+    Pane(gmux_protocol::control::PaneRequest),
 }
 impl Request {
     pub fn decode(mut value: serde_json::Value) -> anyhow::Result<Self> {
@@ -200,14 +260,31 @@ impl Request {
             value.get("connection").is_none_or(|name| name.is_string()),
             "Invalid connection name"
         );
-        Ok(if Command::<u64, u64>::supports(method) {
-            if let Some(fields) = value.as_object_mut() {
-                fields.remove("window");
+        let tab = gmux_protocol::control::TabCommand::supports(method);
+        let layout = Command::<u64, u64>::supports(method);
+        let pane = gmux_protocol::control::PaneRequest::supports(method);
+        let internal = method.starts_with('_');
+        let has_connection = matches!(method, "focus" | "launch");
+        anyhow::ensure!(
+            layout || internal || pane || PublicRequest::supports(method),
+            "Unknown method `{method}`"
+        );
+        // The caller routes these. They are not part of the request itself.
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("window");
+            fields.remove("daemon");
+            if !has_connection {
                 fields.remove("connection");
-                fields.remove("daemon");
             }
-            Self::Layout(serde_json::from_value(value)?)
-        } else if method.starts_with('_') {
+        }
+        // As in the daemon, choose the type by method so that errors name the field.
+        Ok(if tab {
+            Self::Layout(Command::Tab(serde_json::from_value(value)?))
+        } else if layout {
+            Self::Layout(layout_command(value)?)
+        } else if pane {
+            Self::Pane(serde_json::from_value(value)?)
+        } else if internal {
             for nested in ["request", "command"] {
                 gmux_protocol::control::reject_destination(&value[nested])?;
             }
@@ -229,8 +306,8 @@ impl Request {
     pub fn uses_ui(&self) -> bool {
         matches!(
             self,
-            Self::Layout(_) | Self::Internal(InternalRequest::State)
-        ) || matches!(self, Self::Public(request) if !matches!(request, PublicRequest::Status))
+            Self::Layout(_) | Self::Pane(_) | Self::Internal(InternalRequest::State {})
+        ) || matches!(self, Self::Public(request) if !matches!(request, PublicRequest::Status {}))
     }
     pub fn ui_requirement(&self) -> Option<&'static str> {
         match self {
@@ -245,9 +322,8 @@ impl Request {
                 },
             ) => Some("Workspace organization requires a running GTK app"),
             Self::Layout(_)
-            | Self::Public(PublicRequest::List | PublicRequest::Status | PublicRequest::Pane(_)) => {
-                None
-            }
+            | Self::Pane(_)
+            | Self::Public(PublicRequest::List {} | PublicRequest::Status {}) => None,
             Self::Public(_) => Some("Command requires a running GTK app"),
             Self::Internal(_) => None,
         }
@@ -455,8 +531,8 @@ impl<P, T> InternalRequest<P, T> {
         tab: &mut impl FnMut(T) -> anyhow::Result<U>,
     ) -> anyhow::Result<InternalRequest<Q, U>> {
         Ok(match self {
-            Self::Hello => InternalRequest::Hello,
-            Self::State => InternalRequest::State,
+            Self::Hello {} => InternalRequest::Hello {},
+            Self::State {} => InternalRequest::State {},
             Self::Command { command } => InternalRequest::Command {
                 command: command.map_ids(pane, tab)?,
             },
@@ -569,6 +645,50 @@ mod tests {
         ] {
             assert!(Request::decode(wire).is_err());
         }
+    }
+
+    #[test]
+    fn requests_name_unknown_fields_but_leave_routing_fields_to_the_caller() {
+        for (wire, field) in [
+            (json!({"method":"send","text":"hello"}), "pnae"),
+            (json!({"method":"read"}), "pnae"),
+            (json!({"method":"new"}), "comand"),
+            (json!({"method":"workspace-add","name":"Work"}), "directry"),
+            (json!({"method":"move","workspace":null}), "tba"),
+            (json!({"method":"focus","tab":1}), "pnae"),
+            (json!({"method":"launch"}), "directry"),
+            (json!({"method":"list"}), "pane"),
+            (json!({"method":"windows"}), "pane"),
+            (json!({"method":"_state"}), "pane"),
+        ] {
+            let mut routed = wire.clone();
+            routed["window"] = json!(1);
+            routed["connection"] = json!("server");
+            routed["daemon"] = json!(DaemonId::from_bytes([1; 16]));
+            assert!(Request::decode(routed).is_ok(), "{wire}");
+            let mut unknown = wire;
+            unknown[field] = json!(1);
+            let error = Request::decode(unknown).err().unwrap().to_string();
+            assert!(error.contains(field), "{error}");
+        }
+        // A misspelled field can also be a required one.
+        for (wire, field) in [
+            (json!({"method":"workspace-add","nme":"Work"}), "nme"),
+            (
+                json!({"method":"workspace-edit","worksapce":1}),
+                "worksapce",
+            ),
+            (
+                json!({"method":"workspace-remove","worksapce":1}),
+                "worksapce",
+            ),
+            (json!({"method":"move","tab":1,"worksapce":1}), "worksapce"),
+        ] {
+            let error = Request::decode(wire).err().unwrap().to_string();
+            assert!(error.contains(field), "{error}");
+        }
+        let error = Request::decode(json!({"method":"splt"})).err().unwrap();
+        assert_eq!(error.to_string(), "Unknown method `splt`");
     }
 
     #[test]

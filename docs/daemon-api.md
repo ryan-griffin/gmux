@@ -220,6 +220,9 @@ Some subcommands are named differently from the methods they call: `info` is
 `metadata`, `output` is `command-output`, `history-limit` is `scrollback`,
 `close --tab` is `close-tab`, and `rename --reset` is `reset-name`.
 
+An execution request with a field that its method does not accept fails without
+running.
+
 A request runs on the daemon that receives it, so execution requests reject
 `connection` and `window` fields. Select a saved connection with
 `gmux --connection NAME rpc`. Only `connection-edit`, `connection-remove`, and

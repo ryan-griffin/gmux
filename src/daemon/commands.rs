@@ -270,7 +270,7 @@ impl PendingControl {
             return StartOutcome::Complete;
         }
         let prepared = (|| {
-            if matches!(request.body, Request::Internal(InternalRequest::Hello)) {
+            if matches!(request.body, Request::Internal(InternalRequest::Hello {})) {
                 return Ok(None);
             }
             // A wait can follow the end of the program that closed its pane.
@@ -744,7 +744,7 @@ impl Daemon {
                     },
                 )))
             }
-            ExecutionRequest::Status => {
+            ExecutionRequest::Status {} => {
                 Ok(ControlValue::Execution(ExecutionReply::Status(json!({
                     "version": transport::VERSION,
                     "daemon": self.id,
@@ -791,7 +791,7 @@ impl Daemon {
                     busy: self.any_busy(&panes),
                 })))
             }
-            ExecutionRequest::State => {
+            ExecutionRequest::State {} => {
                 self.refresh_state();
                 Ok(ControlValue::Execution(ExecutionReply::Snapshot(Box::new(
                     self.execution_reply(),
@@ -877,7 +877,7 @@ impl Daemon {
                     effects,
                 }));
             }
-            ExecutionRequest::List => {
+            ExecutionRequest::List {} => {
                 Ok(ControlValue::Execution(ExecutionReply::List(self.list()?)))
             }
             ExecutionRequest::Send {

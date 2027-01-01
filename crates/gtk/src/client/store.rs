@@ -330,7 +330,7 @@ impl Store {
                 let endpoint = target.into_endpoint(endpoint);
                 if matches!(
                     request,
-                    execution::Request::Internal(execution::InternalRequest::Hello)
+                    execution::Request::Internal(execution::InternalRequest::Hello {})
                 ) {
                     return endpoint
                         .call_async(json!({"method":"_hello"}), context)

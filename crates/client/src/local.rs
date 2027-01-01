@@ -135,7 +135,7 @@ impl Launcher {
                         continue;
                     }
                     reply = endpoint.call_async(
-                        serde_json::to_value(InternalRequest::<u64, u64>::Hello)?,
+                        serde_json::to_value(InternalRequest::<u64, u64>::Hello {})?,
                         &context,
                     ) => reply,
                     Err(error) = check_stalled_handshake(&endpoint, &log_directory),
@@ -275,7 +275,7 @@ pub(crate) async fn stop(
 ) -> anyhow::Result<gmux_protocol::control::StopReply> {
     let hello = endpoint
         .call_async(
-            serde_json::to_value(InternalRequest::<u64, u64>::Hello)?,
+            serde_json::to_value(InternalRequest::<u64, u64>::Hello {})?,
             context,
         )
         .await?;
@@ -290,7 +290,7 @@ pub(crate) async fn stop_if_running(
 ) -> anyhow::Result<Option<gmux_protocol::control::StopReply>> {
     let Some(hello) = Endpoint::call_unix_if_running(
         control,
-        serde_json::to_value(InternalRequest::<u64, u64>::Hello)?,
+        serde_json::to_value(InternalRequest::<u64, u64>::Hello {})?,
         context,
     )
     .await?
@@ -540,7 +540,7 @@ mod tests {
                 let (mut hello, _) = listener.accept().await.unwrap();
                 assert_eq!(
                     read_request(&mut hello).await,
-                    serde_json::to_value(InternalRequest::<u64, u64>::Hello).unwrap()
+                    serde_json::to_value(InternalRequest::<u64, u64>::Hello {}).unwrap()
                 );
                 crate::io::write_json(&mut hello, &serde_json::json!({"pid":pid}))
                     .await

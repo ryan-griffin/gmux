@@ -37,7 +37,7 @@ struct Worker {
 #[derive(Deserialize)]
 #[serde(tag = "method", rename_all = "kebab-case", deny_unknown_fields)]
 enum Request {
-    RemoteAccessGet,
+    RemoteAccessGet {},
     RemoteAccessSet {
         remote_access: gmux_protocol::network::RemoteAccessChanges,
     },
@@ -89,7 +89,7 @@ impl RemoteAccess {
         }
         let result = (|| -> anyhow::Result<Option<Value>> {
             match serde_json::from_value(request.body)? {
-                Request::RemoteAccessGet => {
+                Request::RemoteAccessGet {} => {
                     let status = self.status.lock().unwrap();
                     Ok(Some(
                         json!({"local":{"name":gmux_platform::unix::machine::hostname(),"daemon":daemon,"machine_kind":gmux_platform::unix::machine::machine_kind()},"hostname":gmux_platform::unix::machine::hostname(),"remote_access":status.config,"remote_access_error":status.error,"bound_address":status.bound_address}),
@@ -359,7 +359,7 @@ mod tests {
                     // Allocate across all interfaces so another address cannot
                     // already own the port when we later widen the listener.
                     listen_address: "0.0.0.0:0".parse().unwrap(),
-                    authentication: gmux_protocol::network::Authentication::None,
+                    authentication: gmux_protocol::network::Authentication::None {},
                 },
                 daemon,
                 |_| Ok(()),
