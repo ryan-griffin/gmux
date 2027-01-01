@@ -173,6 +173,10 @@ pub(crate) trait HoldInput {
     fn refuse_paste(&self, pane: PaneRef) -> bool;
     /// The input method for keys that are for another place than the pane with the focus.
     fn input_method(&self, pane: PaneRef) -> Option<gtk::IMMulticontext>;
+    /// Let that input method handle a key. Returns whether it used the key.
+    fn compose(&self, im: &gtk::IMMulticontext, key: gdk::Key, event: &gdk::Event) -> bool;
+    /// Take a key that it did not use. The focus can have moved meanwhile.
+    fn enter_key(&self, key: &HeldKey);
     /// The text being composed at the focus changed. `composing` is whether there is any.
     fn composition_changed(&self, composing: bool);
     /// The focus enters or leaves a pane, which `composes` text if so. Returns whether that
@@ -639,6 +643,12 @@ impl Terminal {
         if !self.hold.hold(self.id, &held) {
             self.encode_key(name, layout, mods, action, text);
         }
+    }
+    /// Take a key as if it had been pressed here.
+    pub fn enter_key(&self, key: &HeldKey) {
+        (self.on_input)();
+        self.clear_selection_for_key();
+        self.key_input(&key.name, key.layout, key.mods, key.action, &key.text);
     }
     fn composes(&self) -> bool {
         !self.im.preedit_string().0.is_empty()

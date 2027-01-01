@@ -492,7 +492,7 @@ impl Terminal {
             }
         });
     }
-    fn clear_selection_for_key(&self) {
+    pub(super) fn clear_selection_for_key(&self) {
         self.stop_selection_drag();
         if self.selection.borrow_mut().take().is_some()
             || self.session.borrow().selection_requested()
@@ -625,11 +625,23 @@ impl Terminal {
             ) && let Some(event) = controller.current_event()
             {
                 let other = t.hold.input_method(t.id);
-                let im = other.as_ref().unwrap_or(&t.im);
+                let held = (other.as_ref())
+                    .and_then(|_| press_keyboard.borrow().held_key(controller, key));
                 (t.pending_key).set(Some((key, layout, encoded_modifiers, action)));
-                let filtered = im.filter_keypress(&event);
-                let committed = t.pending_key.take().is_none();
-                if filtered || committed {
+                // An input method can commit text and leave the key to the program, as Enter
+                // after a Hangul syllable.
+                let used = match &other {
+                    Some(im) => t.hold.compose(im, key, &event),
+                    None => t.im.filter_keypress(&event),
+                };
+                t.pending_key.take();
+                if used {
+                    return glib::Propagation::Stop;
+                }
+                if let Some(held) = held
+                    && !modifier
+                {
+                    t.hold.enter_key(&held);
                     return glib::Propagation::Stop;
                 }
             }

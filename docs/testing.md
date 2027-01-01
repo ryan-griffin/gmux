@@ -183,6 +183,9 @@ Use `GSK_RENDERER=vulkan`, `gl`, or `cairo` to select a rendering backend.
 Set `GMUX_TEST_REFRESH_RATE=144` to exercise the native suites on a 144 Hz
 virtual monitor; the default is 60 Hz.
 
+The `input-method` suite builds `scripts/input-method.c`, a GTK input method that composes
+like IBus with Hangul and reproduces its timing on demand.
+
 The `desktop` suite covers `scripts/desktop.py` and replaces this checkout's running
 private desktop.
 

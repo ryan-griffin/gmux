@@ -48,6 +48,39 @@ pub(super) struct HeldInput {
     im: Option<gtk::IMMulticontext>,
     /// Whether it does so instead of the terminal that has the focus.
     replaces_im: bool,
+    composition: Composition,
+}
+
+/// Text that the window's input method composes. IBus can drop it between two keys.
+#[derive(Default)]
+struct Composition {
+    /// Whether text is shown now.
+    shown: bool,
+    /// Whether text was shown that was neither committed nor removed by the user.
+    uncommitted: bool,
+    /// Whether a key that can remove text, such as Backspace, is being handled.
+    removing: bool,
+}
+impl Composition {
+    /// The shown text changed. Returns whether earlier text was lost.
+    fn changed(&mut self, shown: bool) -> bool {
+        let lost = shown && self.dropped();
+        self.shown = shown;
+        self.uncommitted = shown || self.uncommitted && !self.removing;
+        lost
+    }
+    fn committed(&mut self) {
+        self.uncommitted = false;
+    }
+    /// Whether text went away by itself. It can still be committed until the next key.
+    fn dropped(&self) -> bool {
+        self.uncommitted && !self.shown
+    }
+    /// End it, and return whether that loses text.
+    fn end(&mut self) -> bool {
+        let composition = std::mem::take(self);
+        composition.shown || composition.uncommitted
+    }
 }
 impl HeldInput {
     fn next_id(&mut self) -> u64 {
@@ -319,17 +352,46 @@ impl Ui {
         }
         Some(im)
     }
+    /// Drop the queue and the rest of its line, which lost some text.
+    fn discard_line(&self) {
+        let mut held = self.held.borrow_mut();
+        held.keys.clear();
+        held.discarding = Some(Instant::now());
+    }
+    /// Let the window's input method `im` handle a key. It can run other events meanwhile,
+    /// which can move the focus.
+    fn compose(&self, im: &gtk::IMMulticontext, key: gdk::Key, event: &gdk::Event) -> bool {
+        let pressed = event.event_type() == gdk::EventType::KeyPress;
+        if pressed && self.held.borrow().composition.dropped() {
+            self.held.borrow_mut().composition.committed();
+            self.discard_line();
+            self.report_discarded();
+        }
+        let removes = key.to_unicode().is_none_or(char::is_control);
+        self.held.borrow_mut().composition.removing = removes;
+        let filtered = im.filter_keypress(event);
+        self.held.borrow_mut().composition.removing = false;
+        filtered
+    }
+    /// Take a key that the window's input method did not use, wherever the focus is now.
+    fn enter_key(self: &Rc<Self>, key: &HeldKey) -> bool {
+        let pane = (self.active_pane()).filter(|pane| pane.area.has_focus());
+        if let Some(pane) = pane {
+            pane.enter_key(key);
+            true
+        } else {
+            self.hold_key(None, &|| key.clone())
+        }
+    }
     /// Stop composing text for a place that an action decides. If that loses any, discard its
     /// line and return true.
     fn end_composing(&self) -> bool {
         let Some(im) = self.held.borrow().im.clone() else {
             return false;
         };
-        let lost = !im.preedit_string().0.is_empty();
+        let lost = self.held.borrow_mut().composition.end();
         if lost {
-            let mut held = self.held.borrow_mut();
-            held.keys.clear();
-            held.discarding = Some(Instant::now());
+            self.discard_line();
         }
         im.focus_out();
         im.reset();
@@ -449,6 +511,7 @@ impl Ui {
         let weak = Rc::downgrade(self);
         im.connect_commit(move |_, text| {
             if let Some(ui) = weak.upgrade() {
+                ui.held.borrow_mut().composition.committed();
                 let pane = (ui.active_pane()).filter(|pane| pane.area.has_focus());
                 if let Some(pane) = pane {
                     pane.commit(text, true);
@@ -459,7 +522,15 @@ impl Ui {
         });
         let weak = Rc::downgrade(self);
         im.connect_preedit_changed(move |im| {
-            weak.composition_changed(!im.preedit_string().0.is_empty());
+            let shown = !im.preedit_string().0.is_empty();
+            if let Some(ui) = weak.upgrade() {
+                let lost = ui.held.borrow_mut().composition.changed(shown);
+                if lost {
+                    ui.discard_line();
+                    ui.report_discarded();
+                }
+            }
+            weak.composition_changed(shown);
         });
         self.held.borrow_mut().im = Some(im.clone());
         let keys = gtk::EventControllerKey::new();
@@ -476,15 +547,16 @@ impl Ui {
             }) {
                 return false;
             }
-            let Some(key) = ui.keyboard.borrow().held_key(keys, key) else {
+            let keyval = key;
+            let Some(key) = ui.keyboard.borrow().held_key(keys, keyval) else {
                 return false;
             };
             let composes = key.plain().is_some() && ui.undecided(&ui.held.borrow(), None).is_some();
-            if composes {
+            if composes && let Some(event) = keys.current_event() {
                 im.focus_in();
+                return ui.compose(&im, keyval, &event) || ui.enter_key(&key);
             }
-            composes && (keys.current_event()).is_some_and(|event| im.filter_keypress(&event))
-                || ui.hold_key(None, &|| key.clone())
+            ui.hold_key(None, &|| key.clone())
         };
         let pressed = hold.clone();
         let weak = Rc::downgrade(self);
@@ -513,6 +585,14 @@ impl HoldInput for std::rc::Weak<Ui> {
     fn input_method(&self, pane: PaneRef) -> Option<gtk::IMMulticontext> {
         self.upgrade()?.input_method(pane)
     }
+    fn compose(&self, im: &gtk::IMMulticontext, key: gdk::Key, event: &gdk::Event) -> bool {
+        self.upgrade().is_some_and(|ui| ui.compose(im, key, event))
+    }
+    fn enter_key(&self, key: &HeldKey) {
+        if let Some(ui) = self.upgrade() {
+            ui.enter_key(key);
+        }
+    }
     fn composition_changed(&self, composing: bool) {
         if let Some(ui) = self.upgrade() {
             let mut held = ui.held.borrow_mut();
@@ -539,5 +619,44 @@ impl HoldInput for std::rc::Weak<Ui> {
             ui.report_discarded();
         }
         held_line
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Composition;
+
+    #[test]
+    fn composed_text_that_goes_away_by_itself_is_lost() {
+        let composing = || {
+            let mut composition = Composition::default();
+            assert!(!composition.changed(true));
+            composition
+        };
+        assert!(composing().end());
+
+        let mut dropped = composing();
+        assert!(!dropped.changed(false));
+        assert!(dropped.dropped());
+        assert!(dropped.changed(true), "New text hid the loss");
+        assert!(dropped.end());
+
+        // Input methods commit before or after they clear the shown text.
+        for commit_first in [true, false] {
+            let mut committed = composing();
+            if commit_first {
+                committed.committed();
+            }
+            committed.changed(false);
+            if !commit_first {
+                committed.committed();
+            }
+            assert!(!committed.end());
+        }
+
+        let mut removed = composing();
+        removed.removing = true;
+        removed.changed(false);
+        assert!(!removed.end());
     }
 }
