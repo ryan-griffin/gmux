@@ -629,7 +629,11 @@ impl Terminal {
                 (t.pending_key).set(Some((key, layout, encoded_modifiers, action)));
                 let filtered = im.filter_keypress(&event);
                 let committed = t.pending_key.take().is_none();
-                if filtered || committed {
+                // An input method can commit text and leave the key to the program, as with
+                // Enter after a Hangul syllable. While a window action decides where input
+                // goes, the key stays consumed.
+                let passes = other.is_none() && t.hold.passes_input();
+                if filtered || committed && !passes {
                     return glib::Propagation::Stop;
                 }
             }
