@@ -35,7 +35,7 @@ with AppFixture(prefix='gmux-direct-transport-') as fixture:
         for path in paths:
             path.rename(str(path)+'.hidden')
         try:
-            peer, reader = connect(suffix=b'{"method":"new"}\n{"method":"state"}\n')
+            peer, reader = connect(suffix=b'{"method":"new","snapshot":true}\n{"method":"state"}\n')
             created, state = json.loads(reader.readline()), json.loads(reader.readline())
             assert state['revision'] == created['revision']
             pane = created['result']['pane']
@@ -60,7 +60,7 @@ with AppFixture(prefix='gmux-direct-transport-') as fixture:
     with scenario('creation receipts arrive before a blocked save'):
         with (fixture.config / '.execution.json.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            peer, reader = connect(suffix=b'{"method":"new"}\n{"method":"state"}\n', receipts=True)
+            peer, reader = connect(suffix=b'{"method":"new","snapshot":true}\n{"method":"state"}\n', receipts=True)
             receipt = json.loads(reader.readline())['receipt']
             assert receipt['daemon'] == identity
             fcntl.flock(lock, fcntl.LOCK_UN)

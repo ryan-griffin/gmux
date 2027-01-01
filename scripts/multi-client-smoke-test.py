@@ -15,8 +15,8 @@ root = Path(__file__).resolve().parent.parent
 with AppFixture(prefix="gmux-multi-client-") as fixture:
     fixture.start(cargo_binary("gmux"), "serve", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     wait_for(lambda: fixture.rpc("status"))
-    created = fixture.rpc("_command", command=dict(method="new", directory=str(root)))
-    pane, tab = created["result"]["pane"], created["result"]["tab"]
+    created = fixture.rpc("new", directory=str(root))
+    pane, tab = created["pane"], created["tab"]
     first, second = Client(fixture, pane), Client(fixture, pane)
     try:
         with scenario("two clients see shared output and can both send input"):
@@ -94,28 +94,28 @@ with AppFixture(prefix="gmux-multi-client-") as fixture:
                         and h.get("find")["total"] == 1 and not h.get("find")["pending"]
                         and "AFTER_CLEAR" in first.text())
             second.output("AFTER_CLEAR")
-            assert not fixture.rpc("_metadata", pane=pane)["meta"]["exited"]
+            assert not fixture.rpc("metadata", pane=pane)["meta"]["exited"]
 
         with scenario("focused client supplies the PTY size without resize contention"):
             first.send("focused", active=True)
             first.send("resize", cols=50, rows=12)
-            wait_for(lambda: fixture.rpc("_metadata", pane=pane)["meta"]["size"] == [50, 12])
+            wait_for(lambda: fixture.rpc("metadata", pane=pane)["meta"]["size"] == [50, 12])
             second.send("resize", cols=70, rows=20)
             second.send("copy")
             second.until(lambda h: h.get("meta", {}).get("id") == pane and h.get("error") is not None)
-            assert fixture.rpc("_metadata", pane=pane)["meta"]["size"] == [50, 12]
+            assert fixture.rpc("metadata", pane=pane)["meta"]["size"] == [50, 12]
             first.send("focused", active=False)
             second.send("resize", cols=72, rows=22)
             second.barrier(20)
-            assert_stays(lambda: fixture.rpc("_metadata", pane=pane)["meta"]["size"] == [50, 12], 0.1,
+            assert_stays(lambda: fixture.rpc("metadata", pane=pane)["meta"]["size"] == [50, 12], 0.1,
                          message="Losing application focus released the last focused client's size")
             second.send("resize", cols=70, rows=20)
             second.send("focused", active=True)
-            wait_for(lambda: fixture.rpc("_metadata", pane=pane)["meta"]["size"] == [70, 20])
+            wait_for(lambda: fixture.rpc("metadata", pane=pane)["meta"]["size"] == [70, 20])
 
         with scenario("shared execution topology and name changes reach every client"):
-            for command in [dict(method="split", pane=pane), dict(method="rename", tab=tab, name="Shared tab")]:
-                result = fixture.rpc("_command", command=command)
+            for method, params in [("split", dict(pane=pane)), ("rename", dict(tab=tab, name="Shared tab"))]:
+                result = fixture.rpc(method, snapshot=True, **params)
                 states = []
                 for client in (first, second):
                     state = client.state(result["revision"])
@@ -127,23 +127,23 @@ with AppFixture(prefix="gmux-multi-client-") as fixture:
             try:
                 third.send("focused", active=True)
                 third.barrier(1)
-                assert fixture.rpc("_metadata", pane=pane)["meta"]["size"] == [70, 20]
+                assert fixture.rpc("metadata", pane=pane)["meta"]["size"] == [70, 20]
             finally:
                 third.close()
-            result = fixture.rpc("_command", command=dict(method="close", pane=split_pane))
+            result = fixture.rpc("close", pane=split_pane, snapshot=True)
             for client in (first, second):
                 assert client.state(result["revision"])["execution"]["tabs"][0]["layout"] == {"Pane": pane}
 
         with scenario("a disconnect leaves the other client and shell running"):
             first.send("focused", active=True)
-            wait_for(lambda: fixture.rpc("_metadata", pane=pane)["meta"]["size"] == [50, 12])
+            wait_for(lambda: fixture.rpc("metadata", pane=pane)["meta"]["size"] == [50, 12])
             first.close()
             wait_for(lambda: fixture.rpc("status")["local_clients"] == 1)
-            wait_for(lambda: fixture.rpc("_metadata", pane=pane)["meta"]["size"] == [70, 20],
+            wait_for(lambda: fixture.rpc("metadata", pane=pane)["meta"]["size"] == [70, 20],
                      message="Disconnecting the size owner did not apply the survivor's cached size")
             second.send("input", bytes=list(b"printf 'SURVIVOR_INPUT\\n'\n"))
             second.output("SURVIVOR_INPUT")
-            assert not fixture.rpc("_metadata", pane=pane)["meta"]["exited"]
+            assert not fixture.rpc("metadata", pane=pane)["meta"]["exited"]
     finally:
         first.close()
         second.close()
@@ -153,7 +153,7 @@ artifacts.mkdir(exist_ok=True)
 with AppFixture(prefix="gmux-sync-views-") as fixture:
     fixture.start(cargo_binary("gmux"), "serve", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     wait_for(lambda: fixture.rpc("status"))
-    pane = fixture.rpc("_command", command=dict(method="new", directory=str(root)))["result"]["pane"]
+    pane = fixture.rpc("new", directory=str(root))["pane"]
     first, second = Client(fixture, pane), Client(fixture, pane)
     control = fixture.path / "sync-control"
     worker = fixture.path / "sync-worker.py"
@@ -172,7 +172,7 @@ while control.read_text() != "quit": time.sleep(0.005)
         with scenario("tab switches preserve view state and resubscribe safely during synchronized output"):
             for client in (first, second):
                 client.send("resize", cols=20, rows=3)
-            wait_for(lambda: fixture.rpc("_metadata", pane=pane)["meta"]["size"] == [20, 3])
+            wait_for(lambda: fixture.rpc("metadata", pane=pane)["meta"]["size"] == [20, 3])
             command = "python3 " + shlex.quote(str(worker)) + " " + shlex.quote(str(control)) + "\n"
             second.send("input", bytes=list(command.encode()))
             first.output("five")
@@ -185,7 +185,7 @@ while control.read_text() != "quit": time.sleep(0.005)
             first.send("subscribe", panes=[])
             first.barrier(101)
             control.write_text("hold")
-            wait_for(lambda: fixture.rpc("_metadata", pane=pane)["meta"]["title"] == "SYNC_HELD")
+            wait_for(lambda: fixture.rpc("metadata", pane=pane)["meta"]["title"] == "SYNC_HELD")
             first.send("subscribe", panes=[pane])
             held = first.until(lambda h: h.get("meta", {}).get("id") == pane and h.get("frame"))
             assert "partial" not in first.text() and "five" in first.text(), first.text()
@@ -210,13 +210,13 @@ while control.read_text() != "quit": time.sleep(0.005)
 with AppFixture(prefix="gmux-size-owner-") as fixture, (artifacts / "multi-client-ownership.log").open("w") as log:
     fixture.start(cargo_binary("gmux"), "serve", stdout=log, stderr=log)
     wait_for(lambda: fixture.rpc("status"))
-    pane = fixture.rpc("_command", command=dict(method="new", directory=str(root)))["result"]["pane"]
-    other = fixture.rpc("_command", command=dict(method="new", directory=str(root)))["result"]["pane"]
+    pane = fixture.rpc("new", directory=str(root))["pane"]
+    other = fixture.rpc("new", directory=str(root))["pane"]
     first, second, third = (Client(fixture, pane) for _ in range(3))
     clients = [first, second, third]
 
     def size():
-        return fixture.rpc("_metadata", pane=pane)["meta"]["size"]
+        return fixture.rpc("metadata", pane=pane)["meta"]["size"]
 
     def expect_size(cols, rows):
         wait_for(lambda: size() == [cols, rows], message=f"Expected owner size {[cols, rows]}, got {size()}")

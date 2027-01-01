@@ -61,29 +61,29 @@ with AppFixture(prefix="gmux-mutations-", shell_script=shell) as fixture, \
     client = Client(fixture, pane)
     client.output("BOOT")
     execution = fixture.config / "execution.json"
-    before = fixture.rpc("_state")
+    before = fixture.rpc("state")
     with scenario("live publication, ordered commands, responsive PTYs, and exits during a pending save"):
         with (fixture.config / ".execution.json.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            with pending(fixture, "_command", command=dict(method="rename", tab=tab, name="First")) as first:
+            with pending(fixture, "rename", tab=tab, name="First", snapshot=True) as first:
                 wait_for(lambda: blocked(daemon))
-                live = fixture.rpc("_state")
+                live = fixture.rpc("state")
                 assert live["revision"] == before["revision"] + 1, live
                 assert name(live, tab) == "First"
                 assert client.state(live["revision"])["revision"] == live["revision"]
                 assert not select.select([first], [], [], 0)[0], "Mutation replied before saving"
-                with pending(fixture, "_command", command=dict(method="rename", tab=tab, name="Second")) as second:
+                with pending(fixture, "rename", tab=tab, name="Second", snapshot=True) as second:
                     # These read-only/send requests bypass the ordered mutation queue.
                     client.send("input", bytes=[ord("x")])
                     client.output("ACK000001")
-                    assert name(fixture.rpc("_state"), tab) == "First"
+                    assert name(fixture.rpc("state"), tab) == "First"
                     # Exit two processes in separate owner passes. Their automatic
                     # saves follow the explicit write and may coalesce with each other.
                     fixture.rpc("send", pane=other, text="q")
                     wait_for(lambda: len(fixture.rpc("list")["tabs"]) == 2)
                     fixture.rpc("send", pane=third, text="q")
                     wait_for(lambda: len(fixture.rpc("list")["tabs"]) == 1)
-                    exited = fixture.rpc("_state")
+                    exited = fixture.rpc("state")
                     assert exited["revision"] == live["revision"] + 2
                     assert client.state(exited["revision"])["execution"] == exited["execution"]
                     assert not select.select([first, second], [], [], 0)[0]
@@ -104,10 +104,10 @@ with AppFixture(prefix="gmux-mutations-", shell_script=shell) as fixture, \
     with scenario("execution save failures warn while live topology and revisions remain authoritative"):
         saved = execution.read_bytes()
         execution.write_text("{broken")
-        failed = fixture.rpc("_command", command=dict(method="rename", tab=tab, name="Unsaved"))
+        failed = fixture.rpc("rename", tab=tab, name="Unsaved", snapshot=True)
         assert failed["result"]["ok"] and failed["result"].get("warning"), failed
         assert failed["revision"] == second_reply["revision"] + 1
-        assert name(fixture.rpc("_state"), tab) == "Unsaved"
+        assert name(fixture.rpc("state"), tab) == "Unsaved"
         assert execution.read_text() == "{broken"
         execution.write_bytes(saved)
         # A caller that disconnects after the daemon claims the mutation cannot
@@ -115,14 +115,14 @@ with AppFixture(prefix="gmux-mutations-", shell_script=shell) as fixture, \
         with (fixture.config / ".execution.json.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             with pending(fixture, "rename", tab=tab, name="Abandoned"):
-                wait_for(lambda: name(fixture.rpc("_state"), tab) == "Abandoned")
+                wait_for(lambda: name(fixture.rpc("state"), tab) == "Abandoned")
                 wait_for(lambda: blocked(daemon))
             fcntl.flock(lock, fcntl.LOCK_UN)
         wait_for(lambda: json.loads(execution.read_text())["tabs"][0]["name"] == "Abandoned")
 
     with scenario("process exits remain live while settings wait for durability"):
         _, temporary = new()
-        before = fixture.rpc("_state")
+        before = fixture.rpc("state")
         with (fixture.config / ".daemon-settings.json.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             with pending(fixture, "scrollback", max_lines=20) as settings:
@@ -130,7 +130,7 @@ with AppFixture(prefix="gmux-mutations-", shell_script=shell) as fixture, \
                 old_limits = fixture.rpc("scrollback")["limits"]
                 fixture.rpc("send", pane=temporary, text="q")
                 wait_for(lambda: len(fixture.rpc("list")["tabs"]) == 1)
-                assert fixture.rpc("_state")["revision"] == before["revision"] + 1
+                assert fixture.rpc("state")["revision"] == before["revision"] + 1
                 assert fixture.rpc("scrollback")["limits"] == old_limits
                 assert not select.select([settings], [], [], 0)[0]
                 fcntl.flock(lock, fcntl.LOCK_UN)
@@ -139,7 +139,7 @@ with AppFixture(prefix="gmux-mutations-", shell_script=shell) as fixture, \
                 assert result["limits"]["max_lines"] == 20
 
     with scenario("exits during Stop retain restart topology and do not manufacture revisions"):
-        before = fixture.rpc("_state")
+        before = fixture.rpc("state")
         with (fixture.config / ".execution.json.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             with pending(fixture, "stop") as stop:
@@ -151,8 +151,8 @@ with AppFixture(prefix="gmux-mutations-", shell_script=shell) as fixture, \
                 while client.heartbeats == 0:
                     client.read_record()
                 os.kill(int((fixture.path / f"{pane}.pid").read_text()), signal.SIGTERM)
-                wait_for(lambda: fixture.rpc("_metadata", pane=pane)["meta"]["exited"])
-                during = fixture.rpc("_state")
+                wait_for(lambda: fixture.rpc("metadata", pane=pane)["meta"]["exited"])
+                during = fixture.rpc("state")
                 assert during["revision"] == before["revision"]
                 assert during["execution"] == before["execution"]
                 rejected = fixture.rpc("rename", tab=tab, name="Too late", check=False)

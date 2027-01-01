@@ -195,12 +195,16 @@ formatting with a supplied home directory lives in the portable `paths` module.
 `branch/service.rs` shares requested Git metadata across clients, and
 `branch/watches.rs` tracks repository changes on the owning machine.
 
-`crates/protocol/src/control.rs` defines execution requests and replies, including
-tab commands and pane requests shared with GTK. GTK adds workspace and window
-operations. `crates/client/src/ipc.rs` handles execution endpoints and request
+`crates/protocol/src/control.rs` defines each daemon operation once, in
+`ExecutionRequest`. Its pane type tracks how far a target is resolved: `Option<u64>` on
+the wire, `u64` once the daemon has resolved it, and `PaneRef` in GTK until a daemon is
+selected. `Request` adds the choice between a short result and an execution snapshot.
+In GTK, `client/control.rs` adds workspace commands, window requests, and the extra
+fields of `new`. `crates/client/src/ipc.rs` handles execution endpoints and request
 workers. Sync and async execution APIs return `ExecutionReply`; workers and GTK
 carry these values through consumption. Layout replies reuse `CommandReply`,
-including execution revisions and persistence warnings. Socket readers decode the
+including execution revisions and persistence warnings, when a request asks for a
+snapshot, and `CommandOutcome` otherwise. Socket readers decode the
 concrete reply selected by the request and reject error envelopes before returning
 payloads. CLI and RPC handlers serialize replies at their JSON boundaries. Status
 instrumentation and client configuration payloads retain their dynamic JSON contract.

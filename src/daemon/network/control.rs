@@ -255,9 +255,11 @@ impl Control {
         }
         if let Some(end) = self.input.iter().position(|b| *b == b'\n') {
             anyhow::ensure!(end < MAX_REQUEST, "Remote request is too large");
-            // Decode to the public execution type here. Remote clients cannot
-            // submit internal, desktop, or listener-management requests.
-            let request = serde_json::from_slice::<ExecutionRequest>(&self.input[..end]);
+            // Remote clients cannot submit desktop or listener-management requests.
+            let request = gmux_protocol::json::parse(&self.input[..end])
+                .map_err(anyhow::Error::from)
+                .and_then(Request::decode)
+                .and_then(|request| request.require_pane().map(|()| request));
             self.input.drain(..=end);
             // Keep read-ahead in order without retaining a large request's
             // allocation for the rest of an otherwise idle connection.
@@ -266,7 +268,7 @@ impl Control {
             }
             match request {
                 Ok(request) => {
-                    let waiting = matches!(request, ExecutionRequest::Wait { .. });
+                    let waiting = matches!(request.operation, ExecutionRequest::Wait { .. });
                     let Some(slot) = dispatch.admission.acquire() else {
                         self.reply(json!({"error":"Control admission limit reached"}))?;
                         return Ok(());
@@ -357,9 +359,7 @@ mod tests {
             panic!("Expected control request")
         };
         assert!(
-            matches!(request.body, gmux_protocol::control::Request::Internal(gmux_protocol::control::InternalRequest::Execution {
-            request: ExecutionRequest::Send { ref text, .. }
-        }) if text.len() == 512 * 1024)
+            matches!(request.body.operation, ExecutionRequest::Send { ref text, .. } if text.len() == 512 * 1024)
         );
         assert_eq!(control.input, b"{\"method\":\"state\"}\n");
         assert!(control.input.capacity() <= READ_CHUNK);
@@ -375,14 +375,7 @@ mod tests {
         let Incoming::Control(request) = incoming.try_recv().unwrap() else {
             panic!("Expected pipelined control")
         };
-        assert!(matches!(
-            request.body,
-            gmux_protocol::control::Request::Internal(
-                gmux_protocol::control::InternalRequest::Execution {
-                    request: ExecutionRequest::State {}
-                }
-            )
-        ));
+        assert!(matches!(request.body.operation, ExecutionRequest::State {}));
         assert!(control.input.is_empty());
         assert!(control.input.capacity() <= READ_CHUNK);
     }

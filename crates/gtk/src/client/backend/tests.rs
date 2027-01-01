@@ -1,7 +1,7 @@
 use super::*;
 use crate::client::model::TabRef;
 use crate::client::{control::Command, request::Target};
-use control::{InternalRequest as Internal, PublicRequest as Public, Request as Execution};
+use control::ExecutionRequest;
 use gmux_platform::unix::ipc::CommittedCreation;
 use gmux_protocol::{control, model::MachineKind};
 use serde_json::json;
@@ -114,33 +114,36 @@ impl Drop for Fixture {
         let _ = std::fs::remove_dir_all(&self.path);
     }
 }
-fn execution(daemon: DaemonId, request: Execution) -> RoutedRequest {
+/// Route an operation as a window does, which shows layout changes from their replies.
+fn execution(daemon: DaemonId, operation: ExecutionRequest) -> RoutedRequest {
     RoutedRequest::Execution {
         target: Target::Local(daemon),
-        request,
+        request: control::Request {
+            snapshot: operation.changes_layout(),
+            operation,
+        },
         workspace: None,
     }
 }
-fn create_in(daemon: DaemonId, workspace: u64) -> RoutedRequest {
-    RoutedRequest::Execution {
-        target: Target::Local(daemon),
-        request: Execution::Internal(Internal::Command {
-            command: control::Command::New {
-                command: Vec::new(),
-                directory: None,
-                name: None,
-            },
-        }),
-        workspace: Some(workspace),
+fn create_in(daemon: DaemonId, id: u64) -> RoutedRequest {
+    let mut request = execution(
+        daemon,
+        ExecutionRequest::New {
+            command: Vec::new(),
+            directory: None,
+            name: None,
+        },
+    );
+    if let RoutedRequest::Execution { workspace, .. } = &mut request {
+        *workspace = Some(id);
     }
+    request
 }
-fn rename(name: &str) -> Execution {
-    Execution::Internal(Internal::Command {
-        command: control::Command::Tab(control::TabCommand::Rename {
-            tab: 1,
-            name: name.into(),
-        }),
-    })
+fn rename(name: &str) -> ExecutionRequest {
+    ExecutionRequest::Rename {
+        tab: 1,
+        name: name.into(),
+    }
 }
 fn workspace(name: &str) -> RoutedRequest {
     RoutedRequest::Organization(Command::WorkspaceAdd {
@@ -169,10 +172,7 @@ fn workers_decode_snapshots_by_request_and_preserve_ordinary_response_fields() {
     let f = Fixture::new();
     let backend = f.backend();
     backend
-        .request(
-            execution(f.local, Execution::Public(Public::Status {})),
-            None,
-        )
+        .request(execution(f.local, ExecutionRequest::Status {}), None)
         .unwrap();
     f.incoming()
         .reply
@@ -184,10 +184,7 @@ fn workers_decode_snapshots_by_request_and_preserve_ordinary_response_fields() {
     );
 
     backend
-        .request(
-            execution(f.local, Execution::Internal(Internal::State {})),
-            None,
-        )
+        .request(execution(f.local, ExecutionRequest::State {}), None)
         .unwrap();
     f.incoming().reply.send(json!({"execution":{}})).unwrap();
     assert!(
@@ -196,10 +193,7 @@ fn workers_decode_snapshots_by_request_and_preserve_ordinary_response_fields() {
     );
 
     backend
-        .request(
-            execution(f.local, Execution::Internal(Internal::State {})),
-            None,
-        )
+        .request(execution(f.local, ExecutionRequest::State {}), None)
         .unwrap();
     f.answer(f.incoming(), f.local);
     let replies = collect(&backend, 1);
@@ -211,7 +205,9 @@ fn workers_decode_snapshots_by_request_and_preserve_ordinary_response_fields() {
         .request(
             execution(
                 f.local,
-                Execution::Internal(Internal::Busy { panes: vec![7] }),
+                ExecutionRequest::Busy {
+                    panes: vec![Some(7)],
+                },
             ),
             None,
         )
@@ -225,7 +221,9 @@ fn workers_decode_snapshots_by_request_and_preserve_ordinary_response_fields() {
         .request(
             execution(
                 f.local,
-                Execution::Internal(Internal::Busy { panes: vec![7] }),
+                ExecutionRequest::Busy {
+                    panes: vec![Some(7)],
+                },
             ),
             None,
         )
@@ -336,22 +334,19 @@ fn stalled_remote_does_not_block_other_connections_or_organization_and_preserves
     let b = gmux_platform::unix::identity::daemon_id().unwrap();
     let first = backend.request(execution(a, rename("a")), None).unwrap();
     let held = f.incoming();
-    assert_eq!(held.body["command"]["name"], "a");
+    assert_eq!(held.body["name"], "a");
     let second = backend
         .request(execution(a, rename("renamed-a")), None)
         .unwrap();
     let local = backend
-        .request(
-            execution(f.local, Execution::Internal(Internal::State {})),
-            None,
-        )
+        .request(execution(f.local, ExecutionRequest::State {}), None)
         .unwrap();
     let local_request = f.incoming();
-    assert_eq!(local_request.body["method"], "_state");
+    assert_eq!(local_request.body["method"], "state");
     f.answer(local_request, f.local);
     let other = backend.request(execution(b, rename("b")), None).unwrap();
     let other_request = f.incoming();
-    assert_eq!(other_request.body["command"]["name"], "b");
+    assert_eq!(other_request.body["name"], "b");
     f.answer(other_request, b);
     let workspace = backend.request(workspace("Project"), None).unwrap();
     backend
@@ -378,7 +373,7 @@ fn stalled_remote_does_not_block_other_connections_or_organization_and_preserves
     }
     f.answer(held, a);
     let next = f.incoming();
-    assert_eq!(next.body["command"]["name"], "renamed-a");
+    assert_eq!(next.body["name"], "renamed-a");
     f.answer(next, a);
     let replies = collect(&backend, 2);
     assert_eq!(
@@ -454,10 +449,7 @@ fn removing_a_connection_cancels_its_requests_and_shutdown_flushes_the_latest_sa
     backend.shutdown();
     assert!(
         backend
-            .request(
-                execution(f.local, Execution::Internal(Internal::State {})),
-                None
-            )
+            .request(execution(f.local, ExecutionRequest::State {}), None)
             .is_err()
     );
     drop(backend);
@@ -632,25 +624,20 @@ fn closing_a_window_still_assigns_the_tab_it_was_creating() {
 #[test]
 fn closing_a_window_does_not_cancel_a_sent_tab_or_split_without_a_workspace() {
     for command in [
-        control::Command::New {
+        ExecutionRequest::New {
             command: Vec::new(),
             directory: None,
             name: None,
         },
-        control::Command::Tab(control::TabCommand::Split {
+        ExecutionRequest::Split {
             command: Vec::new(),
             pane: Some(2),
             down: false,
-        }),
+        },
     ] {
         let f = Fixture::new();
         let backend = f.backend();
-        backend
-            .request(
-                execution(f.local, Execution::Internal(Internal::Command { command })),
-                None,
-            )
-            .unwrap();
+        backend.request(execution(f.local, command), None).unwrap();
         let request = f.incoming();
         backend.shutdown();
         // Give an incorrectly canceled worker time to drop its connection.
@@ -665,14 +652,10 @@ fn closing_a_window_does_not_cancel_a_sent_tab_or_split_without_a_workspace() {
 #[test]
 fn canceling_forwarded_requests_reports_whether_they_may_have_run() {
     use gmux_platform::unix::ipc::{RequestTimeout, TimeoutOutcome};
-    let new = || {
-        Execution::Internal(Internal::Command {
-            command: control::Command::New {
-                command: Vec::new(),
-                directory: None,
-                name: None,
-            },
-        })
+    let new = || ExecutionRequest::New {
+        command: Vec::new(),
+        directory: None,
+        name: None,
     };
     for (request, created, expected) in [
         (new(), true, TimeoutOutcome::Started),

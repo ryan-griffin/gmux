@@ -138,13 +138,13 @@ impl Reply {
 }
 impl ControlRequest {
     pub(super) fn remote(
-        request: ExecutionRequest,
+        body: Request,
         reply: Reply,
         cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
         receipt: Option<RemoteReceipt>,
     ) -> Self {
         Self {
-            body: Request::Internal(InternalRequest::Execution { request }),
+            body,
             reply,
             cancellation: Cancellation::Remote { cancelled, receipt },
         }
@@ -156,18 +156,17 @@ impl ControlRequest {
 enum ControlValue {
     Execution(ExecutionReply),
     Command(CommandResult),
-    Hello(Value),
 }
 struct ControlReply {
     sender: Reply,
     result: anyhow::Result<ControlValue>,
-    output_only: bool,
+    snapshot: bool,
 }
 enum ControlStep {
     Done(Mutation<ControlValue>),
     Cancelled,
     NeedIds {
-        request: ExecutionRequest,
+        request: ExecutionRequest<u64>,
         count: u64,
     },
     Launching {
@@ -187,9 +186,9 @@ pub(super) enum StartOutcome {
     WaitingForIds(WaitingControl),
 }
 pub(super) struct WaitingControl {
-    request: ExecutionRequest,
+    request: ExecutionRequest<u64>,
     reply: Reply,
-    output_only: bool,
+    snapshot: bool,
     cancellation: Cancellation,
     count: u64,
 }
@@ -204,7 +203,7 @@ impl WaitingControl {
         ControlReply {
             sender: self.reply,
             result: Err(anyhow::anyhow!(message)),
-            output_only: self.output_only,
+            snapshot: self.snapshot,
         }
         .send(daemon);
     }
@@ -212,7 +211,7 @@ impl WaitingControl {
         PendingControl::start_execution(
             self.request,
             self.reply,
-            self.output_only,
+            self.snapshot,
             self.cancellation,
             daemon,
             worker,
@@ -224,7 +223,7 @@ pub(super) struct LaunchingControl {
     session: Box<LaunchingSession>,
     creation: Creation,
     reply: Reply,
-    output_only: bool,
+    snapshot: bool,
     cancellation: Cancellation,
 }
 impl LaunchingControl {
@@ -232,7 +231,7 @@ impl LaunchingControl {
         ControlReply {
             sender: self.reply,
             result: Err(anyhow::anyhow!(message)),
-            output_only: self.output_only,
+            snapshot: self.snapshot,
         }
         .send(daemon);
     }
@@ -247,7 +246,7 @@ impl LaunchingControl {
         };
         let result =
             result.and_then(|session| daemon.create(self.creation, session, &self.cancellation));
-        PendingControl::apply(result, self.reply, self.output_only, daemon, worker)
+        PendingControl::apply(result, self.reply, self.snapshot, daemon, worker)
     }
 }
 pub(super) struct PendingControl {
@@ -263,47 +262,28 @@ impl PendingControl {
         if request.cancelled() {
             return StartOutcome::Complete;
         }
-        if daemon.quitting && request.body.mutates_state() {
+        if daemon.quitting && request.body.operation.mutates_state() {
             request
                 .reply
                 .send(json!({"error":"Daemon is shutting down"}));
             return StartOutcome::Complete;
         }
-        let prepared = (|| {
-            if matches!(request.body, Request::Internal(InternalRequest::Hello {})) {
-                return Ok(None);
-            }
-            // A wait can follow the end of the program that closed its pane.
-            let finished = match &request.body {
-                Request::Execution(wait)
-                | Request::Internal(InternalRequest::Execution { request: wait }) => {
-                    matches!(wait, ExecutionRequest::Wait { pane, text: None }
-                        if daemon.waits.finished_program(*pane).is_some())
-                }
-                _ => false,
-            };
-            request
-                .body
-                .into_execution(|pane| match pane {
-                    Some(pane) if finished => Ok(pane),
-                    pane => daemon.resolve_pane(pane),
-                })
-                .map(Some)
-        })();
-        match prepared {
-            Ok(None) => {
-                ControlReply {
-                    sender: request.reply,
-                    result: Ok(ControlValue::Hello(daemon.hello())),
-                    output_only: false,
-                }
-                .send(daemon);
-                StartOutcome::Complete
-            }
-            Ok(Some((exec, output_only))) => Self::start_execution(
-                exec,
+        let Request {
+            operation,
+            snapshot,
+        } = request.body;
+        // A wait can follow the end of the program that closed its pane.
+        let finished = matches!(&operation, ExecutionRequest::Wait { pane: Some(pane), text: None }
+            if daemon.waits.finished_program(*pane).is_some());
+        let resolved = operation.resolve(|pane| match pane {
+            Some(pane) if finished => Ok(pane),
+            pane => daemon.resolve_pane(pane),
+        });
+        match resolved {
+            Ok(execution) => Self::start_execution(
+                execution,
                 request.reply,
-                output_only,
+                snapshot,
                 request.cancellation,
                 daemon,
                 worker,
@@ -312,7 +292,7 @@ impl PendingControl {
                 ControlReply {
                     sender: request.reply,
                     result: Err(error),
-                    output_only: false,
+                    snapshot,
                 }
                 .send(daemon);
                 StartOutcome::Complete
@@ -321,9 +301,9 @@ impl PendingControl {
     }
 
     fn start_execution(
-        request: ExecutionRequest,
+        request: ExecutionRequest<u64>,
         sender: Reply,
-        output_only: bool,
+        snapshot: bool,
         cancellation: Cancellation,
         daemon: &mut Daemon,
         worker: &Worker,
@@ -340,7 +320,7 @@ impl PendingControl {
                 return StartOutcome::WaitingForIds(WaitingControl {
                     request,
                     reply: sender,
-                    output_only,
+                    snapshot,
                     cancellation,
                     count,
                 });
@@ -350,20 +330,20 @@ impl PendingControl {
                     session,
                     creation,
                     reply: sender,
-                    output_only,
+                    snapshot,
                     cancellation,
                 });
             }
             Ok(ControlStep::Done(mutation)) => Ok(mutation),
             Err(error) => Err(error),
         };
-        Self::apply(result, sender, output_only, daemon, worker)
+        Self::apply(result, sender, snapshot, daemon, worker)
     }
 
     fn apply(
         result: anyhow::Result<Mutation<ControlValue>>,
         sender: Reply,
-        output_only: bool,
+        snapshot: bool,
         daemon: &mut Daemon,
         worker: &Worker,
     ) -> StartOutcome {
@@ -374,7 +354,7 @@ impl PendingControl {
         let reply = ControlReply {
             sender,
             result,
-            output_only,
+            snapshot,
         };
         let progress = effects.start(daemon, worker, SaveMode::Explicit);
         match Self::progress(daemon, reply, progress) {
@@ -436,19 +416,16 @@ impl ControlReply {
             .result
             .and_then(|value| {
                 Ok(match value {
-                    ControlValue::Command(result) if self.output_only => {
-                        serde_json::to_value(CommandOutcome {
-                            daemon: daemon.id,
-                            result,
-                        })?
-                    }
-                    ControlValue::Command(result) => {
+                    ControlValue::Command(result) if self.snapshot => {
                         let mut reply = daemon.execution_reply();
                         reply.result = result;
                         serde_json::to_value(reply)?
                     }
+                    ControlValue::Command(result) => serde_json::to_value(CommandOutcome {
+                        daemon: daemon.id,
+                        result,
+                    })?,
                     ControlValue::Execution(reply) => serde_json::to_value(reply)?,
-                    ControlValue::Hello(value) => value,
                 })
             })
             .unwrap_or_else(|error| json!({"error":error.to_string()}));
@@ -608,15 +585,11 @@ impl Daemon {
     }
     fn control(
         &mut self,
-        request: ExecutionRequest,
+        request: ExecutionRequest<u64>,
         cancellation: &Cancellation,
     ) -> anyhow::Result<ControlStep> {
         // Creation stays pending until the allocator has a durable range.
-        if !matches!(
-            request,
-            ExecutionRequest::New { .. } | ExecutionRequest::Split { .. }
-        ) && !cancellation.begin()
-        {
+        if !request.is_creation() && !cancellation.begin() {
             return Ok(ControlStep::Cancelled);
         }
         let value: anyhow::Result<ControlValue> = match request {
@@ -744,6 +717,9 @@ impl Daemon {
                     },
                 )))
             }
+            ExecutionRequest::Hello {} => Ok(ControlValue::Execution(ExecutionReply::Status(
+                self.hello(),
+            ))),
             ExecutionRequest::Status {} => {
                 Ok(ControlValue::Execution(ExecutionReply::Status(json!({
                     "version": transport::VERSION,
@@ -1029,15 +1005,14 @@ mod tests {
         let mut worker = Worker::with_save(gmux_platform::unix::ipc::Wake::new().unwrap(), |_| {
             anyhow::bail!("disk failure")
         });
-        let (rename, reply) = request(
-            json!({"method":"_command", "command":{"method":"rename", "tab":1, "name":"After"}}),
-        );
+        let (rename, reply) =
+            request(json!({"method":"rename", "tab":1, "name":"After", "snapshot":true}));
         let pending = start_control(rename, &mut daemon, &worker).unwrap();
         assert_eq!(daemon.revision, 1);
         assert!(reply.try_recv().is_err());
         // A read observes the published live revision, even before the owner
         // consumes the disk result. Reply delivery itself has no effects.
-        let (state, read) = request(json!({"method":"_state"}));
+        let (state, read) = request(json!({"method":"state"}));
         assert!(start_control(state, &mut daemon, &worker).is_none());
         let state = read.recv().unwrap();
         assert_eq!(state["revision"], 1);
@@ -1215,7 +1190,8 @@ mod tests {
                 directory: Some(directory),
                 name: None,
                 command: Vec::new(),
-            },
+            }
+            .into(),
             Reply::remote(reply, gmux_platform::unix::ipc::Wake::new().unwrap()),
             flag.clone(),
             None,

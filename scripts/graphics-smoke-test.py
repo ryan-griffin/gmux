@@ -841,7 +841,7 @@ def check_interaction(fixture, address, stack):
                 f"\x1b[{row};1H" + "x" * 80 for row in range(2, 25)
             )
             text.write(redraw + "\x1b]2;REDRAW_DURING_IMAGE\x07")
-            wait_for(lambda: fixture.rpc("_metadata", pane=text.pane)["meta"]["title"]
+            wait_for(lambda: fixture.rpc("metadata", pane=text.pane)["meta"]["title"]
                      == "REDRAW_DURING_IMAGE")
             started = time.monotonic()
             (fixture.path / "graphics-client-transfer").touch()
@@ -890,7 +890,7 @@ def check_cancellation(fixture, address, stack):
             while viewer.images_received == 0:
                 viewer.read_record()
             signal.touch()
-            wait_for(lambda: "error" in fixture.rpc("_metadata", pane=closing, check=False))
+            wait_for(lambda: "error" in fixture.rpc("metadata", pane=closing, check=False))
             viewer.send("ping")
 
             def final_alert(header):

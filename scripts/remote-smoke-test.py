@@ -184,7 +184,7 @@ with (artifacts / "remote-smoke.log").open("w") as log, \
         wait_for(lambda: local.rpc("status")["pid"] == process.pid)
         command(local, "connection", "add", address, "--name", "server", "--auth", "token", "--token-file", token_file)
         tab = local.rpc("new", name="Local")
-        before = local.rpc("_state")["execution"]
+        before = local.rpc("state")["execution"]
         for request in (dict(method="send", pane=tab["pane"], text="echo DO_NOT_SEND", enter=True),
                         dict(method="split", pane=tab["pane"]), dict(method="new"), dict(method="stop"),
                         dict(method="status"), dict(method="local-daemon-stop"), dict(method="remote-access-get")):
@@ -193,11 +193,11 @@ with (artifacts / "remote-smoke.log").open("w") as log, \
                 configuration = request["method"] in ("local-daemon-stop", "remote-access-get")
                 assert ("omit connection" if configuration else "--connection") in error, error
             assert "window field" in command(local, "rpc", json.dumps(dict(request, window=1)), check=False)
-        nested = dict(method="_execution", request=dict(method="stop", connection="server"))
+        nested = dict(method="_connection-call", connection="server", request=dict(method="stop", connection="server"))
         assert "--connection" in command(local, "rpc", json.dumps(nested), check=False)
         # The daemon also protects clients that write to its socket.
         assert "connection field" in local.rpc("stop", connection="server", check=False)["error"]
-        assert process.poll() is None and local.rpc("_state")["execution"] == before
+        assert process.poll() is None and local.rpc("state")["execution"] == before
         assert "DO_NOT_SEND" not in local.rpc("read", pane=tab["pane"])["text"]
         assert command(local, "--connection", "server", "rpc", '{"method":"status"}')["daemon"] == identity
         for method in ("connection-edit", "connection-remove"):

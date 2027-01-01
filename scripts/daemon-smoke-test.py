@@ -135,7 +135,7 @@ with AppFixture(prefix="gmux-execution-", env={"GTK_A11Y": "none"}) as fixture:
                     shell["GMUX_DAEMON"] = owner
                 return subprocess.run([str(cargo_binary("gmux")), *args], env=shell, capture_output=True, text=True, timeout=10)
             def execution():
-                return rpc("_state", client=False)["execution"]
+                return rpc("state", client=False)["execution"]
             before = execution()
             for owner, reason in (("0" * 32, "another daemon"), (None, "GMUX_DAEMON is missing")):
                 for attempt in (("split",), ("send", "WRONG"), ("key", "x"), ("read",), ("links",), ("notify", "Wrong"), ("close",),

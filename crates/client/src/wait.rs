@@ -28,7 +28,10 @@ pub async fn wait(
 ) -> WaitReply {
     // Missing while the request is on its way, until the daemon reports the text sent.
     let sent = Cell::new(text.is_some().then_some(false));
-    let request = ExecutionRequest::Wait { pane, text };
+    let request = ExecutionRequest::Wait {
+        pane: Some(pane),
+        text,
+    };
     let reply = async { exchange(&endpoint.await?, pane, &request, daemon, &sent).await };
     let result = match timeout {
         Some(limit) => tokio::time::timeout(limit, reply).await,

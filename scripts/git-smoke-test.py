@@ -202,7 +202,7 @@ with (artifacts / "git-smoke.log").open("w") as log, AppFixture() as owner, AppF
             wait_for(lambda: owner.rpc("status")["git_subscribers"] == 0)
             wait_for(lambda: stats(owner)["workers"] == 0 and stats(owner)["watches"] == 0)
             assert len(owner.rpc("list")["tabs"]) == 3
-            assert "git" not in owner.rpc("_state")["execution"]
+            assert "git" not in owner.rpc("state")["execution"]
             local.send("paste", text="printf 'AFTER_GIT_DETACH\n'", enter=True)
             local.output("AFTER_GIT_DETACH")
     finally:

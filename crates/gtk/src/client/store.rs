@@ -12,7 +12,6 @@ use gmux_platform::unix::{
 };
 use gmux_protocol::control as execution;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
@@ -313,7 +312,7 @@ impl Store {
                 target,
                 request,
                 workspace,
-            } if request.is_creation() => {
+            } if request.operation.is_creation() => {
                 self.create(
                     target.daemon(),
                     target.into_endpoint(endpoint),
@@ -326,22 +325,11 @@ impl Store {
             }
             RoutedRequest::Execution {
                 target, request, ..
-            } => {
-                let endpoint = target.into_endpoint(endpoint);
-                if matches!(
-                    request,
-                    execution::Request::Internal(execution::InternalRequest::Hello {})
-                ) {
-                    return endpoint
-                        .call_async(json!({"method":"_hello"}), context)
-                        .await
-                        .map(BackendReply::Value);
-                }
-                endpoint
-                    .request_async(request, context)
-                    .await
-                    .map(BackendReply::Execution)
-            }
+            } => target
+                .into_endpoint(endpoint)
+                .execute_async(&request, context)
+                .await
+                .map(BackendReply::Execution),
             RoutedRequest::Configuration(request) => {
                 match gmux_client::connections::request_async(request, context.clone()).await? {
                     gmux_client::connections::Reply::Execution(reply) => {
@@ -390,7 +378,7 @@ impl Store {
                     warning
                 })
         };
-        let (reply, assigned) = endpoint.create_async(request, context, assign).await?;
+        let (reply, assigned) = endpoint.create_async(&request, context, assign).await?;
         let Err(warning) = assigned else {
             return reply.map(BackendReply::Execution);
         };

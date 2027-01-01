@@ -392,7 +392,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         local.rpc("action", name="find")
         # Confirming a close in its alert returns to the terminal too.
         local.rpc("send", pane=split, text="exec sleep 1000", enter=True)
-        wait_for(lambda: local.rpc("_busy", client=False, panes=[split])["busy"])
+        wait_for(lambda: local.rpc("busy", client=False, panes=[split])["busy"])
         local.rpc("action", name="search-tabs")
         wait_for(lambda: local.rpc("list")["sidebar_visible"])
         local.rpc("action", name="close")
@@ -943,8 +943,8 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         assert created["machine_kind"] == kinds[secured]
         widget(kind_labels[kinds[secured]], "image")
         assert local.rpc("list")["filter"] == {"workspace": workspace}
-        assert len(local.rpc("_state", client=False)["execution"]["tabs"]) == 1, "Remote creation spawned a local terminal"
-        host_tab = secured.rpc("_state")["execution"]["tabs"][0]
+        assert len(local.rpc("state", client=False)["execution"]["tabs"]) == 1, "Remote creation spawned a local terminal"
+        host_tab = secured.rpc("state")["execution"]["tabs"][0]
         assert "workspace" not in host_tab, "The remote inherited a receiver-only workspace"
         assert secured.rpc("list")["tabs"][0]["panes"][0]["directory"] == str(Path(secured.env["HOME"]))
 
@@ -1126,7 +1126,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         assert created["machine_kind"] == kinds[local]
         widget(kind_labels[kinds[local]], "image")
         screenshot("machine-icons-tabs.png")
-        assert len(local.rpc("_state", client=False)["execution"]["tabs"]) == 2
+        assert len(local.rpc("state", client=False)["execution"]["tabs"]) == 2
         assert len(secured.rpc("list")["tabs"]) == 2
 
     with scenario("the connection menu uses the local name and keeps the selected workspace"):
@@ -1144,11 +1144,11 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         assert created["workspace"] == workspace
         assert created["panes"][0]["directory"] == str(local.path)
         assert local.rpc("list")["filter"] == {"workspace": workspace}
-        assert len(local.rpc("_state", client=False)["execution"]["tabs"]) == 3
+        assert len(local.rpc("state", client=False)["execution"]["tabs"]) == 3
         assert len(secured.rpc("list")["tabs"]) == 2
         local.rpc("close", pane=created["active_pane"])
         local.rpc("connection-edit", connection="local", name=None)
-        wait_for(lambda: len(local.rpc("_state", client=False)["execution"]["tabs"]) == 2)
+        wait_for(lambda: len(local.rpc("state", client=False)["execution"]["tabs"]) == 2)
 
     with scenario("the local connection choice uses home in All Tabs regardless of the selected remote tab"):
         local.rpc("filter", value="all")
@@ -1164,7 +1164,7 @@ with (artifacts / "remotes-ui-smoke.log").open("w") as log, \
         assert local.rpc("list")["filter"] == "all"
         assert len(server.rpc("list")["tabs"]) == server_tabs
         local.rpc("close", pane=created["active_pane"])
-        wait_for(lambda: len(local.rpc("_state", client=False)["execution"]["tabs"]) == 2)
+        wait_for(lambda: len(local.rpc("state", client=False)["execution"]["tabs"]) == 2)
 
     with scenario("the filter menu only offers workspaces"):
         click("Tab Filter", "toggle button")

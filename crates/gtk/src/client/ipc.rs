@@ -1,34 +1,8 @@
 //! Route client actions to the client-owned socket, independently of the daemon.
-use super::control::Request;
+use super::control::{Command, Request};
 use anyhow::Context as _;
 use gmux_client::ipc;
 use serde_json::Value;
-
-fn client_request(body: &Value) -> anyhow::Result<Option<Request>> {
-    // The daemon serves these, so its error is the useful one.
-    let daemon_serves = matches!(
-        body["method"].as_str(),
-        Some("stop" | "scrollback" | "state" | "busy" | "copy" | "wait" | "_copy")
-    );
-    match Request::decode(body.clone()) {
-        Ok(request) => Ok(Some(request)),
-        Err(error) => {
-            // Destination selectors belong to this client, not to the strict daemon
-            // request. Validate execution fields without them; `call` checks them.
-            let mut execution = body.clone();
-            if let Some(fields) = execution.as_object_mut() {
-                fields.remove("connection");
-                fields.remove("window");
-                fields.remove("daemon");
-            }
-            match gmux_protocol::control::Request::decode(execution) {
-                Ok(_) => Ok(None),
-                Err(daemon_error) if daemon_serves => Err(daemon_error),
-                Err(_) => Err(error),
-            }
-        }
-    }
-}
 
 pub fn call(body: impl serde::Serialize) -> anyhow::Result<Value> {
     let mut body = serde_json::to_value(body)?;
@@ -38,13 +12,13 @@ pub fn call(body: impl serde::Serialize) -> anyhow::Result<Value> {
     if gmux_client::connections::handles(&method) {
         return gmux_client::connections::call(body);
     }
-    let decoded = client_request(&body)?;
-    let client = decoded.as_ref().is_some_and(Request::uses_ui);
+    let request = Request::decode(body.clone())?;
+    let client = request.uses_ui();
     let path = gmux_platform::unix::ipc::companion_path(".ui");
     if client && let Some(reply) = gmux_platform::unix::ipc::call_if_running(&path, &body, None)? {
         return Ok(reply);
     }
-    if let Some(message) = decoded.as_ref().and_then(Request::ui_requirement) {
+    if let Some(message) = request.ui_requirement() {
         anyhow::bail!(message);
     }
     let mut endpoint = ipc::Endpoint::local();
@@ -67,10 +41,7 @@ pub fn call(body: impl serde::Serialize) -> anyhow::Result<Value> {
             "This request goes directly to a daemon; omit window"
         }
     );
-    if method == "new" {
-        let Some(Request::Layout(mut command)) = decoded else {
-            anyhow::bail!("Invalid new tab request");
-        };
+    if let Request::Command(mut command @ Command::New { .. }) = request {
         command.resolve_directory(endpoint.is_local())?;
         body = serde_json::to_value(
             command
@@ -132,45 +103,5 @@ pub fn inspect_local(body: Value) -> anyhow::Result<Value> {
         Err(error) if error.is::<RequestTimeout>() => Err(error),
         // The daemon also has panes that the window does not. Its reply is final.
         Ok(None) | Err(_) => ipc::Endpoint::local().call(body),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn malformed_client_requests_fail_before_daemon_fallback() {
-        for body in [
-            json!({"method":"send", "text":false}),
-            json!({"method":"split", "pane":"invalid"}),
-            json!({"method":"resize", "width":false, "height":600}),
-        ] {
-            assert!(client_request(&body).is_err());
-        }
-        assert!(client_request(&json!({"method":"stop"})).unwrap().is_none());
-        for (body, field) in [
-            (json!({"method":"stop", "if_idle":true}), "if_idle"),
-            (json!({"method":"scrollback", "max_byts":1}), "max_byts"),
-        ] {
-            let error = client_request(&body).err().unwrap().to_string();
-            assert!(error.contains(field), "{error}");
-        }
-        assert!(
-            client_request(&json!({"method":"scrollback", "connection":"server", "max_bytes":0}))
-                .unwrap()
-                .is_none()
-        );
-        assert!(client_request(&json!({"method":"scrollback", "connection":"server", "max_bytes":0, "max_lines":null})).is_err());
-        assert!(
-            client_request(&json!({"method":"scrollback", "connection":"server", "unknown":true}))
-                .is_err()
-        );
-        assert!(
-            client_request(&json!({"method":"read"}))
-                .unwrap()
-                .is_some_and(|request| request.uses_ui())
-        );
     }
 }

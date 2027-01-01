@@ -49,7 +49,7 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
             return peer
 
         def status():
-            return fixture.rpc("_metadata", pane=p.pane)["meta"]["program_status"]
+            return fixture.rpc("metadata", pane=p.pane)["meta"]["program_status"]
 
         try:
             with scenario("primary paste decisions are single-use and bound to pane, text and mode"):
@@ -88,7 +88,7 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
                 wait_for(status)
                 paste(4, "changed mode\r")
                 p.write("\x1b[?2004h\x1b]2;BRACKETED\x07")
-                wait_for(lambda: fixture.rpc("_metadata", pane=p.pane)["meta"]["title"] == "BRACKETED")
+                wait_for(lambda: fixture.rpc("metadata", pane=p.pane)["meta"]["title"] == "BRACKETED")
                 decide(4)
                 peer.barrier(4)
                 assert status()
@@ -106,7 +106,7 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
                 peer.send("subscribe", panes=[a.pane, b.pane]); peer.barrier(1)
                 for serial, rich in enumerate((False, True), 1):
                     b.write(("\x1b[?5522h" if rich else "\x1b[?5522l") + f"\x1b]2;MODE_{serial}\x07")
-                    wait_for(lambda: fixture.rpc("_metadata", pane=b.pane)["meta"]["title"] == f"MODE_{serial}")
+                    wait_for(lambda: fixture.rpc("metadata", pane=b.pane)["meta"]["title"] == f"MODE_{serial}")
                     peer.pane = a.pane
                     before = len(a.bytes())
                     a.write("\x1b]52;c;?\x07\x1b[5n")
@@ -135,18 +135,18 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
                 p.write("\x1b]52;p;?\x1b\\\x1b[5n\x1b]2;RESUMED\x07")
                 req = request(peer)
                 assert req["destination"] == "primary" and not req["granted"]
-                before = fixture.rpc("_metadata", pane=p.pane)["meta"]["title"]
+                before = fixture.rpc("metadata", pane=p.pane)["meta"]["title"]
                 assert before != "RESUMED"
                 started = time.monotonic()
                 other.write("\x1b]2;OTHER_ACTIVE\x07\x1b[5n")
-                wait_for(lambda: fixture.rpc("_metadata", pane=other.pane)["meta"]["title"] == "OTHER_ACTIVE")
+                wait_for(lambda: fixture.rpc("metadata", pane=other.pane)["meta"]["title"] == "OTHER_ACTIVE")
                 wait_for(lambda: b"\x1b[0n" in other.bytes())
                 measurements[f"{'remote' if remote else 'local'}_other_pane_ms"] = (time.monotonic() - started) * 1000
                 assert not p.bytes()
                 reply(peer, req, [("text/plain", "hello 界🙂".encode())])
                 expected = b"\x1b]52;p;" + base64.b64encode("hello 界🙂".encode()) + b"\x1b\\\x1b[0n"
                 wait_for(lambda: p.bytes() == expected)
-                wait_for(lambda: fixture.rpc("_metadata", pane=p.pane)["meta"]["title"] == "RESUMED")
+                wait_for(lambda: fixture.rpc("metadata", pane=p.pane)["meta"]["title"] == "RESUMED")
 
             with scenario("binary MIME reads are bounded, ordered and do not pass through JSON"):
                 p = Probe(fixture); peer = client(p)
@@ -191,7 +191,7 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
             with scenario("targets listing preserves a genuine paste grant; scripted paste never creates one"):
                 p = Probe(fixture); peer = client(p)
                 p.write("\x1b[?5522h\x1b]7501;state=done\x07\x1b]2;PASTE_MODE\x07")
-                wait_for(lambda: fixture.rpc("_metadata", pane=p.pane)["meta"]["title"] == "PASTE_MODE")
+                wait_for(lambda: fixture.rpc("metadata", pane=p.pane)["meta"]["title"] == "PASTE_MODE")
                 peer.send("user-paste", serial=1, destination="clipboard", epoch=1, mimes=["text/plain"])
                 event = wait_for(lambda: p.bytes() if b"status=DONE" in p.bytes() else None)
                 auth = paste_password(event)
@@ -226,7 +226,7 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
             with scenario("clipboard changes revoke paste authority and detach cancels a pending read"):
                 p = Probe(fixture); peer = client(p)
                 p.write("\x1b[?5522h\x1b]2;PASTE_MODE\x07")
-                wait_for(lambda: fixture.rpc("_metadata", pane=p.pane)["meta"]["title"] == "PASTE_MODE")
+                wait_for(lambda: fixture.rpc("metadata", pane=p.pane)["meta"]["title"] == "PASTE_MODE")
                 peer.send("user-paste", serial=1, destination="clipboard", epoch=1, mimes=["text/plain"])
                 event = wait_for(lambda: p.bytes() if b"status=DONE" in p.bytes() else None)
                 auth = paste_password(event)
@@ -243,7 +243,7 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
                 peer.close(); peers.remove(peer)
                 wait_for(lambda: b"status=EBUSY" in p.bytes() or b"status=EPERM" in p.bytes())
                 p.write("\x1b]2;DETACH_RESUMED\x07")
-                wait_for(lambda: fixture.rpc("_metadata", pane=p.pane)["meta"]["title"] == "DETACH_RESUMED")
+                wait_for(lambda: fixture.rpc("metadata", pane=p.pane)["meta"]["title"] == "DETACH_RESUMED")
             with scenario("only the chosen frontend can answer a read, without detach failover"):
                 p = Probe(fixture); first = client(p); chosen = client(p)
                 chosen.send("focused", active=True); chosen.barrier(2)
@@ -275,7 +275,7 @@ with (artifacts / "clipboard-read-smoke.log").open("w") as log, AppFixture() as 
                 peer.send("clipboard-read-data", id=req["id"], size=16384)
                 peer.socket.sendall(b"x")
                 other.write("\x1b]2;TRANSFER_FAIR\x07")
-                wait_for(lambda: fixture.rpc("_metadata", pane=other.pane)["meta"]["title"] == "TRANSFER_FAIR")
+                wait_for(lambda: fixture.rpc("metadata", pane=other.pane)["meta"]["title"] == "TRANSFER_FAIR")
                 wait_for(lambda: b"status=EBUSY" in p.bytes(), timeout=8)
 
             if remote:

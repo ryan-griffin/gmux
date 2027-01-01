@@ -1,8 +1,8 @@
 use crate::client::{
     connections,
     control::{
-        BackendReply, Command, CommandReply, CommandResult, InternalRequest, PaneRequest,
-        PublicRequest, Request, TabCommand,
+        BackendReply, Command, CommandReply, CommandResult, ExecutionRequest, Request,
+        WindowRequest,
     },
 };
 use crate::{
@@ -343,16 +343,7 @@ impl Windows {
                 return;
             }
         };
-        if connection.is_some()
-            && !matches!(
-                body,
-                Request::Layout(_)
-                    | Request::Public(PublicRequest::Focus { .. } | PublicRequest::Launch { .. })
-                    | Request::Pane(
-                        control::PaneRequest::Read { .. } | control::PaneRequest::Links { .. }
-                    )
-            )
-        {
+        if connection.is_some() && !body.accepts_connection() {
             let _ = request.reply.try_send(json!({
                 "error":"Connection selection supports tab commands, focus, read and links; use gmux --connection for other execution requests"
             }));
@@ -361,10 +352,10 @@ impl Windows {
         if window.is_some()
             && matches!(
                 body,
-                Request::Public(
-                    PublicRequest::Windows {}
-                        | PublicRequest::NewWindow {}
-                        | PublicRequest::Launch { .. }
+                Request::Window(
+                    WindowRequest::Windows {}
+                        | WindowRequest::NewWindow {}
+                        | WindowRequest::Launch { .. }
                 )
             )
         {
@@ -373,7 +364,7 @@ impl Windows {
             }));
             return;
         }
-        if matches!(body, Request::Public(PublicRequest::Windows {})) {
+        if matches!(body, Request::Window(WindowRequest::Windows {})) {
             if !request.state.begin() {
                 return;
             }
@@ -382,7 +373,7 @@ impl Windows {
                 let active = ui.active.get();
                 json!({"id":ui.id,"active":ui.window.is_active(),"active_tab":active.map(|r| r.id),"active_reference":active})
             }).collect::<Vec<_>>() }));
-        } else if matches!(body, Request::Public(PublicRequest::NewWindow {})) {
+        } else if matches!(body, Request::Window(WindowRequest::NewWindow {})) {
             if !request.state.begin() {
                 return;
             }
@@ -391,7 +382,7 @@ impl Windows {
                 .map(|ui| json!({"window":ui.id}))
                 .unwrap_or_else(|error| gmux_platform::unix::ipc::error_response(&error));
             let _ = request.reply.try_send(response);
-        } else if let Request::Public(PublicRequest::Launch {
+        } else if let Request::Window(WindowRequest::Launch {
             connection,
             directory,
             directory_base,
@@ -848,7 +839,7 @@ impl Ui {
         false
     }
     pub(super) fn jump_to_pane(self: &Rc<Self>, id: PaneRef) {
-        if let Ok(p) = self.pane(Some(id)) {
+        if let Ok(p) = self.pane(id) {
             self.navigated();
             self.focus_pane(id);
             self.window.present();

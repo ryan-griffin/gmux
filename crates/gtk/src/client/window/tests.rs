@@ -90,19 +90,17 @@ fn begin_requested(
     c.begin(
         RoutedRequest::Execution {
             target: Target::Local(daemon(host)),
-            request: execution::Request::Internal(execution::InternalRequest::Command {
-                command: if create {
-                    execution::Command::New {
-                        command: Vec::new(),
-                        directory: None,
-                        name: None,
-                    }
-                } else {
-                    execution::Command::Tab(execution::TabCommand::Rename {
-                        tab: 1,
-                        name: "renamed".into(),
-                    })
-                },
+            request: execution::Request::from(if create {
+                execution::ExecutionRequest::New {
+                    command: Vec::new(),
+                    directory: None,
+                    name: None,
+                }
+            } else {
+                execution::ExecutionRequest::Rename {
+                    tab: 1,
+                    name: "renamed".into(),
+                }
             }),
             workspace: None,
         },
@@ -415,21 +413,12 @@ fn window_targets_remain_qualified() {
     let local = vec![saved(2, 1)];
     let mut current = selection(&local, Some(tab(2, 1)));
     current.filter = TabFilter::Workspace(7);
-    let mut split = Command::Tab(TabCommand::Split {
-        command: Vec::new(),
-        pane: None,
-        down: false,
-    });
-    Controller::resolve(
-        &mut split,
-        current.active,
-        Some(local[0].active),
-        current.filter,
-    )
-    .unwrap();
-    assert!(
-        matches!(split, Command::Tab(TabCommand::Split { pane: Some(p), .. }) if p == pane(2, 2))
-    );
+    let mut moved = Command::Move {
+        tab: None,
+        workspace: None,
+    };
+    Controller::resolve(&mut moved, current.active, current.filter).unwrap();
+    assert!(matches!(moved, Command::Move { tab: Some(t), .. } if t == tab(2, 1)));
 }
 
 #[test]
@@ -443,12 +432,10 @@ fn split_completion_respects_stream_revisions_and_later_pane_navigation() {
             .begin(
                 RoutedRequest::Execution {
                     target: Target::Local(daemon(1)),
-                    request: execution::Request::Internal(execution::InternalRequest::Command {
-                        command: execution::Command::Tab(execution::TabCommand::Split {
-                            command: Vec::new(),
-                            pane: Some(2),
-                            down: false,
-                        }),
+                    request: execution::Request::from(execution::ExecutionRequest::Split {
+                        command: Vec::new(),
+                        pane: Some(2),
+                        down: false,
                     }),
                     workspace: None,
                 },

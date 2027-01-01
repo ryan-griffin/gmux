@@ -5,7 +5,7 @@ use gmux_platform::unix::ipc::{
 };
 use gmux_protocol::network::*;
 use gmux_protocol::{
-    control::{ExecutionReply, ExecutionRequest},
+    control::{ExecutionReply, Request},
     model::DaemonId,
     transport,
 };
@@ -278,7 +278,7 @@ pub fn call(
     address: &str,
     credentials: &Credentials,
     expected: Option<DaemonId>,
-    request: &ExecutionRequest,
+    request: &Request,
 ) -> anyhow::Result<ExecutionReply> {
     call_cancellable(address, credentials, expected, request, None)
 }
@@ -286,7 +286,7 @@ pub fn call_cancellable(
     address: &str,
     credentials: &Credentials,
     expected: Option<DaemonId>,
-    request: &ExecutionRequest,
+    request: &Request,
     cancellation: Option<&Cancellation>,
 ) -> anyhow::Result<ExecutionReply> {
     runtime::block_on(runtime::cancellable(
@@ -298,7 +298,7 @@ async fn call_async(
     address: &str,
     credentials: &Credentials,
     expected: Option<DaemonId>,
-    request: &ExecutionRequest,
+    request: &Request,
 ) -> anyhow::Result<ExecutionReply> {
     let deadline = Instant::now() + CONTROL_TIMEOUT;
     let mut client = Client::connect_async(address, credentials, expected, deadline).await?;
@@ -362,11 +362,7 @@ impl Client {
             hostname: hello.hostname,
         })
     }
-    pub fn call(
-        &mut self,
-        request: &ExecutionRequest,
-        deadline: Instant,
-    ) -> anyhow::Result<ExecutionReply> {
+    pub fn call(&mut self, request: &Request, deadline: Instant) -> anyhow::Result<ExecutionReply> {
         runtime::block_on(self.call_async(
             request,
             deadline,
@@ -378,7 +374,7 @@ impl Client {
     /// `state` as soon as it arrives, and identifies the creation if its reply is lost.
     pub(crate) async fn call_async(
         &mut self,
-        request: &ExecutionRequest,
+        request: &Request,
         deadline: Instant,
         state: &RequestState,
     ) -> anyhow::Result<ExecutionReply> {
@@ -395,7 +391,7 @@ impl Client {
                     None => break bytes,
                 }
             };
-            let reply = request.decode_reply_from(&bytes, Some(self.daemon))?;
+            let reply = request.decode_reply(&bytes, Some(self.daemon))?;
             if matches!(&reply, ExecutionReply::Stopped(reply) if reply.ok) {
                 let mut trailing = [0; 1];
                 anyhow::ensure!(

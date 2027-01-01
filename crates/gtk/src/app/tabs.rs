@@ -565,24 +565,20 @@ impl Ui {
             .find(|w| Some(w.id) == self.active.get())
             .and_then(|w| w.panes.get(&w.active).cloned())
     }
-    pub(super) fn pane(&self, id: Option<PaneRef>) -> anyhow::Result<Rc<Terminal>> {
-        if let Some(id) = id {
-            self.tabs
-                .borrow()
-                .iter()
-                .find_map(|w| w.panes.get(&id).cloned())
-                .with_context(|| format!("Pane {id} does not exist"))
-        } else {
-            self.active_pane().context("No active terminal")
-        }
+    pub(super) fn pane(&self, id: PaneRef) -> anyhow::Result<Rc<Terminal>> {
+        self.tabs
+            .borrow()
+            .iter()
+            .find_map(|w| w.panes.get(&id).cloned())
+            .with_context(|| format!("Pane {id} does not exist"))
     }
     pub(super) fn split_pane(self: &Rc<Self>, id: PaneRef, down: bool) {
-        let split = TabCommand::Split {
+        let split = ExecutionRequest::Split {
             command: Vec::new(),
-            pane: Some(id),
+            pane: id,
             down,
         };
-        self.create_pane(Command::Tab(split), None);
+        self.create_pane(Command::Execution(split), None);
     }
     pub(super) fn close_pane(self: &Rc<Self>, id: PaneRef) -> anyhow::Result<()> {
         let tab = self
@@ -594,7 +590,7 @@ impl Ui {
             .with_context(|| format!("Pane {id} does not exist"))?;
         let focused = self.focus_widget();
         // Its terminal cannot notice the focus leaving while it is being removed.
-        let closing = self.pane(Some(id))?;
+        let closing = self.pane(id)?;
         if closing.area.has_focus() {
             closing.stop_composing(true);
         }

@@ -33,7 +33,7 @@ while True:
 ''')
         command = " ".join(map(shlex.quote, [sys.executable, str(script), str(self.control), str(self.applied)]))
         fixture.rpc("send", pane=pane, text=command, enter=True)
-        wait_for(lambda: fixture.rpc("_metadata", pane=pane)["meta"]["title"] == "PROGRESS_PROBE_READY")
+        wait_for(lambda: fixture.rpc("metadata", pane=pane)["meta"]["title"] == "PROGRESS_PROBE_READY")
 
     def write(self, data, *, wait=True):
         self.serial += 1
@@ -53,7 +53,7 @@ while True:
         self.write(f"\x1b]9;4;{state}" + ("" if percentage is None else f";{percentage}") + "\x07")
 
     def progress(self):
-        return self.fixture.rpc("_metadata", pane=self.pane)["meta"]["progress"]
+        return self.fixture.rpc("metadata", pane=self.pane)["meta"]["progress"]
 
     def expect(self, state, percentage):
         expected = dict(state=state, percentage=percentage)

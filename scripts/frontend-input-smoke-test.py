@@ -374,7 +374,7 @@ for kind in ("valid-input-scroll", "empty-lines-input"):
             # A larger, supported viewport makes repeated snapshot work visible.
             noisy.send("subscribe", panes=[pane])
             noisy.send("resize", cols=160, rows=50)
-            wait_for(lambda: fixture.rpc("_metadata", pane=pane)["meta"]["size"] == [160, 50])
+            wait_for(lambda: fixture.rpc("metadata", pane=pane)["meta"]["size"] == [160, 50])
             command = wire("input", pane=pane, bytes=[0])
             if kind == "valid-input-scroll":
                 payload = (command + wire("scroll", pane=pane)) * 1024

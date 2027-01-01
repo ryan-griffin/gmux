@@ -5,7 +5,7 @@ use gmux_platform::unix::{
     ipc::{Cancellation, RequestContext},
     storage,
 };
-use gmux_protocol::{control::DaemonAlreadyRunning, control::InternalRequest, transport};
+use gmux_protocol::{control::DaemonAlreadyRunning, transport};
 use std::{
     os::fd::{FromRawFd, OwnedFd},
     path::{Path, PathBuf},
@@ -135,7 +135,7 @@ impl Launcher {
                         continue;
                     }
                     reply = endpoint.call_async(
-                        serde_json::to_value(InternalRequest::<u64, u64>::Hello {})?,
+                        serde_json::json!({"method":"_hello"}),
                         &context,
                     ) => reply,
                     Err(error) = check_stalled_handshake(&endpoint, &log_directory),
@@ -274,10 +274,7 @@ pub(crate) async fn stop(
     context: &RequestContext,
 ) -> anyhow::Result<gmux_protocol::control::StopReply> {
     let hello = endpoint
-        .call_async(
-            serde_json::to_value(InternalRequest::<u64, u64>::Hello {})?,
-            context,
-        )
+        .call_async(serde_json::json!({"method":"_hello"}), context)
         .await?;
     stop_after_hello(endpoint, hello, if_idle, context).await
 }
@@ -288,12 +285,9 @@ pub(crate) async fn stop_if_running(
     if_idle: bool,
     context: &RequestContext,
 ) -> anyhow::Result<Option<gmux_protocol::control::StopReply>> {
-    let Some(hello) = Endpoint::call_unix_if_running(
-        control,
-        serde_json::to_value(InternalRequest::<u64, u64>::Hello {})?,
-        context,
-    )
-    .await?
+    let Some(hello) =
+        Endpoint::call_unix_if_running(control, serde_json::json!({"method":"_hello"}), context)
+            .await?
     else {
         // Nothing was sent, so the caller can still have canceled this request.
         if let Some(state) = &context.state
@@ -351,7 +345,7 @@ async fn stop_after_hello_with_timeout(
     // OwnedFd keeps the descriptor stable until its registration is dropped.
     let process = unsafe { tokio::io::unix::AsyncFd::register(OwnedFd::from_raw_fd(fd)) }?;
     let reply = endpoint
-        .execute_async(&ExecutionRequest::Stop { if_idle }, context)
+        .execute_async(&ExecutionRequest::Stop { if_idle }.into(), context)
         .await?
         .into_stopped()?;
     if !reply.ok {
@@ -540,7 +534,7 @@ mod tests {
                 let (mut hello, _) = listener.accept().await.unwrap();
                 assert_eq!(
                     read_request(&mut hello).await,
-                    serde_json::to_value(InternalRequest::<u64, u64>::Hello {}).unwrap()
+                    serde_json::json!({"method":"_hello"})
                 );
                 crate::io::write_json(&mut hello, &serde_json::json!({"pid":pid}))
                     .await
@@ -548,7 +542,7 @@ mod tests {
                 let (mut stop, _) = listener.accept().await.unwrap();
                 assert_eq!(
                     read_request(&mut stop).await,
-                    serde_json::json!({"method":"_execution","request":{"method":"stop"}})
+                    serde_json::json!({"method":"stop"})
                 );
                 crate::io::write_json(&mut stop, &serde_json::json!({"ok":true}))
                     .await

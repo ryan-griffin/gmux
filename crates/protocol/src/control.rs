@@ -74,8 +74,7 @@ pub fn ensure_expected_daemon(expected: DaemonId, daemon: DaemonId) -> anyhow::R
 }
 
 /// Reject destination fields that this request cannot honor. Ignoring one would
-/// run the command on whichever daemon received it. Internal requests nest another
-/// request.
+/// run the command on whichever daemon received it.
 pub fn reject_destination(request: &serde_json::Value) -> anyhow::Result<()> {
     let method = request["method"].as_str().unwrap_or("This request");
     anyhow::ensure!(
@@ -86,11 +85,6 @@ pub fn reject_destination(request: &serde_json::Value) -> anyhow::Result<()> {
         request.get("window").is_none(),
         "{method} does not accept a window field; only a running GTK app can address a window"
     );
-    for nested in ["request", "command"] {
-        if let Some(nested) = request.get(nested) {
-            reject_destination(nested)?;
-        }
-    }
     Ok(())
 }
 
@@ -103,14 +97,18 @@ pub enum OutputFormat {
     Ansi,
 }
 
-/// Numeric selectors are the wire format. Clients can carry qualified pane/tab
-/// references until choosing their execution endpoint.
+/// An operation that a daemon performs. On the wire, panes are optional numbers; the
+/// daemon resolves them to `ExecutionRequest<u64>`. Clients can carry qualified pane and
+/// tab references until they choose an endpoint.
 ///
 /// In request types, write variants without fields as `Name {}`. Serde ignores extra
 /// fields on `Name`, even with `deny_unknown_fields`.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum ExecutionRequest<P = u64, T = u64> {
+pub enum ExecutionRequest<P = Option<u64>, T = u64> {
+    /// Identify the daemon while setting up a connection.
+    #[serde(rename = "_hello")]
+    Hello {},
     State {},
     List {},
     Status {},
@@ -196,6 +194,7 @@ pub enum ExecutionRequest<P = u64, T = u64> {
         #[serde(default)]
         enter: bool,
     },
+    /// Press keys in order. The daemon parses their names.
     Key {
         pane: P,
         keys: Vec<String>,
@@ -231,7 +230,7 @@ pub enum ExecutionRequest<P = u64, T = u64> {
         formats: crate::clipboard::Formats,
     },
 }
-impl ExecutionRequest {
+impl<P, T> ExecutionRequest<P, T> {
     pub fn mutates_state(&self) -> bool {
         self.changes_layout()
             || matches!(
@@ -247,6 +246,10 @@ impl ExecutionRequest {
                     }
             )
     }
+    /// Whether a daemon reports a live tab or pane before replying.
+    pub fn is_creation(&self) -> bool {
+        matches!(self, Self::New { .. } | Self::Split { .. })
+    }
     pub fn changes_layout(&self) -> bool {
         matches!(
             self,
@@ -260,300 +263,77 @@ impl ExecutionRequest {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "method", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum Command<P = u64, T = u64> {
-    New {
-        #[serde(default, with = "crate::directory::optional")]
-        directory: Option<PathBuf>,
-        name: Option<String>,
-        /// A program to run instead of the login shell, and its arguments.
-        #[serde(
-            default,
-            with = "crate::directory::arguments",
-            skip_serializing_if = "Vec::is_empty"
-        )]
-        command: Vec<OsString>,
-    },
-    #[serde(untagged)]
-    Tab(TabCommand<P, T>),
-}
-
-/// Commands that act on an existing tab or one of its panes.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "method", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum TabCommand<P = u64, T = u64> {
-    Split {
-        pane: Option<P>,
-        #[serde(default)]
-        down: bool,
-        #[serde(
-            default,
-            with = "crate::directory::arguments",
-            skip_serializing_if = "Vec::is_empty"
-        )]
-        command: Vec<OsString>,
-    },
-    Close {
-        pane: Option<P>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        if_idle: bool,
-    },
-    CloseTab {
-        tab: T,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        if_idle: bool,
-    },
-    Rename {
-        tab: T,
-        name: String,
-    },
-    ResetName {
-        tab: T,
-    },
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "method", deny_unknown_fields)]
-pub enum InternalRequest<P = u64, T = u64> {
-    #[serde(rename = "_hello")]
-    Hello {},
-    #[serde(rename = "_execution")]
-    Execution { request: ExecutionRequest<P, T> },
-    #[serde(rename = "_busy")]
-    Busy { panes: Vec<P> },
-    #[serde(rename = "_command")]
-    Command { command: Command<P, T> },
-    #[serde(rename = "_state")]
-    State {},
-    #[serde(rename = "_metadata")]
-    Metadata { pane: Option<P> },
-    #[serde(rename = "_copy")]
-    Copy {
-        pane: Option<P>,
-        #[serde(default)]
-        formats: crate::clipboard::Formats,
-    },
-    #[serde(rename = "_read")]
-    Read { pane: Option<P> },
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "method", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum PublicRequest {
-    Status {},
-    Stop {},
-    List {},
-}
-
-/// Input and inspection requests with the same options in every client.
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "method", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum PaneRequest<P = u64> {
-    Metadata {
-        pane: Option<P>,
-    },
-    CommandOutput {
-        pane: Option<P>,
-        point: Option<(u16, u32)>,
-        #[serde(default)]
-        formats: OutputFormat,
-    },
-    Read {
-        pane: Option<P>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        ansi: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        start: Option<u32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        end: Option<u32>,
-    },
-    Links {
-        pane: Option<P>,
-    },
-    Send {
-        pane: Option<P>,
-        text: String,
-        #[serde(default)]
-        paste: bool,
-        #[serde(default)]
-        enter: bool,
-    },
-    /// Press keys in order. The daemon parses their names.
-    Key {
-        pane: Option<P>,
-        keys: Vec<String>,
-    },
-    Notify {
-        pane: Option<P>,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        title: String,
-        message: String,
-    },
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-pub enum Request<P = u64, T = u64> {
-    Layout(Command<P, T>),
-    Execution(ExecutionRequest<P, T>),
-    Internal(InternalRequest<P, T>),
-    Public(PublicRequest),
-    Pane(PaneRequest<P>),
-}
-impl<P, T> Request<P, T> {
-    /// Whether a daemon reports a live tab or pane before replying.
-    pub fn is_creation(&self) -> bool {
-        matches!(
-            self,
-            Self::Layout(Command::New { .. } | Command::Tab(TabCommand::Split { .. }))
-                | Self::Internal(InternalRequest::Command {
-                    command: Command::New { .. } | Command::Tab(TabCommand::Split { .. })
-                })
-                | Self::Execution(ExecutionRequest::New { .. } | ExecutionRequest::Split { .. })
-                | Self::Internal(InternalRequest::Execution {
-                    request: ExecutionRequest::New { .. } | ExecutionRequest::Split { .. }
-                })
-        )
-    }
-}
-impl Request {
-    /// Normalize control requests, resolving and validating pane targets through
-    /// the destination's policy. The boolean selects a public command result
-    /// rather than a full execution snapshot.
-    pub fn into_execution(
-        self,
-        mut resolve_pane: impl FnMut(Option<u64>) -> anyhow::Result<u64>,
-    ) -> anyhow::Result<(ExecutionRequest, bool)> {
-        let mut command = |command: Command| -> anyhow::Result<ExecutionRequest> {
-            Ok(match command {
-                Command::New {
-                    directory,
-                    name,
-                    command,
-                } => ExecutionRequest::New {
-                    directory,
-                    name,
-                    command,
-                },
-                Command::Tab(command) => command.into_execution(&mut resolve_pane)?,
-            })
-        };
-        Ok(match self {
-            Self::Layout(value) => (command(value)?, true),
-            Self::Internal(InternalRequest::Command { command: value }) => (command(value)?, false),
-            Self::Execution(mut request)
-            | Self::Internal(InternalRequest::Execution { mut request }) => {
-                if let ExecutionRequest::New {
-                    directory: Some(directory),
-                    ..
-                } = &request
-                {
-                    anyhow::ensure!(
-                        crate::model::is_machine_directory(directory),
-                        "Remote directories must be absolute paths or start with ~/ on the remote machine"
-                    );
-                }
-                match &mut request {
-                    ExecutionRequest::Split { pane: id, .. }
-                    | ExecutionRequest::Close { pane: id, .. }
-                    | ExecutionRequest::Read { pane: id, .. }
-                    | ExecutionRequest::Links { pane: id }
-                    | ExecutionRequest::Send { pane: id, .. }
-                    | ExecutionRequest::Key { pane: id, .. }
-                    | ExecutionRequest::Wait { pane: id, .. }
-                    | ExecutionRequest::Notify { pane: id, .. }
-                    | ExecutionRequest::Metadata { pane: id }
-                    | ExecutionRequest::CommandOutput { pane: id, .. }
-                    | ExecutionRequest::Copy { pane: id, .. } => *id = resolve_pane(Some(*id))?,
-                    _ => (),
-                }
-                (request, false)
-            }
-            Self::Internal(InternalRequest::State {}) => (ExecutionRequest::State {}, false),
-            Self::Internal(InternalRequest::Busy { panes }) => {
-                (ExecutionRequest::Busy { panes }, false)
-            }
-            Self::Internal(InternalRequest::Metadata { pane }) => {
-                let pane = resolve_pane(pane)?;
-                (ExecutionRequest::Metadata { pane }, false)
-            }
-            Self::Internal(InternalRequest::Copy { pane, formats }) => {
-                let pane = resolve_pane(pane)?;
-                (ExecutionRequest::Copy { pane, formats }, false)
-            }
-            Self::Internal(InternalRequest::Read { pane }) => {
-                let request = PaneRequest::Read {
-                    pane,
-                    ansi: false,
-                    start: None,
-                    end: None,
-                };
-                (request.into_execution(resolve_pane)?, false)
-            }
-            Self::Internal(InternalRequest::Hello {}) => {
-                anyhow::bail!("Hello is part of connection setup")
-            }
-            Self::Public(PublicRequest::Status {}) => (ExecutionRequest::Status {}, false),
-            Self::Public(PublicRequest::Stop {}) => {
-                (ExecutionRequest::Stop { if_idle: false }, false)
-            }
-            Self::Public(PublicRequest::List {}) => (ExecutionRequest::List {}, false),
-            Self::Pane(request) => (request.into_execution(resolve_pane)?, false),
-        })
-    }
+impl ExecutionRequest {
+    /// Decode an operation without the fields that only its receiver understands.
     pub fn decode(value: serde_json::Value) -> anyhow::Result<Self> {
         let method = value["method"]
             .as_str()
-            .context("Request requires a method")?;
+            .context("Request requires a method")?
+            .to_owned();
+        serde_json::from_value(value).map_err(|error| {
+            // Serde would list every method.
+            if error
+                .to_string()
+                .starts_with(&format!("unknown variant `{method}`"))
+            {
+                anyhow::anyhow!("Unknown method `{method}`")
+            } else {
+                error.into()
+            }
+        })
+    }
+}
+
+/// An operation as control sockets receive it.
+#[derive(Serialize)]
+pub struct Request {
+    #[serde(flatten)]
+    pub operation: ExecutionRequest,
+    /// Answer a layout change with a [`CommandReply`], which includes the execution
+    /// snapshot, instead of a [`CommandOutcome`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub snapshot: bool,
+}
+impl From<ExecutionRequest> for Request {
+    fn from(operation: ExecutionRequest) -> Self {
+        Self {
+            operation,
+            snapshot: false,
+        }
+    }
+}
+impl Request {
+    pub fn decode(mut value: serde_json::Value) -> anyhow::Result<Self> {
         reject_destination(&value)?;
         // Receivers that check this field take it first. Never ignore it.
         anyhow::ensure!(
             value.get("daemon").is_none(),
             "Only local requests accept a daemon field"
         );
-        // Choose the type by method. Serde's error then names a field it does not accept,
-        // which errors of types with untagged variants do not.
-        Ok(if TabCommand::supports(method) {
-            Self::Layout(Command::Tab(serde_json::from_value(value)?))
-        } else if method == "new" {
-            let ExecutionRequest::<u64, u64>::New {
-                directory,
-                name,
-                command,
-            } = serde_json::from_value(value)?
-            else {
-                unreachable!("The method selects the variant")
-            };
-            Self::Layout(Command::New {
-                directory,
-                name,
-                command,
-            })
-        } else if PaneRequest::supports(method) {
-            Self::Pane(serde_json::from_value(value)?)
-        } else if matches!(method, "state" | "busy" | "copy" | "scrollback" | "wait") {
-            Self::Execution(serde_json::from_value(value)?)
-        } else if method.starts_with('_') {
-            Self::Internal(serde_json::from_value(value)?)
-        } else {
-            anyhow::ensure!(
-                matches!(method, "status" | "stop" | "list"),
-                "Unknown method `{method}`"
-            );
-            Self::Public(serde_json::from_value(value)?)
+        let snapshot = value
+            .as_object_mut()
+            .and_then(|fields| fields.remove("snapshot"));
+        let operation = ExecutionRequest::decode(value)?;
+        anyhow::ensure!(
+            snapshot.is_none() || operation.changes_layout(),
+            "Only requests that change tabs or panes accept a snapshot field"
+        );
+        Ok(Self {
+            operation,
+            snapshot: snapshot
+                .map(serde_json::from_value)
+                .transpose()
+                .context("Invalid snapshot field")?
+                .unwrap_or_default(),
         })
     }
-    pub fn mutates_state(&self) -> bool {
-        match self {
-            Self::Execution(request) | Self::Internal(InternalRequest::Execution { request }) => {
-                request.mutates_state()
-            }
-            Self::Layout(_)
-            | Self::Internal(InternalRequest::Command { .. })
-            | Self::Public(PublicRequest::Stop {}) => true,
-            _ => false,
-        }
+    /// A remote daemon cannot tell which pane its caller means.
+    pub fn require_pane(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !matches!(self.operation.pane(), Some(None)),
+            "Remote pane requests require an explicit pane field"
+        );
+        Ok(())
     }
 }
 
@@ -601,95 +381,72 @@ pub struct CommandOutcome {
     pub result: CommandResult,
 }
 
-impl Command {
-    pub fn supports(method: &str) -> bool {
-        method == "new" || TabCommand::supports(method)
-    }
-}
-impl PaneRequest {
-    pub fn supports(method: &str) -> bool {
-        matches!(
-            method,
-            "metadata" | "command-output" | "read" | "links" | "send" | "key" | "notify"
-        )
-    }
-}
-impl TabCommand {
-    pub fn supports(method: &str) -> bool {
-        matches!(
-            method,
-            "split" | "close" | "close-tab" | "rename" | "reset-name"
-        )
-    }
-    pub fn into_execution(
-        self,
-        mut resolve_pane: impl FnMut(Option<u64>) -> anyhow::Result<u64>,
-    ) -> anyhow::Result<ExecutionRequest> {
-        Ok(match self {
-            Self::Split {
-                pane,
-                down,
-                command,
-            } => ExecutionRequest::Split {
-                pane: resolve_pane(pane)?,
-                down,
-                command,
-            },
-            Self::Close { pane, if_idle } => ExecutionRequest::Close {
-                pane: resolve_pane(pane)?,
-                if_idle,
-            },
-            Self::CloseTab { tab, if_idle } => ExecutionRequest::CloseTab { tab, if_idle },
-            Self::Rename { tab, name } => ExecutionRequest::Rename { tab, name },
-            Self::ResetName { tab } => ExecutionRequest::ResetName { tab },
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
+    fn resolve(
+        body: serde_json::Value,
+        pane: impl FnMut(Option<u64>) -> anyhow::Result<u64>,
+    ) -> anyhow::Result<ExecutionRequest<u64>> {
+        Request::decode(body)?.operation.resolve(pane)
+    }
+
     #[test]
-    fn normalization_resolves_local_targets_and_requires_remote_targets() {
-        for body in [
-            json!({"method":"split"}),
-            json!({"method":"_command","command":{"method":"split"}}),
-            json!({"method":"read"}),
-            json!({"method":"_read"}),
-            json!({"method":"_execution","request":{"method":"read","pane":7}}),
+    fn only_local_requests_may_leave_the_pane_to_the_daemon() {
+        for (body, explicit) in [
+            (json!({"method":"split"}), false),
+            (json!({"method":"read", "pane":null}), false),
+            (json!({"method":"read", "pane":7}), true),
         ] {
-            let (request, _) = Request::decode(body.clone())
-                .unwrap()
-                .into_execution(|pane| Ok(pane.unwrap_or(7)))
-                .unwrap();
-            assert!(matches!(
-                request,
-                ExecutionRequest::Split { pane: 7, .. } | ExecutionRequest::Read { pane: 7, .. }
-            ));
-            let remote = Request::decode(body.clone())
-                .unwrap()
-                .into_execution(|pane| pane.context("Explicit pane required"));
-            assert_eq!(remote.is_ok(), body["method"] == "_execution");
+            let request = Request::decode(body.clone()).unwrap();
+            assert_eq!(request.require_pane().is_ok(), explicit);
+            let request = resolve(body, |pane| Ok(pane.unwrap_or(7))).unwrap();
+            assert_eq!(request.pane(), Some(&7));
         }
-        for method in ["new", "_command", "_execution"] {
-            let command = json!({"method":"new","directory":"relative"});
-            let body = match method {
-                "new" => command,
-                "_command" => json!({"method":method,"command":command}),
-                _ => json!({"method":method,"request":command}),
-            };
-            let normalized = Request::decode(body)
-                .unwrap()
-                .into_execution(|_| unreachable!());
-            assert_eq!(normalized.is_ok(), method != "_execution");
+        // Panes that closed are not busy, so their IDs are not resolved.
+        let busy = |panes| {
+            resolve(json!({"method":"busy", "panes":panes}), |_| {
+                anyhow::bail!("Resolved")
+            })
+        };
+        assert!(
+            matches!(busy(json!([1, 2])), Ok(ExecutionRequest::Busy { panes }) if panes == [1, 2])
+        );
+        assert!(busy(json!([1, null])).is_err());
+    }
+
+    #[test]
+    fn new_tabs_reject_directories_relative_to_the_daemon() {
+        for (directory, accepted) in [("relative", false), ("/tmp", true), ("~/project", true)] {
+            let body = json!({"method":"new", "directory":directory});
+            assert_eq!(resolve(body, |_| unreachable!()).is_ok(), accepted);
+        }
+    }
+
+    #[test]
+    fn only_layout_changes_choose_between_a_result_and_a_snapshot() {
+        for (fields, snapshot) in [(json!({}), false), (json!({"snapshot":true}), true)] {
+            let mut body = fields;
+            body["method"] = json!("close");
+            let request = Request::decode(body).unwrap();
+            assert_eq!(request.snapshot, snapshot);
+            let wire = serde_json::to_value(request).unwrap();
+            assert_eq!(Request::decode(wire).unwrap().snapshot, snapshot);
+        }
+        for body in [
+            json!({"method":"close", "snapshot":null}),
+            json!({"method":"read", "snapshot":true}),
+        ] {
+            let error = Request::decode(body).err().unwrap().to_string();
+            assert!(error.contains("snapshot"), "{error}");
         }
     }
 
     #[test]
     fn requests_reject_destination_fields_instead_of_ignoring_them() {
-        for method in ["send", "split", "stop", "status", "state", "_state"] {
+        for method in ["send", "split", "stop", "status", "state", "_hello"] {
             for (field, value) in [
                 ("connection", json!("server")),
                 ("connection", json!(null)),
@@ -697,37 +454,33 @@ mod tests {
             ] {
                 let mut body = json!({"method":method, "pane":2, "text":"hello"});
                 body[field] = value;
-                for body in [json!({"method":"_execution", "request":&body}), body] {
-                    let error = Request::decode(body).err().unwrap().to_string();
-                    assert!(error.contains(&format!("{method} does not accept a {field}")));
-                }
+                let error = Request::decode(body).err().unwrap().to_string();
+                assert!(error.contains(&format!("{method} does not accept a {field}")));
             }
         }
     }
 
     #[test]
-    fn requests_name_fields_they_do_not_accept() {
+    fn requests_name_methods_and_fields_they_do_not_accept() {
         for (body, field) in [
             (json!({"method":"send", "pnae":2, "text":"hello"}), "pnae"),
             (json!({"method":"read", "pane":2, "strat":1}), "strat"),
             (json!({"method":"new", "comand":["ls"]}), "comand"),
+            (json!({"method":"new", "workspace":null}), "workspace"),
             (json!({"method":"split", "pane":2, "dwon":true}), "dwon"),
-            (json!({"method":"stop", "if_idle":true}), "if_idle"),
+            (json!({"method":"stop", "if_idel":true}), "if_idel"),
             (json!({"method":"list", "pane":2}), "pane"),
             (json!({"method":"state", "pane":2}), "pane"),
-            (json!({"method":"_state", "pane":2}), "pane"),
+            (json!({"method":"_hello", "pane":2}), "pane"),
         ] {
-            let method = body["method"].as_str().unwrap().to_owned();
             let error = Request::decode(body).err().unwrap().to_string();
-            assert!(error.contains(field), "{method}: {error}");
+            assert!(
+                error.contains(&format!("unknown field `{field}`")),
+                "{error}"
+            );
         }
-        // Nested requests are as strict, though a nested command's error does not name the field.
-        for nested in [
-            json!({"method":"_execution", "request":{"method":"state", "pane":2}}),
-            json!({"method":"_command", "command":{"method":"new", "comand":["ls"]}}),
-        ] {
-            assert!(Request::decode(nested).is_err());
-        }
+        let error = Request::decode(json!({"method":"splt"})).err().unwrap();
+        assert_eq!(error.to_string(), "Unknown method `splt`");
     }
 
     #[test]
@@ -744,13 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_execution_commands_and_layouts_reject_presentation_fields() {
-        assert!(
-            Request::decode(
-                json!({"method":"_command","command":{"method":"new","workspace":null}})
-            )
-            .is_err()
-        );
+    fn layouts_reject_presentation_fields() {
         assert!(
             serde_json::from_value::<crate::model::PaneTree>(json!({"Split":{
             "vertical":false,"first":{"Pane":2},"second":{"Pane":3},"ratio":0.5}}))

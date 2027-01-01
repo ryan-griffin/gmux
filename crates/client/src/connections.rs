@@ -241,14 +241,9 @@ pub async fn request_at_async(
             .await;
         } else {
             let context = RequestContext::from_cancellation(cancellation.as_ref());
-            if method == "_hello" {
-                return endpoint
-                    .call_async(body, &context)
-                    .await
-                    .map(Reply::Configuration);
-            }
+            let request = gmux_protocol::control::Request::decode(body)?;
             return endpoint
-                .execute_control_async(body, &context)
+                .execute_async(&request, &context)
                 .await
                 .map(Reply::Execution);
         }

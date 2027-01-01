@@ -16,15 +16,16 @@ The Linux client library separates execution from saved connection configuration
 `ipc::Endpoint::remote` selects a saved connection. `ipc::Endpoint::tcp` accepts
 `network::Credentials` directly, so another client can use its own secret store
 without writing a token file. Both Unix and TCP endpoints provide the same typed
-`state`, `command`, and `execute` operations. `call` sends a JSON
-control request; for layout commands its reply has only result IDs and warnings,
-without an execution snapshot:
+`state`, `command`, and `execute` operations. `command` changes tabs or panes and
+returns the result with an execution snapshot. `execute` and `call`, which takes and
+returns JSON, return only the result unless the request sets
+[`snapshot`](#execution-requests):
 
 ```rust
-use gmux_client::{control::Command, ipc::Endpoint, network::Credentials};
+use gmux_client::{control::ExecutionRequest, ipc::Endpoint, network::Credentials};
 
 let endpoint = Endpoint::tcp(address, Credentials::token(token)?, None);
-let reply = endpoint.command(Command::New {
+let reply = endpoint.command(ExecutionRequest::New {
     directory: Some("/srv/project".into()),
     name: Some("Build".into()),
     command: vec!["make".into(), "all".into()],
@@ -64,7 +65,7 @@ send `GMUX_DAEMON` in it when the target comes from `GMUX_PANE` or `GMUX_TAB`. G
 requests reject the field, because the handshake already carries the identity. For
 `wait`, the client compares the two instead.
 
-Local layout replies contain their result IDs and the daemon identity:
+Replies to layout changes contain their result IDs and the daemon identity:
 
 ```json
 {"tab":1,"pane":2,"daemon":"..."}
@@ -110,10 +111,10 @@ port. Omitting the port uses `network::DEFAULT_PORT`, which is `7331`. Use
 
 TCP listening is opt-in. The connection begins with one newline-terminated JSON
 handshake. The request limit is 4 KiB and the reply limit is 32 KiB, including
-the newline. The current protocol version is 62.
+the newline. The current protocol version is 63.
 
 ```json
-{"version":62,"channel":"control","token":"shared-token","daemon":"expected-identity"}
+{"version":63,"channel":"control","token":"shared-token","daemon":"expected-identity"}
 ```
 
 Choose `control` or `stream` for `channel`. Omit `token` for a listener configured
@@ -191,20 +192,23 @@ Local and TCP control connections support these methods:
 - `notify` delivers `message` with an optional `title` to clients viewing `pane`
   and records an unread alert.
 - `stop` checkpoints history, stops the addressed daemon, and terminates all of
-  its terminal processes. `quit` belongs to the GTK app API. The `stop` method of
-  the `_execution` request accepts `if_idle`, which keeps the daemon running and
-  sets `ok` to false in the reply if any of its panes is busy.
+  its terminal processes. Set `if_idle` to true to keep the daemon running if any of
+  its panes is busy. The reply then has `ok` set to false. `quit` belongs to the GTK
+  app API.
+- `_hello` identifies the daemon and reports whether it is `quitting`. Clients use it
+  to set up local connections. The TCP handshake replaces it.
 
 Both transports also expose `state`, `busy`, `metadata`, and `copy` for execution
 clients. `state` returns the execution snapshot in `execution`, together with
-the daemon's identity, `hostname`, revision, and pane metadata. Layout mutations
-over TCP return the same snapshot with `result` containing the operation's
-output. `execution` is an `ExecutionSnapshot` with a single `tabs` array.
+the daemon's identity, `hostname`, revision, and pane metadata. `new`, `split`,
+`close`, `close-tab`, `rename`, and `reset-name` return the same snapshot, with the
+operation's output in `result`, if the request sets `snapshot` to true. Other methods
+reject that field. `execution` is an `ExecutionSnapshot` with a single `tabs` array.
 Each tab contains `id`, `created_at`, `name`, `custom_name`, `layout`, and
 `directories`. The daemon keeps checkpoint filenames and ID reservations
 private. Stream state packets use the same reply shape.
-The Rust control helper unwraps those results for CLI-style requests.
-GTK's separate client API uses `session` for its assembled window view.
+GTK's separate client API does not accept `snapshot`. Its `window-state` method returns
+the window's assembled view in `session`, and requires a running app.
 
 The `rpc` subcommand in both binaries always prints the complete JSON reply. Other
 subcommands print readable text, whether or not output goes to a terminal, and
@@ -239,9 +243,9 @@ requests go to the local daemon or the named connection.
 Pane targets must be explicit over TCP. Destination directories must be absolute
 or begin with `~/`, which the destination daemon expands. For the local daemon,
 both CLIs resolve a relative `directory` against the caller's working directory,
-including in `rpc` requests. A client that writes to the control socket should
-send an absolute path. The daemon CLI never uses a local shell's `GMUX_PANE` to
-select a remote pane.
+including in `rpc` requests. A client that writes to the control socket must
+resolve it too, because the daemon rejects relative paths. The daemon CLI never
+uses a local shell's `GMUX_PANE` to select a remote pane.
 
 ### Waits
 
@@ -372,7 +376,7 @@ With `if_idle`, it replies `ok: false` and leaves the daemon running if a pane i
 Send this after the TCP stream handshake, or alongside it:
 
 ```json
-{"method":"attach","version":62,"daemon":"returned-identity"}
+{"method":"attach","version":63,"daemon":"returned-identity"}
 {"method":"subscribe","panes":[2]}
 {"method":"resize","pane":2,"cols":80,"rows":24}
 ```
@@ -787,7 +791,7 @@ start as zeros in each record.
 Length zero represents an empty cell. Lengths above 260, malformed UTF-8,
 embedded NUL, unknown kinds, empty runs, and runs beyond the record's cell count
 are rejected, as are truncated and trailing cell data. This is stream protocol
-version 62. Clients must match the daemon's version.
+version 63. Clients must match the daemon's version.
 
 Flag bits 0-5 mean bold, italic, faint, blink, strike, and invisible.
 Bits 6 and 7 mark wide-character spacer tails and heads. These native layout

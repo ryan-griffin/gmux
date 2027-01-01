@@ -5,7 +5,7 @@
 //! boundaries, and applies the returned updates. Viewport ticks do not build or update
 //! a window model.
 use super::{
-    control::{Command, CommandOutput, CommandReply, CommandResult, TabCommand},
+    control::{Command, CommandOutput, CommandReply, CommandResult},
     model::{DaemonId, PaneRef, Session, TabFilter, TabRef, WorkspaceCatalog},
     request::RoutedRequest,
 };
@@ -74,7 +74,6 @@ impl Controller {
     pub fn resolve(
         command: &mut Command,
         active_tab: Option<TabRef>,
-        active_pane: Option<PaneRef>,
         filter: TabFilter,
     ) -> anyhow::Result<()> {
         match command {
@@ -83,11 +82,6 @@ impl Controller {
                     TabFilter::All => None,
                     TabFilter::Workspace(id) => Some(id),
                 });
-            }
-            Command::Tab(TabCommand::Split { pane, .. } | TabCommand::Close { pane, .. })
-                if pane.is_none() =>
-            {
-                *pane = Some(active_pane.context("No active terminal")?);
             }
             Command::Move { tab, .. } if tab.is_none() => {
                 *tab = Some(active_tab.context("No active tab")?);
@@ -107,15 +101,13 @@ impl Controller {
         anyhow::ensure!(!self.closed, "Window is closed");
         self.next = self.next.checked_add(1).context("No command IDs remain")?;
         let id = CommandId(self.next);
-        use gmux_protocol::control::{Command as E, InternalRequest, Request};
+        use gmux_protocol::control::ExecutionRequest as E;
         let (reveal, creating) = match &request {
             RoutedRequest::Execution {
-                target,
-                request: Request::Internal(InternalRequest::Command { command }),
-                ..
-            } => match command {
+                target, request, ..
+            } => match request.operation {
                 E::New { .. } => (true, Some(target.daemon())),
-                E::Tab(gmux_protocol::control::TabCommand::Split { .. }) => (true, None),
+                E::Split { .. } => (true, None),
                 _ => (false, None),
             },
             _ => (false, None),

@@ -7,12 +7,11 @@ pub use wait::{WaitCommand, run_wait};
 use anyhow::Context as _;
 use clap::parser::ValueSource;
 use gmux_protocol::{
-    control::{PaneRequest, pane_method, target_option},
+    control::{ExecutionRequest, pane_method, target_option},
     model::DaemonId,
 };
 use serde_json::Value;
 use std::ffi::OsString;
-type TabCommand = gmux_protocol::control::TabCommand;
 
 /// Parse arguments, and report where the selected pane or tab came from. A tab given
 /// as an option replaces a pane inherited from the shell.
@@ -191,67 +190,67 @@ impl TerminalCommand {
         }
     }
     #[inline]
-    pub fn request(self) -> anyhow::Result<Value> {
-        Ok(match self {
+    pub fn request(self) -> ExecutionRequest {
+        match self {
             Self::Split {
                 pane,
                 down,
                 command,
-            } => serde_json::to_value(TabCommand::Split {
+            } => ExecutionRequest::Split {
                 pane,
                 down,
                 command,
-            })?,
-            Self::Close { tab: Some(tab), .. } => serde_json::to_value(TabCommand::CloseTab {
+            },
+            Self::Close { tab: Some(tab), .. } => ExecutionRequest::CloseTab {
                 tab,
                 if_idle: false,
-            })?,
-            Self::Close { pane, tab: None } => serde_json::to_value(TabCommand::Close {
+            },
+            Self::Close { pane, tab: None } => ExecutionRequest::Close {
                 pane,
                 if_idle: false,
-            })?,
+            },
             Self::Rename {
                 tab,
                 name: Some(name),
                 ..
-            } => serde_json::to_value(TabCommand::Rename { tab, name })?,
+            } => ExecutionRequest::Rename { tab, name },
             Self::Rename {
                 tab, name: None, ..
-            } => serde_json::to_value(TabCommand::ResetName { tab })?,
+            } => ExecutionRequest::ResetName { tab },
             Self::Wait { .. } | Self::Send { wait: true, .. } => {
                 unreachable!("run_wait handles waits")
             }
             Self::Send {
                 text, pane, enter, ..
-            } => serde_json::to_value(PaneRequest::Send {
+            } => ExecutionRequest::Send {
                 pane,
                 text,
                 paste: true,
                 enter,
-            })?,
-            Self::Key { keys, pane } => serde_json::to_value(PaneRequest::Key { pane, keys })?,
-            Self::Links { pane } => serde_json::to_value(PaneRequest::Links { pane })?,
+            },
+            Self::Key { keys, pane } => ExecutionRequest::Key { pane, keys },
+            Self::Links { pane } => ExecutionRequest::Links { pane },
             Self::Read {
                 pane,
                 ansi,
                 start,
                 end,
-            } => serde_json::to_value(PaneRequest::Read {
+            } => ExecutionRequest::Read {
                 pane,
                 ansi,
                 start,
                 end,
-            })?,
+            },
             Self::Notify {
                 title,
                 message,
                 pane,
-            } => serde_json::to_value(PaneRequest::Notify {
+            } => ExecutionRequest::Notify {
                 pane,
                 title,
                 message,
-            })?,
-        })
+            },
+        }
     }
 }
 

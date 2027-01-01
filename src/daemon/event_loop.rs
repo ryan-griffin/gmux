@@ -475,7 +475,7 @@ pub fn run() -> anyhow::Result<()> {
                 break;
             };
             if (saving.is_some() || waiting_ids.is_some() || !controls.is_empty())
-                && request.body.mutates_state()
+                && request.body.operation.mutates_state()
                 && !daemon.quitting
             {
                 controls.push_back(request);

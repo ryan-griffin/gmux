@@ -90,7 +90,7 @@ with scenario("Stalled Kitty file reads preserve PTY order and leave other panes
             path.write_bytes(b"\xff\0\0\xff")
             probe.write((upload("t", number, path) + b"\x1b]2;AFTER_MEDIA\x07\x1b[c").decode())
             wait_for((fixture.path / f"started-{number}").exists, timeout=3)
-        assert fixture.rpc("_metadata", pane=first.pane)["meta"]["title"] == "READ_PROBE_READY"
+        assert fixture.rpc("metadata", pane=first.pane)["meta"]["title"] == "READ_PROBE_READY"
         assert first.bytes() == b""
         viewer.send("resize", cols=33, rows=6, cw=8, ch=16)
         viewer.until(lambda h: h.get("frame") and h["frame"]["cols"] == 33)
@@ -109,7 +109,7 @@ with scenario("Stalled Kitty file reads preserve PTY order and leave other panes
         (fixture.path / "release-1").touch()
         wait_for((fixture.path / "returned-2").exists, timeout=3)
         wait_for(lambda: b"\x1b_Gi=1;OK\x1b\\\x1b[?" in first.bytes(), timeout=3)
-        wait_for(lambda: fixture.rpc("_metadata", pane=first.pane)["meta"]["title"] == "AFTER_MEDIA")
+        wait_for(lambda: fixture.rpc("metadata", pane=first.pane)["meta"]["title"] == "AFTER_MEDIA")
         assert not (fixture.path / "tty-graphics-protocol-gate-1.rgba").exists()
         assert (fixture.path / "tty-graphics-protocol-gate-2.rgba").exists()
         assert_stays(lambda: not (fixture.path / "repeated-2").exists(), 0.1,
