@@ -100,10 +100,10 @@ impl Ui {
     }
     pub(super) fn request_busy(
         self: &Rc<Self>,
-        body: impl Into<crate::client::request::Request>,
+        panes: Vec<PaneRef>,
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<bool>) + 'static,
     ) {
-        self.request_reply(body, None, move |ui, result| {
+        self.request_reply(ExecutionRequest::Busy { panes }, None, move |ui, result| {
             callback(
                 ui,
                 result.and_then(|reply| match reply {
@@ -224,12 +224,7 @@ impl Ui {
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<CommandResult>) + 'static,
     ) {
         let route = (|| {
-            Controller::resolve(
-                &mut command,
-                self.active.get(),
-                self.active_pane().map(|pane| pane.id),
-                self.filter.get(),
-            )?;
+            Controller::resolve(&mut command, self.active.get(), self.filter.get())?;
             self.sessions.borrow().route_command(command, destination)
         })();
         let submission =
@@ -481,7 +476,7 @@ impl Ui {
             _ => None,
         };
         if let Some(pane) = pane
-            && let Ok(terminal) = self.pane(Some(pane))
+            && let Ok(terminal) = self.pane(pane)
         {
             self.focus_pane(pane);
             self.return_to_terminal();
@@ -552,20 +547,18 @@ impl Ui {
         );
         Ok(())
     }
-    pub(super) fn handle_request(self: &Rc<Self>, request: PublicRequest) -> anyhow::Result<Value> {
+    pub(super) fn handle_request(self: &Rc<Self>, request: WindowRequest) -> anyhow::Result<Value> {
         match request {
-            PublicRequest::Detach {} => {
+            WindowRequest::Detach {} => {
                 let window = self.window.clone();
                 glib::timeout_add_local_once(Duration::from_millis(50), move || {
                     window.close();
                 });
                 Ok(json!({"ok":true}))
             }
-            PublicRequest::RendererInfo { pane } => {
-                let pane = if pane.is_some() {
-                    let id = pane
-                        .map(|id| self.sessions.borrow().external_pane(None, id))
-                        .transpose()?;
+            WindowRequest::RendererInfo { pane } => {
+                let pane = if let Some(id) = pane {
+                    let id = self.sessions.borrow().external_pane(None, id)?;
                     Some(self.pane(id)?)
                 } else {
                     self.active_pane()
@@ -583,7 +576,7 @@ impl Ui {
                     "viewport": pane.map(|pane| pane.renderer_geometry()),
                 }))
             }
-            PublicRequest::List {} => {
+            WindowRequest::List {} => {
                 let tabs = self.tabs.borrow();
                 let daemon = self.sessions.borrow().default_daemon();
                 Ok(json!({
@@ -624,14 +617,14 @@ impl Ui {
                     })).collect::<Vec<_>>()
                 }))
             }
-            PublicRequest::SearchTabs { query } => {
+            WindowRequest::SearchTabs { query } => {
                 let changing = self.changing.replace(true);
                 self.sidebar_search.set_text(&query);
                 self.changing.set(changing);
                 self.search_changed();
                 Ok(json!({"ok": true}))
             }
-            PublicRequest::Filter { workspace, value } => {
+            WindowRequest::Filter { workspace, value } => {
                 let filter = if let Some(id) = workspace {
                     self.ensure_workspace(id)?;
                     TabFilter::Workspace(id)
@@ -646,7 +639,7 @@ impl Ui {
                 self.set_filter(filter);
                 Ok(json!({"ok": true}))
             }
-            PublicRequest::Focus {
+            WindowRequest::Focus {
                 connection,
                 pane,
                 tab,
@@ -655,7 +648,7 @@ impl Ui {
                 match focus_target(connection.as_deref(), pane, tab, workspace)? {
                     FocusTarget::Pane { connection, id } => {
                         let pane = self.sessions.borrow().external_pane(connection, id)?;
-                        self.pane(Some(pane))?;
+                        self.pane(pane)?;
                         self.jump_to_pane(pane);
                     }
                     FocusTarget::Tab { connection, id } => {
@@ -675,11 +668,11 @@ impl Ui {
                 }
                 Ok(json!({"ok":true}))
             }
-            PublicRequest::Screenshot { path } => {
+            WindowRequest::Screenshot { path } => {
                 self.capture_window(&path)?;
                 Ok(json!({"path":path}))
             }
-            PublicRequest::Resize { width, height } => {
+            WindowRequest::Resize { width, height } => {
                 anyhow::ensure!(
                     WINDOW_WIDTH.contains(&width) && WINDOW_HEIGHT.contains(&height),
                     "Window size is outside the supported range"
@@ -692,7 +685,7 @@ impl Ui {
                 self.resize_window(width, height);
                 Ok(json!({"ok":true}))
             }
-            PublicRequest::Action { name } => {
+            WindowRequest::Action { name } => {
                 let action = self
                     .window
                     .lookup_action(&name)

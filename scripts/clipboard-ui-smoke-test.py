@@ -38,7 +38,7 @@ with (artifacts / "clipboard-ui-smoke.log").open("w") as log, \
             serial += 1
             title = f"MIME_{connection}_{serial}"
             probe.write(sequence + f"\x1b]2;{title}\x07")
-            wait_for(lambda: owner.rpc("_metadata", pane=pane)["meta"]["title"] == title)
+            wait_for(lambda: owner.rpc("metadata", pane=pane)["meta"]["title"] == title)
 
         def formats(expected):
             wait_for(lambda: native.clipboard_formats is not None

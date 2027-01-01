@@ -8,8 +8,7 @@ use gmux_client::{
     ipc,
 };
 use gmux_protocol::control::{
-    Command as LayoutCommand, ExecutionList, ExecutionRequest, ListPane, OutputFormat, PaneRequest,
-    PublicRequest, StopReply, target_option,
+    ExecutionList, ExecutionRequest, ListPane, OutputFormat, Request, StopReply, target_option,
 };
 use gmux_protocol::directory::Directory;
 use serde_json::{Value, json};
@@ -271,7 +270,7 @@ fn stop_daemon(endpoint: &ipc::Endpoint, force: bool) -> anyhow::Result<StopRepl
     }
     let list = || -> anyhow::Result<ExecutionList> {
         Ok(serde_json::from_value(
-            endpoint.call(PublicRequest::List {})?,
+            endpoint.call(Request::from(ExecutionRequest::List {}))?,
         )?)
     };
     // Pane IDs repeat across daemons, so an inherited one counts only on its own.
@@ -286,9 +285,9 @@ fn stop_daemon(endpoint: &ipc::Endpoint, force: bool) -> anyhow::Result<StopRepl
         Ok(panes.filter(|pane| Some(pane.id) != own).collect())
     };
     let idle = own.is_none() || {
-        let panes = others()?.iter().map(|pane| pane.id).collect();
+        let panes = others()?.iter().map(|pane| Some(pane.id)).collect();
         !endpoint
-            .execute(&ExecutionRequest::Busy { panes }, None)?
+            .execute(&ExecutionRequest::Busy { panes }.into(), None)?
             .into_busy()?
     };
     if idle {
@@ -399,37 +398,36 @@ fn run() -> anyhow::Result<ExitCode> {
     } else {
         cli.command.view(remote)?
     };
+    let execution = |request: ExecutionRequest| serde_json::to_value(request);
     let mut request = match cli.command {
         Command::Serve(_) => unreachable!(),
         Command::HistoryLimit {
             max_bytes,
             max_lines,
-        } => serde_json::to_value(
-            gmux_protocol::control::ExecutionRequest::<u64, u64>::Scrollback {
-                max_bytes,
-                max_lines,
-            },
-        )?,
-        Command::Status => serde_json::to_value(PublicRequest::Status {})?,
-        Command::List => serde_json::to_value(PublicRequest::List {})?,
+        } => execution(ExecutionRequest::Scrollback {
+            max_bytes,
+            max_lines,
+        })?,
+        Command::Status => execution(ExecutionRequest::Status {})?,
+        Command::List => execution(ExecutionRequest::List {})?,
         Command::New {
             name,
             directory,
             command,
-        } => serde_json::to_value(LayoutCommand::<u64, u64>::New {
+        } => execution(ExecutionRequest::New {
             name,
             directory,
             command,
         })?,
-        Command::Terminal(command) => command.request()?,
-        Command::Info { pane } => serde_json::to_value(PaneRequest::Metadata { pane })?,
+        Command::Terminal(command) => execution(command.request())?,
+        Command::Info { pane } => execution(ExecutionRequest::Metadata { pane })?,
         Command::Output {
             pane,
             column,
             row,
             html,
             ansi,
-        } => serde_json::to_value(PaneRequest::CommandOutput {
+        } => execution(ExecutionRequest::CommandOutput {
             pane,
             point: column.zip(row),
             formats: if ansi {
@@ -440,7 +438,7 @@ fn run() -> anyhow::Result<ExitCode> {
                 OutputFormat::Text
             },
         })?,
-        Command::Stop { .. } => serde_json::to_value(PublicRequest::Stop {})?,
+        Command::Stop { .. } => execution(ExecutionRequest::Stop { if_idle: false })?,
         Command::RemoteAccess {
             state,
             listen_address,

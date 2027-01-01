@@ -262,7 +262,7 @@ impl Ui {
         if panes.is_empty() {
             return self.close_if_idle(closing, action, focus);
         }
-        self.request_busy(InternalRequest::Busy { panes }, move |ui, result| {
+        self.request_busy(panes, move |ui, result| {
             if let Ok(false) = result {
                 ui.close_if_idle(closing, action, focus);
             } else {
@@ -327,11 +327,8 @@ impl Ui {
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<bool>) + 'static,
     ) {
         let command = match closing {
-            Closing::Pane(id) => TabCommand::Close {
-                pane: Some(id),
-                if_idle,
-            },
-            Closing::Tab(tab) => TabCommand::CloseTab { tab, if_idle },
+            Closing::Pane(id) => ExecutionRequest::Close { pane: id, if_idle },
+            Closing::Tab(tab) => ExecutionRequest::CloseTab { tab, if_idle },
             Closing::Quit => {
                 self.save_session();
                 return self.request_stop(None, if_idle, move |ui, result| match result {
@@ -345,7 +342,7 @@ impl Ui {
                 });
             }
         };
-        self.command(Command::Tab(command), move |ui, result| {
+        self.command(Command::Execution(command), move |ui, result| {
             callback(
                 ui,
                 result.map(|result| !matches!(result.output, CommandOutput::Done { ok: false })),
@@ -433,7 +430,7 @@ impl Ui {
                 let close = close.clone();
                 let focus = ui.focus_serial();
                 ui.command(
-                    Command::Tab(TabCommand::Rename { tab: id, name }),
+                    Command::Execution(ExecutionRequest::Rename { tab: id, name }),
                     move |ui, result| match result {
                         Ok(_) => {
                             let unmoved = ui.unmoved_since(focus);

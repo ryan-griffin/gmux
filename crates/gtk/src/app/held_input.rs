@@ -279,7 +279,7 @@ impl Ui {
             return;
         }
         // The window chose the pane that takes over from a closed one.
-        let took_over = held.closing && held.pane.is_none_or(|pane| self.pane(Some(pane)).is_err());
+        let took_over = held.closing && held.pane.is_none_or(|pane| self.pane(pane).is_err());
         let focus = self.focus_widget();
         let pane = active.filter(|pane| {
             known
@@ -311,7 +311,7 @@ impl Ui {
         let replaced = std::mem::replace(&mut held.replaces_im, true);
         drop(held);
         if !replaced {
-            if let Ok(pane) = self.pane(Some(pane)) {
+            if let Ok(pane) = self.pane(pane) {
                 pane.use_input_method(false);
             }
             im.focus_in();

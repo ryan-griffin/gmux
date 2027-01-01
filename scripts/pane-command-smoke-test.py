@@ -99,7 +99,7 @@ def failed_launches():
         gone.mkdir()
         pane = f.rpc("new", directory=str(gone))["pane"]
         wait_for(lambda: panes(f)[pane]["directory"] == str(gone))
-        before = f.rpc("_state")["execution"]
+        before = f.rpc("state")["execution"]
         for remote in (False, True):
             for program, reason in (("missing-program", "daemon's PATH"), ("/missing/program", "No such file"),
                                     (str(plain), "Permission denied"), ("", "empty program name")):
@@ -111,7 +111,7 @@ def failed_launches():
         result = gmux("split", "--pane", str(pane), "--", "touch", "WRONG", check=False)
         assert result.returncode == 1 and "no longer exists" in result.stderr, result
         assert not (f.home / "WRONG").exists()
-        assert f.rpc("_state")["execution"] == before
+        assert f.rpc("state")["execution"] == before
 
 
 def waits():

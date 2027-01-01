@@ -1,7 +1,7 @@
 //! Typed execution results. Their serialization preserves the control JSON API.
 use super::*;
 
-/// The request selects the reply shape at the socket boundary. Diagnostic status
+/// The request selects the reply shape at the socket boundary. Status and hello
 /// fields remain dynamic because they expose daemon and engine instrumentation.
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -173,84 +173,43 @@ impl ExecutionReply {
     }
 }
 
-impl ExecutionRequest {
-    /// Decode into the request's concrete reply, without constructing a JSON
-    /// object tree for snapshots, clipboard content, or acknowledgements.
-    pub fn decode_reply(&self, bytes: &[u8]) -> anyhow::Result<ExecutionReply> {
-        self.decode_reply_from(bytes, None)
-    }
-    /// TCP peers must also match the identity established during authentication.
-    pub fn decode_reply_from(
+impl Request {
+    /// Decode into the request's concrete reply, without constructing a JSON object tree
+    /// for snapshots, clipboard content, or acknowledgements. TCP peers must also match
+    /// the identity `expected` from authentication.
+    pub fn decode_reply(
         &self,
         bytes: &[u8],
         expected: Option<DaemonId>,
     ) -> anyhow::Result<ExecutionReply> {
-        crate::network::check_response_from(bytes, expected)?;
-        self.decode_payload(bytes)
-    }
-    fn decode_payload(&self, bytes: &[u8]) -> anyhow::Result<ExecutionReply> {
         use ExecutionReply as Reply;
-        Ok(match self {
-            Self::State {}
-            | Self::New { .. }
-            | Self::Split { .. }
-            | Self::Close { .. }
-            | Self::CloseTab { .. }
-            | Self::Rename { .. }
-            | Self::ResetName { .. } => Reply::Snapshot(serde_json::from_slice(bytes)?),
-            Self::List {} => Reply::List(serde_json::from_slice(bytes)?),
-            Self::Status {} => Reply::Status(crate::json::parse(bytes)?),
-            Self::Scrollback { .. } => Reply::Scrollback(serde_json::from_slice(bytes)?),
-            Self::Stop { .. } => Reply::Stopped(serde_json::from_slice(bytes)?),
-            Self::Send { .. } | Self::Key { .. } | Self::Notify { .. } => {
+        use ExecutionRequest as Operation;
+        crate::network::check_response(bytes, expected)?;
+        Ok(match &self.operation {
+            layout if layout.changes_layout() && !self.snapshot => {
+                Reply::Outcome(serde_json::from_slice(bytes)?)
+            }
+            Operation::State {}
+            | Operation::New { .. }
+            | Operation::Split { .. }
+            | Operation::Close { .. }
+            | Operation::CloseTab { .. }
+            | Operation::Rename { .. }
+            | Operation::ResetName { .. } => Reply::Snapshot(serde_json::from_slice(bytes)?),
+            Operation::List {} => Reply::List(serde_json::from_slice(bytes)?),
+            Operation::Hello {} | Operation::Status {} => Reply::Status(crate::json::parse(bytes)?),
+            Operation::Scrollback { .. } => Reply::Scrollback(serde_json::from_slice(bytes)?),
+            Operation::Stop { .. } => Reply::Stopped(serde_json::from_slice(bytes)?),
+            Operation::Send { .. } | Operation::Key { .. } | Operation::Notify { .. } => {
                 Reply::Done(serde_json::from_slice(bytes)?)
             }
-            Self::Busy { .. } => Reply::Busy(serde_json::from_slice(bytes)?),
-            Self::Metadata { .. } => Reply::Metadata(serde_json::from_slice(bytes)?),
-            Self::Read { .. } | Self::CommandOutput { .. } | Self::Copy { .. } => {
+            Operation::Busy { .. } => Reply::Busy(serde_json::from_slice(bytes)?),
+            Operation::Metadata { .. } => Reply::Metadata(serde_json::from_slice(bytes)?),
+            Operation::Read { .. } | Operation::CommandOutput { .. } | Operation::Copy { .. } => {
                 Reply::Content(serde_json::from_slice(bytes)?)
             }
-            Self::Links { .. } => Reply::Links(serde_json::from_slice(bytes)?),
-            Self::Wait { .. } => Reply::Waited(serde_json::from_slice(bytes)?),
-        })
-    }
-}
-
-impl Request {
-    /// Select the control reply without resolving implicit targets. The daemon
-    /// owns Unix target resolution; reply decoding never needs a fabricated ID.
-    pub fn decode_reply(&self, bytes: &[u8]) -> anyhow::Result<ExecutionReply> {
-        crate::network::check_response(bytes)?;
-        use ExecutionReply as Reply;
-        Ok(match self {
-            Self::Execution(request) | Self::Internal(InternalRequest::Execution { request }) => {
-                return request.decode_payload(bytes);
-            }
-            Self::Layout(_) => Reply::Outcome(serde_json::from_slice(bytes)?),
-            Self::Internal(InternalRequest::Command { .. } | InternalRequest::State {}) => {
-                Reply::Snapshot(serde_json::from_slice(bytes)?)
-            }
-            Self::Internal(InternalRequest::Busy { .. }) => {
-                Reply::Busy(serde_json::from_slice(bytes)?)
-            }
-            Self::Internal(InternalRequest::Metadata { .. })
-            | Self::Pane(PaneRequest::Metadata { .. }) => {
-                Reply::Metadata(serde_json::from_slice(bytes)?)
-            }
-            Self::Internal(InternalRequest::Read { .. } | InternalRequest::Copy { .. })
-            | Self::Pane(PaneRequest::Read { .. } | PaneRequest::CommandOutput { .. }) => {
-                Reply::Content(serde_json::from_slice(bytes)?)
-            }
-            Self::Pane(PaneRequest::Links { .. }) => Reply::Links(serde_json::from_slice(bytes)?),
-            Self::Pane(
-                PaneRequest::Send { .. } | PaneRequest::Key { .. } | PaneRequest::Notify { .. },
-            ) => Reply::Done(serde_json::from_slice(bytes)?),
-            Self::Public(PublicRequest::Status {}) => Reply::Status(crate::json::parse(bytes)?),
-            Self::Public(PublicRequest::List {}) => Reply::List(serde_json::from_slice(bytes)?),
-            Self::Public(PublicRequest::Stop {}) => Reply::Stopped(serde_json::from_slice(bytes)?),
-            Self::Internal(InternalRequest::Hello {}) => {
-                anyhow::bail!("Hello is part of connection setup")
-            }
+            Operation::Links { .. } => Reply::Links(serde_json::from_slice(bytes)?),
+            Operation::Wait { .. } => Reply::Waited(serde_json::from_slice(bytes)?),
         })
     }
 }

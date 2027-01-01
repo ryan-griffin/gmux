@@ -2,7 +2,6 @@
 use crate::{incoming, ipc, runtime};
 use anyhow::Context as _;
 use gmux_protocol::{
-    control::InternalRequest,
     model::{CursorStyle, ExecutionSnapshot},
     selection::Selection,
     session::{ScreenSnapshot, SessionUpdate},
@@ -679,7 +678,7 @@ impl SessionManager {
         wake: gmux_platform::unix::ipc::Wake,
         graphics: bool,
     ) -> anyhow::Result<Self> {
-        let hello = endpoint.call(InternalRequest::<u64, u64>::Hello {})?;
+        let hello = endpoint.call(serde_json::json!({"method":"_hello"}))?;
         anyhow::ensure!(
             hello["version"] == transport::VERSION,
             "Incompatible gmux daemon"
@@ -827,8 +826,7 @@ impl SessionManager {
         self.endpoint = endpoint;
     }
     pub fn execution_state(&mut self) -> anyhow::Result<ExecutionSnapshot> {
-        let reply: gmux_protocol::control::CommandReply =
-            serde_json::from_value(self.endpoint.call(InternalRequest::<u64, u64>::State {})?)?;
+        let reply = self.endpoint.state(None)?;
         self.validate_state(&reply)?;
         self.install_metadata(&reply.metadata, reply.revision);
         Ok(reply.execution)

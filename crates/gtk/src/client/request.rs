@@ -1,42 +1,19 @@
 //! Typed operations and destinations retained from the window to its request worker.
 use super::{
-    control::{Command, InternalRequest},
-    model::{DaemonId, PaneRef, TabRef},
+    control::{Command, ExecutionRequest},
+    model::DaemonId,
 };
 use gmux_client::{connections, ipc};
 use gmux_protocol::control as execution;
 
 /// Qualified identities stay intact until routing selects one daemon.
 pub enum Request {
-    Execution(execution::Request<PaneRef, TabRef>),
-    Organization(Command),
+    Execution(ExecutionRequest),
     Configuration(connections::ConfigurationRequest),
 }
-impl From<InternalRequest> for Request {
-    fn from(request: InternalRequest) -> Self {
-        use execution::InternalRequest as E;
-        let request = match request {
-            InternalRequest::Command { command } => match command.into_execution() {
-                Ok(command) => E::Command { command },
-                Err(command) => return Self::Organization(command),
-            },
-            InternalRequest::Hello {} => E::Hello {},
-            InternalRequest::Execution { request } => E::Execution { request },
-            InternalRequest::Busy { panes } => E::Busy { panes },
-            InternalRequest::State {} => E::State {},
-            InternalRequest::Metadata { pane } => E::Metadata { pane },
-            InternalRequest::Copy { pane } => E::Copy {
-                pane,
-                formats: Default::default(),
-            },
-            InternalRequest::Read { pane } => E::Read { pane },
-        };
-        Self::Execution(execution::Request::Internal(request))
-    }
-}
-impl From<execution::PaneRequest<PaneRef>> for Request {
-    fn from(request: execution::PaneRequest<PaneRef>) -> Self {
-        Self::Execution(execution::Request::Pane(request))
+impl From<ExecutionRequest> for Request {
+    fn from(request: ExecutionRequest) -> Self {
+        Self::Execution(request)
     }
 }
 impl From<connections::ConfigurationRequest> for Request {

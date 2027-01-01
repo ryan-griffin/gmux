@@ -881,7 +881,7 @@ app.run()
         titles = {other["pane"]: "Background first", split["pane"]: "Background second"}
         for identifier, title in titles.items():
             fixture.rpc("send", pane=identifier, text=f"printf '\\033]2;{title}\\007'", paste=True, enter=True)
-            wait_for(lambda: fixture.rpc("_metadata", pane=identifier)["meta"]["title"] == title)
+            wait_for(lambda: fixture.rpc("metadata", pane=identifier)["meta"]["title"] == title)
         for window, identifier in ((first, other["pane"]), (second, split["pane"])):
             fixture.rpc("focus", window=window, pane=identifier)
             fixture.rpc("focus", window=window, pane=pane)
@@ -925,13 +925,15 @@ app.run()
             wait_for(merged)
 
     with scenario("batched daemon changes keep tab order consistent in every window"):
-        batch = [fixture.rpc("_command", command=dict(method="new", name=name, directory=str(root)))["result"]
+        batch = [fixture.rpc("new", client=False, name=name, directory=str(root))
                  for name in ("Batch one", "Batch two")]
-        order = [t["id"] for t in fixture.rpc("_state")["session"]["tabs"]]
+        shown = lambda: [t["id"] for t in fixture.rpc("window-state")["session"]["tabs"]]
+        wait_for(lambda: {created["tab"] for created in batch} <= {reference["id"] for reference in shown()})
+        order = shown()
         for window in (first, second):
             wait_for(lambda: [t["reference"] for t in state(window)["tabs"]] == order)
         for created in batch:
-            fixture.rpc("_command", command=dict(method="close-tab", tab=created["tab"]))
+            fixture.rpc("close-tab", client=False, tab=created["tab"])
         for window in (first, second):
             wait_for(lambda: len(state(window)["tabs"]) == 2)
 
@@ -1013,7 +1015,7 @@ app.run()
 
     with scenario("returning to a window keeps alerts unread until its terminal has focus"), WaylandInput() as native:
         def unread():
-            return fixture.rpc("_metadata", pane=pane)["meta"]["unread_sequence"]
+            return fixture.rpc("metadata", pane=pane)["meta"]["unread_sequence"]
         def window_active():
             return fixture.rpc("renderer-info", window=first)["window_active"]
         fixture.rpc("focus", window=first, pane=pane)
@@ -1075,7 +1077,7 @@ app.run()
 
         owner_grid, survivor_grid = requested_grid(first), requested_grid(second)
         assert owner_grid != survivor_grid, "Window fixtures must request different grids"
-        wait_for(lambda: fixture.rpc("_metadata", pane=pane)["meta"]["size"] == owner_grid)
+        wait_for(lambda: fixture.rpc("metadata", pane=pane)["meta"]["size"] == owner_grid)
         # Take focus from the app before closing the owner so the survivor cannot repair
         # its size through a new focus event or a resize request.
         focus_taker = start_focus_taker()
@@ -1084,7 +1086,7 @@ app.run()
             assert focus_taker.poll() is None, "The window with focus exited"
             fixture.rpc("detach", window=first)
             wait_for(lambda: fixture.rpc("status")["local_clients"] == 1)
-            wait_for(lambda: fixture.rpc("_metadata", pane=pane)["meta"]["size"] == survivor_grid,
+            wait_for(lambda: fixture.rpc("metadata", pane=pane)["meta"]["size"] == survivor_grid,
                      message="Closing the size owner did not apply the unfocused survivor's cached grid")
         finally:
             stop_process(focus_taker)

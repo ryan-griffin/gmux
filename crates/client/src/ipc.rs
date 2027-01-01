@@ -6,7 +6,7 @@ use gmux_platform::unix::ipc::{
     Cancellation, CommittedCreation, RequestContext, RequestState, RequestTimeout, Wake,
     companion_path, socket_path,
 };
-use gmux_protocol::control::{ExecutionReply, ExecutionRequest, StopReply};
+use gmux_protocol::control::{CommandReply, ExecutionReply, ExecutionRequest, Request, StopReply};
 use serde_json::Value;
 use std::{
     io::Write,
@@ -197,29 +197,9 @@ impl Endpoint {
     async fn call_inner(&self, body: Value, context: &RequestContext) -> anyhow::Result<Value> {
         match self {
             Self::Unix { control, .. } => Self::call_unix(control, body, context).await,
-            Self::Tcp {
-                address,
-                credentials,
-                daemon,
-            } => {
-                use gmux_protocol::control::{InternalRequest, Request};
-                let request = Request::decode(body)?;
-                if matches!(request, Request::Internal(InternalRequest::Hello {})) {
-                    let deadline = Instant::now() + gmux_protocol::network::TIMEOUT;
-                    let client =
-                        connect_tcp(address, credentials, *daemon, deadline, context).await?;
-                    return Ok(serde_json::json!({
-                        "version": gmux_protocol::transport::VERSION,
-                        "daemon": client.daemon,
-                        "hostname": client.hostname,
-                        "home_directory": gmux_protocol::directory::Directory(client.home_directory),
-                        "machine_kind": client.machine_kind,
-                        "quitting": false,
-                    }));
-                }
-                Ok(serde_json::to_value(
-                    self.execute_control_request_inner(request, context).await?,
-                )?)
+            Self::Tcp { .. } => {
+                let reply = self.execute_inner(&Request::decode(body)?, context).await?;
+                Ok(serde_json::to_value(reply)?)
             }
             Self::Saved { name, daemon } => {
                 Box::pin(
@@ -231,11 +211,11 @@ impl Endpoint {
             }
         }
     }
-    /// Execute the same typed request over Unix or TCP. Mutation replies include
-    /// execution state; callers decide how to display their command results.
+    /// Execute the same typed request over Unix or TCP. Only a local daemon resolves an
+    /// omitted pane.
     pub fn execute(
         &self,
-        request: &gmux_protocol::control::ExecutionRequest,
+        request: &Request,
         cancellation: Option<&Cancellation>,
     ) -> anyhow::Result<ExecutionReply> {
         runtime::block_on(
@@ -244,33 +224,25 @@ impl Endpoint {
     }
     pub async fn execute_async(
         &self,
-        request: &gmux_protocol::control::ExecutionRequest,
+        request: &Request,
         context: &RequestContext,
     ) -> anyhow::Result<ExecutionReply> {
-        runtime::cancellable(
-            context.cancellation.as_ref(),
-            self.execute_inner(request, context),
-        )
-        .await
+        let reply = self.execute_inner(request, context);
+        match &context.state {
+            Some(state) => reply_or_abandon(context.cancellation.as_ref(), state, reply).await,
+            None => runtime::cancellable(context.cancellation.as_ref(), reply).await,
+        }
     }
     async fn execute_inner(
         &self,
-        request: &gmux_protocol::control::ExecutionRequest,
+        request: &Request,
         context: &RequestContext,
     ) -> anyhow::Result<ExecutionReply> {
         match self {
             Self::Unix { control, .. } => {
-                let bytes = Self::call_unix_bytes(
-                    control,
-                    &ExecutionCall {
-                        method: "_execution",
-                        request,
-                    },
-                    context,
-                )
-                .await?;
+                let bytes = Self::call_unix_bytes(control, request, context).await?;
                 gmux_platform::unix::ipc::decode_response(&bytes, |bytes| {
-                    request.decode_reply(bytes)
+                    request.decode_reply(bytes, None)
                 })
             }
             Self::Tcp {
@@ -278,9 +250,27 @@ impl Endpoint {
                 credentials,
                 daemon,
             } => {
-                let deadline = Instant::now() + gmux_protocol::network::CONTROL_TIMEOUT;
+                request.require_pane()?;
+                // The handshake already carries what a local daemon says hello with.
+                let hello = matches!(request.operation, ExecutionRequest::Hello {});
+                let deadline = Instant::now()
+                    + if hello {
+                        gmux_protocol::network::TIMEOUT
+                    } else {
+                        gmux_protocol::network::CONTROL_TIMEOUT
+                    };
                 let mut client =
                     connect_tcp(address, credentials, *daemon, deadline, context).await?;
+                if hello {
+                    return Ok(ExecutionReply::Status(serde_json::json!({
+                        "version": gmux_protocol::transport::VERSION,
+                        "daemon": client.daemon,
+                        "hostname": client.hostname,
+                        "home_directory": gmux_protocol::directory::Directory(client.home_directory),
+                        "machine_kind": client.machine_kind,
+                        "quitting": false,
+                    })));
+                }
                 let state = context
                     .state
                     .clone()
@@ -331,35 +321,13 @@ impl Endpoint {
             None => unix::exchange_bytes(control, body, allow_absent).await,
         }
     }
-    /// Decode a control request at an RPC boundary and carry its typed execution
-    /// reply back to the caller. Unix requests retain daemon-side implicit targets.
-    pub(crate) async fn execute_control_async(
-        &self,
-        body: Value,
-        context: &RequestContext,
-    ) -> anyhow::Result<ExecutionReply> {
-        let request = gmux_protocol::control::Request::decode(body)?;
-        self.request_async(request, context).await
-    }
-    /// Send an already decoded control request without a JSON value round trip.
-    pub async fn request_async(
-        &self,
-        request: gmux_protocol::control::Request,
-        context: &RequestContext,
-    ) -> anyhow::Result<ExecutionReply> {
-        let reply = self.execute_control_request_inner(request, context);
-        match &context.state {
-            Some(state) => reply_or_abandon(context.cancellation.as_ref(), state, reply).await,
-            None => runtime::cancellable(context.cancellation.as_ref(), reply).await,
-        }
-    }
     /// Create a tab or pane and run `on_created` as soon as it is live.
     /// Its result does not wait for the daemon's save, and is returned even when the
     /// reply never arrives. Canceling a request that was already sent waits briefly for
     /// its receipt, because the daemon may still create the tab.
     pub async fn create_async<F: Future>(
         &self,
-        request: gmux_protocol::control::Request,
+        request: &Request,
         context: &RequestContext,
         on_created: impl FnOnce(CommittedCreation) -> F,
     ) -> anyhow::Result<(anyhow::Result<ExecutionReply>, F::Output)> {
@@ -377,7 +345,7 @@ impl Endpoint {
             cancellation: None,
             state: Some(state.clone()),
         };
-        let mut reply = std::pin::pin!(self.execute_control_request_inner(request, &exchange));
+        let mut reply = std::pin::pin!(self.execute_inner(request, &exchange));
         let abandoned = async {
             match &context.cancellation {
                 Some(cancellation) => cancellation.cancelled().await,
@@ -404,27 +372,6 @@ impl Endpoint {
         };
         Ok((reply, result))
     }
-    async fn execute_control_request_inner(
-        &self,
-        request: gmux_protocol::control::Request,
-        context: &RequestContext,
-    ) -> anyhow::Result<ExecutionReply> {
-        if let Self::Unix { control, .. } = self {
-            let bytes = Self::call_unix_bytes(control, &request, context).await?;
-            return gmux_platform::unix::ipc::decode_response(&bytes, |bytes| {
-                request.decode_reply(bytes)
-            });
-        }
-        let (request, output_only) = request.into_execution(|pane| {
-            pane.context("Remote pane requests require an explicit pane field")
-        })?;
-        let reply = self.execute_inner(&request, context).await?;
-        Ok(if output_only {
-            ExecutionReply::Outcome(command_outcome(reply.into_snapshot()?))
-        } else {
-            reply
-        })
-    }
     /// Return None only when the Unix socket is absent or refuses the connection.
     /// Once connected, every request or reply failure remains an error.
     pub(crate) async fn call_unix_if_running(
@@ -443,50 +390,42 @@ impl Endpoint {
     pub async fn state_async(
         &self,
         cancellation: Option<&Cancellation>,
-    ) -> anyhow::Result<gmux_protocol::control::CommandReply> {
+    ) -> anyhow::Result<CommandReply> {
         self.execute_async(
-            &ExecutionRequest::State {},
+            &ExecutionRequest::State {}.into(),
             &RequestContext::from_cancellation(cancellation),
         )
         .await?
         .into_snapshot()
     }
 
-    pub fn state(
-        &self,
-        cancellation: Option<&Cancellation>,
-    ) -> anyhow::Result<gmux_protocol::control::CommandReply> {
+    pub fn state(&self, cancellation: Option<&Cancellation>) -> anyhow::Result<CommandReply> {
         runtime::block_on(self.state_async(cancellation))
     }
-    /// Apply a layout command and receive its typed result and execution state.
+    /// Change tabs or panes and receive the typed result and execution state.
     pub fn command(
         &self,
-        command: gmux_protocol::control::Command,
+        operation: ExecutionRequest,
         cancellation: Option<&Cancellation>,
-    ) -> anyhow::Result<gmux_protocol::control::CommandReply> {
-        runtime::block_on(self.command_async(command, cancellation))
+    ) -> anyhow::Result<CommandReply> {
+        runtime::block_on(self.command_async(operation, cancellation))
     }
     pub async fn command_async(
         &self,
-        command: gmux_protocol::control::Command,
+        operation: ExecutionRequest,
         cancellation: Option<&Cancellation>,
-    ) -> anyhow::Result<gmux_protocol::control::CommandReply> {
-        let context = RequestContext::from_cancellation(cancellation);
-        runtime::cancellable(cancellation, self.command_inner(command, &context)).await
-    }
-    async fn command_inner(
-        &self,
-        command: gmux_protocol::control::Command,
-        context: &RequestContext,
-    ) -> anyhow::Result<gmux_protocol::control::CommandReply> {
-        self.execute_control_request_inner(
-            gmux_protocol::control::Request::Internal(
-                gmux_protocol::control::InternalRequest::Command { command },
-            ),
-            context,
-        )
-        .await?
-        .into_snapshot()
+    ) -> anyhow::Result<CommandReply> {
+        anyhow::ensure!(
+            operation.changes_layout(),
+            "This request does not change tabs or panes"
+        );
+        let request = Request {
+            operation,
+            snapshot: true,
+        };
+        self.execute_async(&request, &RequestContext::from_cancellation(cancellation))
+            .await?
+            .into_snapshot()
     }
     /// Stop execution and return after this daemon has shut down. With `if_idle`, a
     /// busy pane keeps it running and the reply's `ok` is false.
@@ -513,7 +452,7 @@ impl Endpoint {
             }
             Self::Tcp { .. } => self
                 .execute_async(
-                    &gmux_protocol::control::ExecutionRequest::Stop { if_idle },
+                    &ExecutionRequest::Stop { if_idle }.into(),
                     &RequestContext::from_cancellation(cancellation),
                 )
                 .await?
@@ -540,11 +479,7 @@ impl Endpoint {
         &self,
         daemon: gmux_protocol::model::DaemonId,
         graphics: bool,
-    ) -> anyhow::Result<(
-        io::Socket,
-        io::Buffered,
-        gmux_protocol::control::CommandReply,
-    )> {
+    ) -> anyhow::Result<(io::Socket, io::Buffered, CommandReply)> {
         let attach = gmux_protocol::transport::StreamRequest::connection(
             gmux_protocol::transport::StreamCommand::Attach {
                 version: gmux_protocol::transport::VERSION,
@@ -609,16 +544,6 @@ impl Endpoint {
         }
     }
 }
-/// Reduce an execution snapshot to the public command result at the client boundary.
-fn command_outcome(
-    reply: gmux_protocol::control::CommandReply,
-) -> gmux_protocol::control::CommandOutcome {
-    gmux_protocol::control::CommandOutcome {
-        daemon: reply.daemon,
-        result: reply.result,
-    }
-}
-
 /// Wait for a reply until canceled, then report whether the request may have run.
 async fn reply_or_abandon<T>(
     cancellation: Option<&Cancellation>,
@@ -659,12 +584,6 @@ async fn connect_tcp(
         return Err(RequestTimeout::not_started().into());
     }
     Ok(client)
-}
-
-#[derive(serde::Serialize)]
-struct ExecutionCall<'a> {
-    method: &'static str,
-    request: &'a ExecutionRequest,
 }
 
 /// A direct daemon stream over a Unix socket or TCP.
@@ -775,7 +694,7 @@ impl Client<ExecutionReply> {
             let endpoint = endpoint.clone();
             async move {
                 endpoint
-                    .execute_control_async(request, &RequestContext::default())
+                    .execute_async(&Request::decode(request)?, &RequestContext::default())
                     .await
             }
         })
@@ -1017,7 +936,7 @@ mod tests {
     fn request_async_carries_state_deadline_and_rejects_expired_state_without_connecting() {
         use gmux_platform::unix::ipc::{RequestState, TimeoutOutcome};
         use gmux_protocol::{
-            control::{Command, CommandOutcome, CommandOutput, CommandResult, Request, TabCommand},
+            control::{CommandOutcome, CommandOutput, CommandResult},
             model::DaemonId,
         };
         use std::time::Instant;
@@ -1050,11 +969,11 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let endpoint = Endpoint::unix(path.clone(), companion_at(&path, ".stream"));
         let make_request = || {
-            Request::Layout(Command::Tab(TabCommand::Split {
+            Request::from(ExecutionRequest::Split {
                 command: Vec::new(),
                 pane: Some(7),
                 down: false,
-            }))
+            })
         };
 
         runtime::block_on(async {
@@ -1066,7 +985,7 @@ mod tests {
                 )),
             };
             let err = endpoint
-                .request_async(make_request(), &expired)
+                .execute_async(&make_request(), &expired)
                 .await
                 .err()
                 .unwrap();
@@ -1091,7 +1010,7 @@ mod tests {
             let client_endpoint = endpoint.clone();
             let client = tokio::spawn(async move {
                 client_endpoint
-                    .request_async(make_request(), &forwarded)
+                    .execute_async(&make_request(), &forwarded)
                     .await
             });
             let (mut peer, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())

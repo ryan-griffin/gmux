@@ -1,4 +1,3 @@
-use super::super::control::InternalRequest;
 use super::*;
 use crate::model::Layout;
 use gmux_client::remote::SessionManager;
@@ -450,7 +449,7 @@ fn routing_rejects_removed_connections_while_views_retain_references() {
     f.hub.origins.remove(&remote);
     // Presentation and pending callbacks can keep these references past removal.
     for command in [
-        Command::Tab(TabCommand::CloseTab {
+        Command::Execution(ExecutionRequest::CloseTab {
             tab,
             if_idle: false,
         }),
@@ -473,7 +472,7 @@ fn routing_rejects_removed_connections_while_views_retain_references() {
     }
     assert_eq!(
         f.hub
-            .route_request(InternalRequest::Read { pane: Some(pane) })
+            .route_request(ExecutionRequest::Links { pane })
             .err()
             .unwrap()
             .to_string(),
@@ -501,27 +500,27 @@ fn pane_routing_requires_one_connection_and_valid_qualified_ids() {
     };
     let route = f
         .hub
-        .route_request(InternalRequest::Busy {
+        .route_request(ExecutionRequest::Busy {
             panes: vec![remote, other],
         })
         .unwrap();
     assert!(matches!(route, RoutedRequest::Execution {
         target: Target::Remote { name, daemon },
-        request: execution::Request::Internal(execution::InternalRequest::Busy { panes }),
+        request: execution::Request { operation: ExecutionRequest::Busy { panes }, .. },
         ..
-    } if name == "host-1" && daemon == f.ids[1] && panes == [2, 3]));
+    } if name == "host-1" && daemon == f.ids[1] && panes == [Some(2), Some(3)]));
     let route = f
         .hub
-        .route_request(InternalRequest::Busy { panes: vec![] })
+        .route_request(ExecutionRequest::Busy { panes: vec![] })
         .unwrap();
     assert!(matches!(route, RoutedRequest::Execution {
         target: Target::Local(daemon),
-        request: execution::Request::Internal(execution::InternalRequest::Busy { panes }),
+        request: execution::Request { operation: ExecutionRequest::Busy { panes }, .. },
         ..
     } if daemon == f.ids[0] && panes.is_empty()));
     assert_eq!(
         f.hub
-            .route_request(InternalRequest::Busy {
+            .route_request(ExecutionRequest::Busy {
                 panes: vec![local, remote]
             })
             .err()
@@ -529,23 +528,21 @@ fn pane_routing_requires_one_connection_and_valid_qualified_ids() {
             .to_string(),
         "Panes belong to different connections"
     );
-    // Explicit execution requests must resolve their nested selectors, too.
     let route = f
         .hub
-        .route_request(InternalRequest::Execution {
-            request: execution::ExecutionRequest::Read {
-                pane: remote,
-                ansi: true,
-                start: Some(1),
-                end: Some(2),
-            },
+        .route_request(ExecutionRequest::Read {
+            pane: remote,
+            ansi: true,
+            start: Some(1),
+            end: Some(2),
         })
         .unwrap();
     assert!(matches!(route, RoutedRequest::Execution {
         target: Target::Remote { daemon, .. },
-        request: execution::Request::Internal(execution::InternalRequest::Execution {
-            request: execution::ExecutionRequest::Read { pane: 2, ansi: true, start: Some(1), end: Some(2) },
-        }),
+        request: execution::Request {
+            operation: ExecutionRequest::Read { pane: Some(2), ansi: true, start: Some(1), end: Some(2) },
+            snapshot: false,
+        },
         ..
     } if daemon == f.ids[1]));
 }
@@ -621,7 +618,7 @@ fn prepared_remote_commands_keep_their_identity_when_names_are_reassigned() {
     let route = f
         .hub
         .route_command(
-            Command::Tab(TabCommand::CloseTab {
+            Command::Execution(ExecutionRequest::CloseTab {
                 tab,
                 if_idle: false,
             }),
@@ -1106,7 +1103,7 @@ fn socket_selectors_qualify_by_kind_and_connection_before_routing() {
         id: 2,
     };
     let raw = || {
-        Command::Tab(execution::TabCommand::Close {
+        Command::Execution(ExecutionRequest::Close {
             pane: Some(2),
             if_idle: false,
         })
@@ -1117,7 +1114,7 @@ fn socket_selectors_qualify_by_kind_and_connection_before_routing() {
         .unwrap();
     assert_eq!(destination, Some(remote));
     assert!(
-        matches!(command, Command::Tab(TabCommand::Close { pane: Some(pane), .. }) if pane == remote_pane)
+        matches!(command, Command::Execution(ExecutionRequest::Close { pane, .. }) if pane == remote_pane)
     );
     let RoutedRequest::Execution {
         target, request, ..
@@ -1128,9 +1125,9 @@ fn socket_selectors_qualify_by_kind_and_connection_before_routing() {
     assert_eq!(target.daemon(), remote);
     assert_eq!(
         serde_json::to_value(request).unwrap(),
-        json!({"method":"_command","command":{"method":"close","pane":2}})
+        json!({"method":"close","pane":2,"snapshot":true})
     );
-    let implicit = Command::Tab(execution::TabCommand::Close {
+    let implicit = Command::Execution(ExecutionRequest::Close {
         pane: None,
         if_idle: false,
     });
@@ -1141,7 +1138,7 @@ fn socket_selectors_qualify_by_kind_and_connection_before_routing() {
     );
     assert!(
         f.hub
-            .route_request(InternalRequest::Busy {
+            .route_request(ExecutionRequest::Busy {
                 panes: vec![local_pane, remote_pane]
             })
             .is_err()

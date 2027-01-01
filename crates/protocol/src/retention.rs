@@ -116,13 +116,6 @@ mod tests {
             max_bytes: Limit::Count(128),
             max_lines: Limit::Count(42),
         };
-        let decode = |value| {
-            Request::decode(value)
-                .unwrap()
-                .into_execution(|_| unreachable!())
-                .unwrap()
-                .0
-        };
         for (fields, expected) in [
             (json!({}), current),
             (json!({"max_bytes": 128, "max_lines": 42}), current),
@@ -150,7 +143,7 @@ mod tests {
         ] {
             let mut wire = fields;
             wire["method"] = json!("scrollback");
-            let request = decode(wire);
+            let request = Request::decode(wire).unwrap().operation;
             let mutates = request.mutates_state();
             let ExecutionRequest::Scrollback {
                 max_bytes,
@@ -188,6 +181,5 @@ mod tests {
                 .update(Some(Limit::Count(0)), Some(Limit::Count(usize::MAX)))
                 .is_err()
         );
-        assert!(Request::decode(json!({"method":"_execution", "request":{"method":"scrollback", "max_bytes":0}, "unexpected":true})).is_err());
     }
 }

@@ -59,7 +59,7 @@ impl WaitCommand {
             reject_destination(&request)?;
             let daemon = take_expected_daemon(&mut request)?;
             match serde_json::from_value(request)? {
-                ExecutionRequest::<u64, u64>::Wait { pane, text } => Ok(Self {
+                ExecutionRequest::<u64>::Wait { pane, text } => Ok(Self {
                     wait: Wait { pane, text, daemon },
                     timeout: None,
                 }),

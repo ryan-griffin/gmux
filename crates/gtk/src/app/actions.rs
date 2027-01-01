@@ -363,7 +363,7 @@ impl Ui {
         {
             return;
         }
-        self.run_command(Command::Tab(TabCommand::ResetName { tab: id }));
+        self.run_command(Command::Execution(ExecutionRequest::ResetName { tab: id }));
     }
 }
 

@@ -49,7 +49,7 @@ class History(Client):
         frame = self.packet(lambda header: header["frame"] is not None)["frame"]
         self.send("select", start=[0, 0], end=[frame["cols"] - 1, frame["scrollback"]["total"] - 1])
         self.packet(lambda header: header["selection"] is not None)
-        return self.fixture.rpc("_copy", pane=self.pane)["text"]
+        return self.fixture.rpc("copy", pane=self.pane)["text"]
 
 
 with AppFixture({"appearance": "dark"}, prefix="gmux-scrollback-") as fixture, (artifacts / "scrollback-smoke.log").open("w") as log:

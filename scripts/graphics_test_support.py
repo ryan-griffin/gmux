@@ -40,7 +40,7 @@ while True:
     number += 1
 """)
     fixture.rpc("send", pane=pane, enter=True, text=shlex.join([sys.executable, str(probe)]))
-    wait_for(lambda: fixture.rpc("_metadata", pane=pane)["meta"]["title"] == "PROBE_READY")
+    wait_for(lambda: fixture.rpc("metadata", pane=pane)["meta"]["title"] == "PROBE_READY")
     number = 0
 
     def exchange(data, reply=b"", *, mark=True):

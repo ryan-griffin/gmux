@@ -73,14 +73,14 @@ with (artifacts / "clipboard-read-ui-smoke.log").open("w") as log, Accessibility
             with scenario(f"{connection} MIME reads preserve binary HTML without rendering it"):
                 html = b"<b>raw</b>\0tail"
                 probe.write(kitty_write([("text/html", html)]) + "\x1b]2;HTML_OFFER\x07")
-                wait_for(lambda: owner.rpc("_metadata", pane=pane)["meta"]["title"] == "HTML_OFFER")
+                wait_for(lambda: owner.rpc("metadata", pane=pane)["meta"]["title"] == "HTML_OFFER")
                 probe.write("\x1b]5522;type=read;dGV4dC9odG1s\x1b\\")
                 click("Allow Once")
                 wait_for(lambda: base64.b64encode(html) in probe.bytes())
 
             with scenario(f"{connection} a genuine paste authorizes one follow-up without another prompt"):
                 probe.write("\x1b[?5522h\x1b]2;PASTE_MODE\x07")
-                wait_for(lambda: owner.rpc("_metadata", pane=pane)["meta"]["title"] == "PASTE_MODE")
+                wait_for(lambda: owner.rpc("metadata", pane=pane)["meta"]["title"] == "PASTE_MODE")
                 native.set_clipboard_text("PASTEGRANT")
                 desktop.rpc("action", name="paste")
                 event = wait_for(lambda: probe.bytes() if b":pw=" in probe.bytes() else None)
@@ -91,7 +91,7 @@ with (artifacts / "clipboard-read-ui-smoke.log").open("w") as log, Accessibility
 
             with scenario(f"{connection} ordinary paste streams a full bounded text value"):
                 probe.write("\x1b[?5522l\x1b]2;TEXT_MODE\x07")
-                wait_for(lambda: owner.rpc("_metadata", pane=pane)["meta"]["title"] == "TEXT_MODE")
+                wait_for(lambda: owner.rpc("metadata", pane=pane)["meta"]["title"] == "TEXT_MODE")
                 text = "x" * (4 * 1024 * 1024)
                 native.set_clipboard_text(text)
                 before = len(probe.bytes())
@@ -164,7 +164,7 @@ with (artifacts / "clipboard-read-ui-smoke.log").open("w") as log, Accessibility
             try:
                 for rich in (False, True):
                     b.write(("\x1b[?5522h" if rich else "\x1b[?5522l") + f"\x1b]2;SPLIT_MODE_{rich}\x07")
-                    wait_for(lambda: owner.rpc("_metadata", pane=other)["meta"]["title"] == f"SPLIT_MODE_{rich}")
+                    wait_for(lambda: owner.rpc("metadata", pane=other)["meta"]["title"] == f"SPLIT_MODE_{rich}")
                     transfers.clear()
                     before_a, before_b = len(a.bytes()), len(b.bytes())
                     a.write("\x1b]52;c;?\x07\x1b[5n")
@@ -199,7 +199,7 @@ with (artifacts / "clipboard-read-ui-smoke.log").open("w") as log, Accessibility
                 title = f"IMAGE_CLIPBOARD_{operation}"
                 mode = "\x1b[?5522h" if operation == "kitty" else "\x1b[?5522l"
                 probe.write(mode + f"\x1b]2;{title}\x07")
-                wait_for(lambda: desktop.rpc("_metadata", pane=pane)["meta"]["title"] == title)
+                wait_for(lambda: desktop.rpc("metadata", pane=pane)["meta"]["title"] == title)
                 text = "IMAGE_PASTE " + title
                 native.set_clipboard_text(text)
                 before, stream_bytes = len(probe.bytes()), proxy.reply_bytes

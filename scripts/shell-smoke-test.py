@@ -281,7 +281,7 @@ for shell, options in [("bash", {}), ("bash", dict(array=True)),
 
 
 def busy_state(shell, integration):
-    """Closing a pane asks for confirmation exactly when `_busy` reports true."""
+    """Closing a pane asks for confirmation exactly when `busy` reports true."""
     executable = shutil.which(shell)
     assert executable, f"Install {shell} to run the shell integration suite"
     label = f"{shell}, integration={integration}:"
@@ -295,7 +295,7 @@ def busy_state(shell, integration):
         (f.home / "wait.sh").write_text("echo READY\nsleep 100\n")
         f.start(binary, "serve", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait_for(lambda: f.rpc("status"))
-        busy = lambda: f.rpc("_busy", panes=[pane])["busy"]
+        busy = lambda: f.rpc("busy", panes=[pane])["busy"]
         shows = lambda text: text in f.rpc("read", pane=pane)["text"].splitlines()
 
         at_prompt = lambda: f.rpc("read", pane=pane)["text"].rstrip().endswith("GMUX-PROMPT>")

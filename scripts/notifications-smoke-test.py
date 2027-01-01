@@ -102,7 +102,7 @@ with AppFixture(dict(desktop_notifications=True), prefix="gmux-notifications-",
             bus.call_sync("dev.gmux.Gmux", "/dev/gmux/Gmux", "org.gtk.Actions", "Activate",
                           GLib.Variant("(sava{sv})", ("focus-notification", [GLib.Variant("(st)", target)], {})),
                           None, Gio.DBusCallFlags.NONE, 3000)
-            wait_for(lambda: rpc("_metadata", pane=background["pane"])["meta"]["unread_sequence"] == 0)
+            wait_for(lambda: rpc("metadata", pane=background["pane"])["meta"]["unread_sequence"] == 0)
             assert not tab(background["tab"])["unread"]
             rpc("focus", pane=foreground["pane"])
             detach()
@@ -127,18 +127,18 @@ with AppFixture(dict(desktop_notifications=True), prefix="gmux-notifications-",
             sequence = header["meta"]["unread_sequence"]
             rpc("notify", pane=queued, message="NEWER_ALERT")
             stream.send("mark-read", through=sequence)
-            newer = wait_for(lambda: (value := rpc("_metadata", pane=queued)["meta"]["unread_sequence"]) > sequence and value)
+            newer = wait_for(lambda: (value := rpc("metadata", pane=queued)["meta"]["unread_sequence"]) > sequence and value)
             time.sleep(0.1)
-            assert rpc("_metadata", pane=queued)["meta"]["unread_sequence"] == newer, "A stale acknowledgement must preserve a new alert"
+            assert rpc("metadata", pane=queued)["meta"]["unread_sequence"] == newer, "A stale acknowledgement must preserve a new alert"
             stream.send("mark-read", through=newer)
-            wait_for(lambda: rpc("_metadata", pane=queued)["meta"]["unread_sequence"] == 0)
+            wait_for(lambda: rpc("metadata", pane=queued)["meta"]["unread_sequence"] == 0)
             stream.close()
             stream = None
             wait_for(lambda: not rpc("status")["local_clients"])
 
             previous = newer
             send(queued, "for i in $(seq 0 99); do printf '\\033]777;notify;Build;osc-%s\\007' \"$i\"; done")
-            wait_for(lambda: rpc("_metadata", pane=queued)["meta"]["unread_sequence"] >= previous + 100)
+            wait_for(lambda: rpc("metadata", pane=queued)["meta"]["unread_sequence"] >= previous + 100)
             header = attach_stream()
             assert header["notifications"] == [dict(title="Build", body=f"osc-{i}") for i in range(36, 100)], header
             stream.close()

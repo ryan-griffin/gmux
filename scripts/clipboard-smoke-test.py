@@ -49,7 +49,7 @@ with (artifacts / "clipboard-smoke.log").open("w") as log, AppFixture() as fixtu
             assert actual == expected, (actual, expected)
 
         check_replies()
-        assert fixture.rpc("_metadata", pane=query_probe.pane)["meta"]["title"] == "QUERY_TITLE"
+        assert fixture.rpc("metadata", pane=query_probe.pane)["meta"]["title"] == "QUERY_TITLE"
         for endpoint in (None, address):
             peer = Client(fixture, query_probe.pane, address=endpoint)
             try:
@@ -102,7 +102,7 @@ with (artifacts / "clipboard-smoke.log").open("w") as log, AppFixture() as fixtu
         serial += 1
         title = f"CLIPBOARD_{serial}"
         probe.write(data + f"\x1b]2;{title}\x07")
-        wait_for(lambda: fixture.rpc("_metadata", pane=pane)["meta"]["title"] == title)
+        wait_for(lambda: fixture.rpc("metadata", pane=pane)["meta"]["title"] == title)
 
     def take(peer):
         barrier(peer)
@@ -318,7 +318,7 @@ with (artifacts / "clipboard-smoke.log").open("w") as log, AppFixture() as fixtu
             probe.burst([chunk] * 80, .005, wait=False)
             input_began = time.monotonic()
             fixture.rpc("send", pane=responsive, text="printf '\\033]2;PTY_RESPONSIVE\\007'", enter=True)
-            wait_for(lambda: fixture.rpc("_metadata", pane=responsive)["meta"]["title"] == "PTY_RESPONSIVE")
+            wait_for(lambda: fixture.rpc("metadata", pane=responsive)["meta"]["title"] == "PTY_RESPONSIVE")
             measurements["other_pty_input_seconds_during_flood"] = time.monotonic() - input_began
             probe.wait_applied()
             wait_for(lambda: fixture.rpc("status")["local_clients"] == 0)

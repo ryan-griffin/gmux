@@ -1,6 +1,6 @@
 use super::*;
 use gmux_protocol::{
-    control::{Command, CommandOutput, CommandReply, TabCommand},
+    control::CommandOutput,
     model::{DaemonId, MachineKind},
     network::{ConnectionInfo, Handshake, read_json, write_json},
 };
@@ -53,8 +53,10 @@ fn peer(tcp: bool, replies: Vec<Value>) -> (Endpoint, std::thread::JoinHandle<()
                 )
                 .unwrap();
                 let request = read_json(&mut reader, 4096).unwrap();
-                assert_ne!(request["method"], "_execution");
                 if !reply.is_null() {
+                    // Snapshots cost the daemon and network more, so clients ask for them.
+                    let snapshot = request["snapshot"] == true || request["method"] == "state";
+                    assert_eq!(snapshot, reply.get("revision").is_some());
                     write_json(&mut socket, &reply).unwrap();
                 }
             }
@@ -96,11 +98,11 @@ fn sync_async_and_queued_execution_preserve_payloads_and_errors_on_both_transpor
         let (endpoint, server) = peer(tcp, replies);
         let reply = endpoint
             .command(
-                Command::Tab(TabCommand::Split {
+                ExecutionRequest::Split {
                     command: Vec::new(),
                     pane: Some(7),
                     down: false,
-                }),
+                },
                 None,
             )
             .unwrap();
@@ -118,10 +120,11 @@ fn sync_async_and_queued_execution_preserve_payloads_and_errors_on_both_transpor
             let reply = endpoint
                 .execute_async(
                     &ExecutionRequest::CommandOutput {
-                        pane: 7,
+                        pane: Some(7),
                         point: None,
                         formats: gmux_protocol::control::OutputFormat::TextHtml,
-                    },
+                    }
+                    .into(),
                     &RequestContext::default(),
                 )
                 .await
@@ -135,9 +138,10 @@ fn sync_async_and_queued_execution_preserve_payloads_and_errors_on_both_transpor
         let reply = endpoint
             .execute(
                 &ExecutionRequest::Copy {
-                    pane: 7,
+                    pane: Some(7),
                     formats: Default::default(),
-                },
+                }
+                .into(),
                 None,
             )
             .unwrap();
@@ -147,11 +151,12 @@ fn sync_async_and_queued_execution_preserve_payloads_and_errors_on_both_transpor
         let reply = endpoint
             .execute(
                 &ExecutionRequest::Send {
-                    pane: 7,
+                    pane: Some(7),
                     text: "input".into(),
                     paste: false,
                     enter: false,
-                },
+                }
+                .into(),
                 None,
             )
             .unwrap();
@@ -160,9 +165,9 @@ fn sync_async_and_queued_execution_preserve_payloads_and_errors_on_both_transpor
         let ids: Vec<_> = (0..3)
             .map(|_| {
                 client
-                    .request(gmux_protocol::control::InternalRequest::<u64, u64>::Busy {
-                        panes: vec![7],
-                    })
+                    .request(Request::from(ExecutionRequest::Busy {
+                        panes: vec![Some(7)],
+                    }))
                     .unwrap()
             })
             .collect();
@@ -181,7 +186,7 @@ fn sync_async_and_queued_execution_preserve_payloads_and_errors_on_both_transpor
             endpoint.stop(false, None)
         } else {
             endpoint
-                .execute(&ExecutionRequest::Stop { if_idle: false }, None)
+                .execute(&ExecutionRequest::Stop { if_idle: false }.into(), None)
                 .unwrap()
                 .into_stopped()
         }
@@ -199,22 +204,18 @@ fn command_outcomes_keep_warnings_and_rpc_json_keeps_qualified_identity() {
     for tcp in [false, true] {
         let daemon = DaemonId::from_bytes([1; 16]);
         let outcome = json!({"daemon":daemon,"pane":7,"warning":"Could not save execution"});
-        let wire = if tcp {
-            serde_json::to_value(snapshot(daemon)).unwrap()
-        } else {
-            outcome.clone()
+        let (endpoint, server) = peer(tcp, vec![outcome.clone(), json!({"error":"Cannot split"})]);
+        let command = || ExecutionRequest::Split {
+            command: Vec::new(),
+            pane: Some(7),
+            down: false,
         };
-        let (endpoint, server) = peer(tcp, vec![wire, json!({"error":"Cannot split"})]);
-        let command = || {
-            Command::<u64, u64>::Tab(TabCommand::Split {
-                command: Vec::new(),
-                pane: Some(7),
-                down: false,
-            })
-        };
-        assert_eq!(endpoint.call(command()).unwrap(), outcome);
+        assert_eq!(endpoint.call(Request::from(command())).unwrap(), outcome);
         assert_eq!(
-            endpoint.call(command()).unwrap_err().to_string(),
+            endpoint
+                .call(Request::from(command()))
+                .unwrap_err()
+                .to_string(),
             "Cannot split"
         );
         server.join().unwrap();
@@ -240,16 +241,20 @@ fn tcp_reply_identity_is_checked_after_the_authenticated_handshake() {
         ExecutionRequest::Status {},
         ExecutionRequest::Notify {
             title: "Job".into(),
-            pane: 7,
+            pane: Some(7),
             message: "hello".into(),
         },
         ExecutionRequest::Copy {
-            pane: 7,
+            pane: Some(7),
             formats: Default::default(),
         },
     ] {
         assert_eq!(
-            endpoint.execute(&request, None).err().unwrap().to_string(),
+            endpoint
+                .execute(&request.into(), None)
+                .err()
+                .unwrap()
+                .to_string(),
             "Remote connection identity changed"
         );
     }
@@ -261,12 +266,10 @@ fn canceled_commands_do_not_resolve_or_connect_to_saved_endpoints() {
     let endpoint = Endpoint::remote("missing connection".into(), None);
     let cancellation = Cancellation::default();
     cancellation.cancel();
-    let command = || {
-        Command::Tab(TabCommand::Split {
-            command: Vec::new(),
-            pane: Some(7),
-            down: false,
-        })
+    let command = || ExecutionRequest::Split {
+        command: Vec::new(),
+        pane: Some(7),
+        down: false,
     };
     assert_eq!(
         endpoint
@@ -278,7 +281,7 @@ fn canceled_commands_do_not_resolve_or_connect_to_saved_endpoints() {
     );
     assert_eq!(
         endpoint
-            .call_cancellable(command(), &cancellation)
+            .call_cancellable(Request::from(command()), &cancellation)
             .err()
             .unwrap()
             .to_string(),
@@ -294,50 +297,39 @@ fn unix_control_replies_do_not_require_resolving_implicit_targets() {
         vec![
             serde_json::to_value(snapshot(daemon)).unwrap(),
             json!({"text":"implicit target"}),
-            json!({"text":"public target"}),
             json!({"error":"Daemon rejected the directory"}),
         ],
     );
     endpoint
         .command(
-            Command::Tab(TabCommand::Split {
+            ExecutionRequest::Split {
                 command: Vec::new(),
                 pane: None,
                 down: false,
-            }),
+            },
             None,
         )
         .unwrap();
     let mut client = endpoint.client(Wake::new().unwrap());
     client
-        .request(gmux_protocol::control::InternalRequest::<u64, u64>::Read { pane: None })
-        .unwrap();
-    client
-        .request(gmux_protocol::control::PaneRequest::<u64>::Read {
+        .request(Request::from(ExecutionRequest::Read {
             pane: None,
             ansi: false,
             start: None,
             end: None,
-        })
+        }))
         .unwrap();
     client
-        .request(
-            gmux_protocol::control::InternalRequest::<u64, u64>::Execution {
-                request: ExecutionRequest::New {
-                    command: Vec::new(),
-                    directory: Some("relative".into()),
-                    name: None,
-                },
-            },
-        )
+        .request(Request::from(ExecutionRequest::New {
+            command: Vec::new(),
+            directory: Some("relative".into()),
+            name: None,
+        }))
         .unwrap();
     client.join();
     let mut replies = client.replies();
     assert!(
         matches!(replies.next().unwrap().1.unwrap(), ExecutionReply::Content(content) if content.text == "implicit target")
-    );
-    assert!(
-        matches!(replies.next().unwrap().1.unwrap(), ExecutionReply::Content(content) if content.text == "public target")
     );
     assert_eq!(
         replies.next().unwrap().1.err().unwrap().to_string(),
@@ -365,7 +357,7 @@ fn unix_control_paths_decode_structured_timeout_outcomes() {
     let Endpoint::Unix { ref control, .. } = endpoint else {
         unreachable!();
     };
-    let command = Command::Tab(TabCommand::Split {
+    let command = Request::from(ExecutionRequest::Split {
         command: Vec::new(),
         pane: Some(7),
         down: false,
@@ -377,19 +369,16 @@ fn unix_control_paths_decode_structured_timeout_outcomes() {
     assert_eq!(timeout.created, Some(ids));
 
     let err = endpoint
-        .execute(&ExecutionRequest::State {}, None)
+        .execute(&ExecutionRequest::State {}.into(), None)
         .err()
         .unwrap();
     let timeout = err.downcast_ref::<RequestTimeout>().unwrap();
     assert_eq!(timeout.outcome, TimeoutOutcome::Started);
     assert_eq!(timeout.created, Some(ids));
 
-    let err = runtime::block_on(endpoint.request_async(
-        gmux_protocol::control::Request::Layout(command),
-        &RequestContext::default(),
-    ))
-    .err()
-    .unwrap();
+    let err = runtime::block_on(endpoint.execute_async(&command, &RequestContext::default()))
+        .err()
+        .unwrap();
     let timeout = err.downcast_ref::<RequestTimeout>().unwrap();
     assert_eq!(timeout.outcome, TimeoutOutcome::NotStarted);
     assert_eq!(timeout.created, None);
@@ -432,7 +421,7 @@ fn forwarded_tcp_requests_can_be_canceled_until_sent_and_report_outcomes() {
     ] {
         let (endpoint, server) = peer(true, vec![Value::Null]);
         let error =
-            runtime::block_on(endpoint.execute_async(&ExecutionRequest::State {}, &context))
+            runtime::block_on(endpoint.execute_async(&ExecutionRequest::State {}.into(), &context))
                 .err()
                 .unwrap();
         assert_eq!(outcome(&error), expected, "{error}");
@@ -489,7 +478,7 @@ fn forwarded_tcp_requests_can_be_canceled_until_sent_and_report_outcomes() {
         });
         let started = Instant::now();
         let error =
-            runtime::block_on(endpoint.execute_async(&ExecutionRequest::State {}, &context))
+            runtime::block_on(endpoint.execute_async(&ExecutionRequest::State {}.into(), &context))
                 .err()
                 .unwrap();
         assert_eq!(
@@ -510,11 +499,11 @@ fn direct_tcp_creations_keep_their_ids_when_the_reply_is_lost() {
         pane: 4,
     };
     let (endpoint, server) = peer(true, vec![serde_json::json!({"receipt": ids})]);
-    let request = ExecutionRequest::New {
+    let request = Request::from(ExecutionRequest::New {
         command: Vec::new(),
         directory: None,
         name: None,
-    };
+    });
     let error = endpoint.execute(&request, None).err().unwrap();
     let error = error.downcast_ref::<RequestTimeout>().unwrap();
     assert_eq!(error.created, Some(ids));
@@ -523,7 +512,6 @@ fn direct_tcp_creations_keep_their_ids_when_the_reply_is_lost() {
 
 #[test]
 fn canceling_an_unsent_creation_is_immediate_even_after_it_expired() {
-    use gmux_protocol::control::{Command, InternalRequest, Request};
     for expired in [false, true] {
         // The daemon accepts the connection but never answers the handshake.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -535,14 +523,14 @@ fn canceling_an_unsent_creation_is_immediate_even_after_it_expired() {
         };
         let caller = context.clone();
         let pending = runtime::spawn(async move {
-            let request = Request::Internal(InternalRequest::Command {
-                command: Command::New {
-                    command: Vec::new(),
-                    directory: None,
-                    name: None,
-                },
+            let request = Request::from(ExecutionRequest::New {
+                command: Vec::new(),
+                directory: None,
+                name: None,
             });
-            endpoint.create_async(request, &context, |_| async {}).await
+            endpoint
+                .create_async(&request, &context, |_| async {})
+                .await
         });
         let _socket = listener.accept().unwrap();
         // A closing window drops its caller first, which expires the request.
@@ -559,7 +547,6 @@ fn canceling_an_unsent_creation_is_immediate_even_after_it_expired() {
 
 #[test]
 fn a_creation_canceled_before_it_starts_is_never_sent() {
-    use gmux_protocol::control::{Command, InternalRequest, Request};
     let path = std::env::temp_dir().join(format!(
         "gmux-canceled-creation-{}",
         gmux_platform::unix::identity::daemon_id().unwrap()
@@ -571,15 +558,13 @@ fn a_creation_canceled_before_it_starts_is_never_sent() {
         state: Some(RequestState::originating()),
     };
     context.cancellation.as_ref().unwrap().cancel();
-    let request = Request::Internal(InternalRequest::Command {
-        command: Command::New {
-            command: Vec::new(),
-            directory: None,
-            name: None,
-        },
+    let request = Request::from(ExecutionRequest::New {
+        command: Vec::new(),
+        directory: None,
+        name: None,
     });
     let endpoint = Endpoint::unix(path.clone(), path.clone());
-    let result = runtime::block_on(endpoint.create_async(request, &context, |_| async {}));
+    let result = runtime::block_on(endpoint.create_async(&request, &context, |_| async {}));
     let connected = listener.accept();
     std::fs::remove_file(path).unwrap();
     assert_eq!(

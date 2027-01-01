@@ -4,12 +4,14 @@ use crate::client::model::{
 };
 use anyhow::Context as _;
 use gmux_protocol::directory;
-pub type PaneRequest = gmux_protocol::control::PaneRequest<PaneRef>;
-pub type TabCommand = gmux_protocol::control::TabCommand<PaneRef, TabRef>;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
-#[derive(Debug, Serialize, Deserialize)]
+/// An operation for a daemon, with targets that also name that daemon.
+pub type ExecutionRequest<P = PaneRef, T = TabRef> = gmux_protocol::control::ExecutionRequest<P, T>;
+
+/// What a window can do: organize its workspaces, or pass an operation to a daemon.
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Command<P = PaneRef, T = TabRef> {
     New {
@@ -66,8 +68,9 @@ pub enum Command<P = PaneRef, T = TabRef> {
         #[serde(deserialize_with = "Option::deserialize")]
         workspace: Option<u64>,
     },
-    #[serde(untagged)]
-    Tab(gmux_protocol::control::TabCommand<P, T>),
+    /// Decoded by [`Request::decode`]. `New` replaces the daemon's own operation.
+    #[serde(skip)]
+    Execution(ExecutionRequest<P, T>),
 }
 
 // Missing means inherit the current filter; explicit null means unassigned.
@@ -77,35 +80,14 @@ fn workspace_selection<'de, D: serde::Deserializer<'de>>(
     Option::<u64>::deserialize(deserializer).map(Some)
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "method", deny_unknown_fields)]
-pub enum InternalRequest<P = PaneRef, T = TabRef> {
-    #[serde(rename = "_hello")]
-    Hello {},
-    #[serde(rename = "_execution")]
-    Execution {
-        request: gmux_protocol::control::ExecutionRequest<P, T>,
-    },
-    #[serde(rename = "_busy")]
-    Busy { panes: Vec<P> },
-    #[serde(rename = "_command")]
-    Command { command: Command<P, T> },
-    #[serde(rename = "_state")]
-    State {},
-    #[serde(rename = "_metadata")]
-    Metadata { pane: Option<P> },
-    #[serde(rename = "_copy")]
-    Copy { pane: Option<P> },
-    #[serde(rename = "_read")]
-    Read { pane: Option<P> },
-}
-
+/// Requests about the app and its windows.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum PublicRequest {
-    Status {},
+pub enum WindowRequest {
     Quit {},
     List {},
+    /// The window's session, assembled from its connections.
+    WindowState {},
     Launch {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         connection: Option<String>,
@@ -148,13 +130,13 @@ pub enum PublicRequest {
     },
 }
 
-impl PublicRequest {
+impl WindowRequest {
     fn supports(method: &str) -> bool {
         matches!(
             method,
-            "status"
-                | "quit"
+            "quit"
                 | "list"
+                | "window-state"
                 | "launch"
                 | "focus"
                 | "windows"
@@ -205,93 +187,32 @@ pub fn focus_target(
     }
 }
 
-/// Name the field that a layout command does not accept. `Command` has an untagged variant,
-/// so Serde's own error does not.
-fn layout_command(value: serde_json::Value) -> anyhow::Result<Command<u64, u64>> {
-    let error = match Command::deserialize(&value) {
-        Ok(command) => return Ok(command),
-        Err(error) => error,
-    };
-    let method = value["method"].as_str().unwrap_or_default();
-    let accepted: &[&str] = match method {
-        "new" => &[
-            "directory",
-            "directory_base",
-            "name",
-            "workspace",
-            "command",
-        ],
-        "workspace-add" => &["name", "directory", "directories", "tab"],
-        "workspace-edit" => &[
-            "workspace",
-            "name",
-            "directory",
-            "directories",
-            "directory_updates",
-        ],
-        "workspace-remove" => &["workspace"],
-        "move" => &["tab", "workspace"],
-        _ => return Err(error.into()),
-    };
-    let unknown = value
-        .as_object()
-        .into_iter()
-        .flat_map(|fields| fields.keys())
-        .find(|name| *name != "method" && !accepted.contains(&name.as_str()));
-    match unknown {
-        Some(name) => anyhow::bail!("{method} has an unknown field `{name}`"),
-        None => Err(error.into()),
-    }
-}
-
 pub enum Request {
-    Layout(Command<u64, u64>),
-    Internal(InternalRequest<u64, u64>),
-    Public(PublicRequest),
-    Pane(gmux_protocol::control::PaneRequest),
+    Command(Command<Option<u64>, u64>),
+    Window(WindowRequest),
 }
 impl Request {
     pub fn decode(mut value: serde_json::Value) -> anyhow::Result<Self> {
         let method = value["method"]
             .as_str()
-            .context("Request requires a method")?;
+            .context("Request requires a method")?
+            .to_owned();
         // Only an omitted selector means the default connection.
         anyhow::ensure!(
             value.get("connection").is_none_or(|name| name.is_string()),
             "Invalid connection name"
         );
-        let tab = gmux_protocol::control::TabCommand::supports(method);
-        let layout = Command::<u64, u64>::supports(method);
-        let pane = gmux_protocol::control::PaneRequest::supports(method);
-        let internal = method.starts_with('_');
-        let has_connection = matches!(method, "focus" | "launch");
-        anyhow::ensure!(
-            layout || internal || pane || PublicRequest::supports(method),
-            "Unknown method `{method}`"
-        );
         // The caller routes these. They are not part of the request itself.
         if let Some(fields) = value.as_object_mut() {
             fields.remove("window");
             fields.remove("daemon");
-            if !has_connection {
+            if !matches!(method.as_str(), "focus" | "launch") {
                 fields.remove("connection");
             }
         }
-        // As in the daemon, choose the type by method so that errors name the field.
-        Ok(if tab {
-            Self::Layout(Command::Tab(serde_json::from_value(value)?))
-        } else if layout {
-            Self::Layout(layout_command(value)?)
-        } else if pane {
-            Self::Pane(serde_json::from_value(value)?)
-        } else if internal {
-            for nested in ["request", "command"] {
-                gmux_protocol::control::reject_destination(&value[nested])?;
-            }
-            Self::Internal(serde_json::from_value(value)?)
-        } else {
-            let request: PublicRequest = serde_json::from_value(value)?;
-            if let PublicRequest::Focus {
+        Ok(if WindowRequest::supports(&method) {
+            let request: WindowRequest = serde_json::from_value(value)?;
+            if let WindowRequest::Focus {
                 connection,
                 pane,
                 tab,
@@ -300,34 +221,78 @@ impl Request {
             {
                 focus_target(connection.as_deref(), *pane, *tab, *workspace)?;
             }
-            Self::Public(request)
+            Self::Window(request)
+        } else if matches!(method.as_str(), "new" | "move") || workspace_method(&method) {
+            Self::Command(serde_json::from_value(value)?)
+        } else {
+            Self::Command(Command::Execution(ExecutionRequest::decode(value)?))
         })
     }
+    /// Whether a window answers this request, rather than only a daemon.
     pub fn uses_ui(&self) -> bool {
-        matches!(
-            self,
-            Self::Layout(_) | Self::Pane(_) | Self::Internal(InternalRequest::State {})
-        ) || matches!(self, Self::Public(request) if !matches!(request, PublicRequest::Status {}))
+        match self {
+            Self::Command(Command::Execution(request)) => {
+                request.changes_layout()
+                    || matches!(
+                        request,
+                        ExecutionRequest::Metadata { .. }
+                            | ExecutionRequest::CommandOutput { .. }
+                            | ExecutionRequest::Read { .. }
+                            | ExecutionRequest::Links { .. }
+                            | ExecutionRequest::Send { .. }
+                            | ExecutionRequest::Key { .. }
+                            | ExecutionRequest::Notify { .. }
+                    )
+            }
+            Self::Command(_) | Self::Window(_) => true,
+        }
+    }
+    /// Whether the window can apply the request to a connection that the caller names.
+    pub fn accepts_connection(&self) -> bool {
+        match self {
+            Self::Command(Command::Execution(request)) => {
+                request.changes_layout()
+                    || matches!(
+                        request,
+                        ExecutionRequest::Read { .. } | ExecutionRequest::Links { .. }
+                    )
+            }
+            Self::Command(_) => true,
+            Self::Window(request) => matches!(
+                request,
+                WindowRequest::Focus { .. } | WindowRequest::Launch { .. }
+            ),
+        }
     }
     pub fn ui_requirement(&self) -> Option<&'static str> {
         match self {
-            Self::Layout(
-                Command::WorkspaceAdd { .. }
-                | Command::WorkspaceEdit { .. }
-                | Command::WorkspaceRemove { .. }
-                | Command::Move { .. }
+            Self::Command(
+                Command::Execution(_)
                 | Command::New {
-                    workspace: Some(Some(_)),
+                    workspace: None | Some(None),
                     ..
                 },
-            ) => Some("Workspace organization requires a running GTK app"),
-            Self::Layout(_)
-            | Self::Pane(_)
-            | Self::Public(PublicRequest::List {} | PublicRequest::Status {}) => None,
-            Self::Public(_) => Some("Command requires a running GTK app"),
-            Self::Internal(_) => None,
+            )
+            | Self::Window(WindowRequest::List {}) => None,
+            Self::Command(_) => Some("Workspace organization requires a running GTK app"),
+            Self::Window(_) => Some("Command requires a running GTK app"),
         }
     }
+}
+
+/// Commands that `--connection` leaves to the app, because they affect its tabs.
+pub fn layout_method(method: &str) -> bool {
+    workspace_method(method)
+        || matches!(
+            method,
+            "new" | "split" | "close" | "close-tab" | "rename" | "reset-name" | "move"
+        )
+}
+pub fn workspace_method(method: &str) -> bool {
+    matches!(
+        method,
+        "workspace-add" | "workspace-edit" | "workspace-remove"
+    )
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -437,37 +402,22 @@ impl<P, T> Command<P, T> {
         Ok(())
     }
     /// Convert after the client resolves workspace membership and its destination directory.
-    pub fn into_execution(self) -> Result<gmux_protocol::control::Command<P, T>, Self> {
-        use gmux_protocol::control::Command as Execution;
+    pub fn into_execution(self) -> Result<ExecutionRequest<P, T>, Self> {
         Ok(match self {
             Self::New {
                 directory,
                 name,
                 command,
                 ..
-            } => Execution::New {
+            } => ExecutionRequest::New {
                 directory,
                 name,
                 command,
             },
-            Self::Tab(command) => Execution::Tab(command),
+            Self::Execution(request) => request,
             organization => return Err(organization),
         })
     }
-    pub fn supports(method: &str) -> bool {
-        gmux_protocol::control::Command::supports(method)
-            || Self::workspace_method(method)
-            || method == "move"
-    }
-    pub fn workspace_method(method: &str) -> bool {
-        matches!(
-            method,
-            "workspace-add" | "workspace-edit" | "workspace-remove"
-        )
-    }
-}
-
-impl<P, T> Command<P, T> {
     pub fn map_ids<Q, U>(
         self,
         pane: &mut impl FnMut(P) -> anyhow::Result<Q>,
@@ -519,38 +469,7 @@ impl<P, T> Command<P, T> {
                 tab: target.map(&mut *tab).transpose()?,
                 workspace,
             },
-            Self::Tab(command) => Command::Tab(command.map_ids(pane, tab)?),
-        })
-    }
-}
-
-impl<P, T> InternalRequest<P, T> {
-    pub fn map_ids<Q, U>(
-        self,
-        pane: &mut impl FnMut(P) -> anyhow::Result<Q>,
-        tab: &mut impl FnMut(T) -> anyhow::Result<U>,
-    ) -> anyhow::Result<InternalRequest<Q, U>> {
-        Ok(match self {
-            Self::Hello {} => InternalRequest::Hello {},
-            Self::State {} => InternalRequest::State {},
-            Self::Command { command } => InternalRequest::Command {
-                command: command.map_ids(pane, tab)?,
-            },
-            Self::Execution { request } => InternalRequest::Execution {
-                request: request.map_ids(pane, tab)?,
-            },
-            Self::Busy { panes } => InternalRequest::Busy {
-                panes: panes.into_iter().map(pane).collect::<anyhow::Result<_>>()?,
-            },
-            Self::Metadata { pane: id } => InternalRequest::Metadata {
-                pane: id.map(pane).transpose()?,
-            },
-            Self::Copy { pane: id } => InternalRequest::Copy {
-                pane: id.map(pane).transpose()?,
-            },
-            Self::Read { pane: id } => InternalRequest::Read {
-                pane: id.map(pane).transpose()?,
-            },
+            Self::Execution(request) => Command::Execution(request.map_ids(pane, tab)?),
         })
     }
 }
@@ -624,9 +543,8 @@ mod tests {
         assert!(Request::decode(json!({"method":"focus","tab":1})).is_ok());
         for wire in [
             json!({"method":"focus","tab":"invalid"}),
-            json!({"method":"_read","pane":-1}),
-            json!({"method":"_busy","panes":["invalid"]}),
-            json!({"method":"_command","command":{"method":"move"}}),
+            json!({"method":"copy","pane":-1}),
+            json!({"method":"busy","panes":["invalid"]}),
             json!({"method":"send","text":false}),
             json!({"method":"notify"}),
             json!({"method":"read","pane":"invalid"}),
@@ -640,8 +558,6 @@ mod tests {
             json!({"method":"rename","tab":1,"name":"Changed","connection":["server"]}),
             json!({"method":"rename","tab":1,"name":"Changed","connection":null}),
             json!({"method":"focus","tab":1,"connection":null}),
-            json!({"method":"_execution","request":{"method":"stop","connection":"server"}}),
-            json!({"method":"_command","command":{"method":"close","connection":"server"}}),
         ] {
             assert!(Request::decode(wire).is_err());
         }
@@ -659,7 +575,10 @@ mod tests {
             (json!({"method":"launch"}), "directry"),
             (json!({"method":"list"}), "pane"),
             (json!({"method":"windows"}), "pane"),
-            (json!({"method":"_state"}), "pane"),
+            (json!({"method":"window-state"}), "pane"),
+            (json!({"method":"split"}), "snapshot"),
+            (json!({"method":"stop"}), "if_idel"),
+            (json!({"method":"scrollback","max_bytes":0}), "max_byts"),
         ] {
             let mut routed = wire.clone();
             routed["window"] = json!(1);

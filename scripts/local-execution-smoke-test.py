@@ -403,7 +403,7 @@ with (artifacts / "local-execution-smoke.log").open("w") as log, \
         wait_for(lambda: local.rpc("renderer-info", check=False).get("gtk"))
         wait_for(lambda: [tab["name"] for tab in local.rpc("list")["tabs"]] == ["Remote job"])
         assert local.rpc("status")["local_clients"] == 0
-        assert local.rpc("_state")["daemon"] is None
+        assert local.rpc("window-state")["daemon"] is None
         assert "error" in local.rpc("new", check=False)
         close_remote = local.start(gtk, "close", "--connection", "server", "--tab", str(remote["tab"]), stdout=log, stderr=log)
         assert close_remote.wait(timeout=8) == 0

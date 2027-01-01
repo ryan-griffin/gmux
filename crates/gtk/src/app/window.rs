@@ -1005,7 +1005,7 @@ impl Ui {
         let reply_or_error = |result: anyhow::Result<Value>| {
             result.unwrap_or_else(|error| gmux_platform::unix::ipc::error_response(&error))
         };
-        if matches!(request, Request::Public(PublicRequest::Quit {})) {
+        if matches!(request, Request::Window(WindowRequest::Quit {})) {
             if ui.sessions.borrow().local_connected() {
                 ui.save_session();
                 ui.request_stop(Some(state), false, move |ui, result| {
@@ -1026,7 +1026,7 @@ impl Ui {
             }
             return;
         }
-        if matches!(request, Request::Internal(InternalRequest::State {})) {
+        if matches!(request, Request::Window(WindowRequest::WindowState {})) {
             if !state.begin() {
                 return;
             }
@@ -1034,7 +1034,7 @@ impl Ui {
             let _ = reply.try_send(serde_json::to_value(snapshot).unwrap());
             return;
         }
-        let action_command = if let Request::Public(PublicRequest::Action { name }) = &request {
+        let action_command = if let Request::Window(WindowRequest::Action { name }) = &request {
             if ui
                 .window
                 .lookup_action(name)
@@ -1049,9 +1049,9 @@ impl Ui {
                         workspace: Some(ui.selected_workspace()),
                     }),
                     "split-right" | "split-down" => ui.active_pane().map(|pane| {
-                        Command::Tab(TabCommand::Split {
+                        Command::Execution(ExecutionRequest::Split {
                             command: Vec::new(),
-                            pane: Some(pane.id),
+                            pane: pane.id,
                             down: name == "split-down",
                         })
                     }),
@@ -1070,148 +1070,96 @@ impl Ui {
             });
             return;
         }
-        if let Request::Internal(body) = request {
-            let body = body.map_ids(
-                &mut |id| ui.sessions.borrow().external_pane(None, id),
-                &mut |id| ui.sessions.borrow().external_tab(None, id),
-            );
-            let body = match body {
-                Ok(body) => body,
-                Err(error) => {
-                    let _ = reply.try_send(gmux_platform::unix::ipc::error_response(&error));
-                    return;
-                }
-            };
-            ui.save_session();
-            ui.request_reply(body, Some(state), move |ui, result| {
-                let result = result.and_then(|raw| {
-                    if !matches!(
-                        raw,
-                        BackendReply::Execution(gmux_protocol::control::ExecutionReply::Snapshot(
-                            _
-                        )) | BackendReply::Organization { .. }
-                    ) {
-                        return raw.into_value();
-                    }
-                    let response = match &raw {
-                        BackendReply::Execution(reply) => serde_json::to_value(reply)?,
-                        BackendReply::Organization { result } => json!({"result":result}),
-                        BackendReply::Value(_) => unreachable!(),
-                    };
-                    let state = ui.sessions.borrow_mut().project(raw)?;
-                    ui.apply_shared(state)?;
-                    Ok(response)
-                });
-                let _ = reply.try_send(reply_or_error(result));
-            });
+        if !request.uses_ui() {
+            let _ = reply.try_send(json!({"error":"Request requires the daemon socket"}));
             return;
         }
-        if let Request::Layout(command) = request {
-            let active_pane = ui.active_pane().map(|pane| pane.id);
-            let active_tab = ui.active.get();
-            let (command, destination) = match ui.sessions.borrow().incoming_command(
-                command,
-                connection.as_deref(),
-                active_pane,
-                active_tab,
-            ) {
-                Ok(destination) => destination,
-                Err(error) => {
-                    let _ = reply.try_send(gmux_platform::unix::ipc::error_response(&error));
-                    return;
-                }
-            };
-            ui.command_on(command, destination, Some(state), move |_, result| {
-                let _ = reply.try_send(reply_or_error(
-                    result.map(|result| result.into_external_value(destination)),
-                ));
-            });
-            return;
-        }
-        if let Request::Pane(body) = request {
-            let connection = connection.as_deref();
-            let resolved = body
-                .map_ids(&mut |id| ui.sessions.borrow().external_pane(connection, id))
-                .and_then(|mut body| {
-                    let target = match &mut body {
-                        PaneRequest::Metadata { pane }
-                        | PaneRequest::CommandOutput { pane, .. }
-                        | PaneRequest::Read { pane, .. }
-                        | PaneRequest::Links { pane }
-                        | PaneRequest::Send { pane, .. }
-                        | PaneRequest::Key { pane, .. }
-                        | PaneRequest::Notify { pane, .. } => pane,
-                    };
-                    let pane = ui.pane(*target)?;
-                    if target.is_none()
-                        && let Some(name) = connection
-                    {
-                        anyhow::ensure!(
-                            ui.sessions.borrow().connection_id(name)? == pane.id.daemon,
-                            "Specify a pane on the selected connection"
-                        );
-                    }
-                    *target = Some(pane.id);
-                    Ok((body, pane))
-                });
-            let (mut body, pane) = match resolved {
-                Ok(value) => value,
-                Err(error) => {
-                    let _ = reply.try_send(gmux_platform::unix::ipc::error_response(&error));
-                    return;
-                }
-            };
-            // The daemon has the current view of a pane that this window does not show.
-            let visible = ui.sessions.borrow().is_visible(pane.id);
-            if visible && matches!(body, PaneRequest::Links { .. }) {
+        let command = match request {
+            Request::Command(command) => command,
+            Request::Window(request) => {
                 if !state.begin() {
                     return;
                 }
-                let _ = reply.try_send(pane.links());
+                let response = reply_or_error(ui.handle_request(request));
+                if ui.dirty.replace(false) {
+                    ui.save_session();
+                }
+                let _ = reply.try_send(response);
                 return;
             }
-            if let PaneRequest::Read {
-                ansi, start, end, ..
-            } = &mut body
-                && start.is_none()
-                && end.is_none()
-                && visible
-            {
-                if !*ansi {
-                    if !state.begin() {
-                        return;
-                    }
-                    let _ = reply.try_send(json!({"text":pane.text()}));
-                    return;
-                }
-                let frame = pane.session.borrow().snapshot().frame;
-                if frame.rows == 0 {
-                    if !state.begin() {
-                        return;
-                    }
-                    let _ = reply.try_send(json!({"text":""}));
-                    return;
-                }
-                *start = Some(frame.scrollback.offset as u32);
-                *end = Some((frame.scrollback.offset + u64::from(frame.rows) - 1) as u32);
-            }
-            ui.request_reply(body, Some(state), move |_, result| {
-                let _ = reply.try_send(reply_or_error(result.and_then(BackendReply::into_value)));
-            });
-            return;
-        }
-        if !state.begin() {
-            return;
-        }
-        let response = match request {
-            Request::Public(request) => ui.handle_request(request),
-            _ => Err(anyhow::anyhow!("Request requires the daemon socket")),
         };
-        let response = reply_or_error(response);
-        if ui.dirty.replace(false) {
-            ui.save_session();
+        let active_pane = ui.active_pane().map(|pane| pane.id);
+        let incoming = ui.sessions.borrow().incoming_command(
+            command,
+            connection.as_deref(),
+            active_pane,
+            ui.active.get(),
+        );
+        let (command, destination) = match incoming {
+            Ok(incoming) => incoming,
+            Err(error) => {
+                let _ = reply.try_send(gmux_platform::unix::ipc::error_response(&error));
+                return;
+            }
+        };
+        let mut body = match command {
+            Command::Execution(body) if !body.changes_layout() => body,
+            command => {
+                ui.command_on(command, destination, Some(state), move |_, result| {
+                    let _ = reply.try_send(reply_or_error(
+                        result.map(|result| result.into_external_value(destination)),
+                    ));
+                });
+                return;
+            }
+        };
+        let pane = body
+            .pane()
+            .ok_or_else(|| anyhow::anyhow!("Request requires a pane"));
+        let pane = match pane.and_then(|id| ui.pane(*id)) {
+            Ok(pane) => pane,
+            Err(error) => {
+                let _ = reply.try_send(gmux_platform::unix::ipc::error_response(&error));
+                return;
+            }
+        };
+        // The daemon has the current view of a pane that this window does not show.
+        let visible = ui.sessions.borrow().is_visible(pane.id);
+        if visible && matches!(body, ExecutionRequest::Links { .. }) {
+            if !state.begin() {
+                return;
+            }
+            let _ = reply.try_send(pane.links());
+            return;
         }
-        let _ = reply.try_send(response);
+        if let ExecutionRequest::Read {
+            ansi, start, end, ..
+        } = &mut body
+            && start.is_none()
+            && end.is_none()
+            && visible
+        {
+            if !*ansi {
+                if !state.begin() {
+                    return;
+                }
+                let _ = reply.try_send(json!({"text":pane.text()}));
+                return;
+            }
+            let frame = pane.session.borrow().snapshot().frame;
+            if frame.rows == 0 {
+                if !state.begin() {
+                    return;
+                }
+                let _ = reply.try_send(json!({"text":""}));
+                return;
+            }
+            *start = Some(frame.scrollback.offset as u32);
+            *end = Some((frame.scrollback.offset + u64::from(frame.rows) - 1) as u32);
+        }
+        ui.request_reply(body, Some(state), move |_, result| {
+            let _ = reply.try_send(reply_or_error(result.and_then(BackendReply::into_value)));
+        });
     }
 }
 

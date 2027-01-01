@@ -1,7 +1,7 @@
 //! Bounded TCP setup and control I/O. Authenticated streams move to the PTY owner.
 use gmux_platform::tcp::TimedStream;
 use gmux_protocol::{
-    control::ExecutionRequest,
+    control::{ExecutionRequest, Request},
     model::DaemonId,
     network::{
         CONTROL_TIMEOUT, Channel, ConnectionInfo, Handshake, MAX_HANDSHAKE, MAX_REPLY, MAX_REQUEST,

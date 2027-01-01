@@ -2,7 +2,9 @@
 use super::request::{Request as WorkerRequest, RoutedRequest, Target};
 use super::{
     Snapshot, Store, Subscription,
-    control::{BackendReply, Command, CommandOutput, CommandReply, CommandResult, TabCommand},
+    control::{
+        BackendReply, Command, CommandOutput, CommandReply, CommandResult, ExecutionRequest,
+    },
     model::{
         DaemonId, DesktopState, DesktopTab, ExecutionSnapshot, Machine, MachineKind,
         ObservedDaemon, ObservedTabs, PaneRef, Session, TabRef, TabState, confirmed_closed,
@@ -827,7 +829,6 @@ impl Connections {
         request: impl Into<WorkerRequest>,
     ) -> anyhow::Result<RoutedRequest> {
         Ok(match request.into() {
-            WorkerRequest::Organization(request) => RoutedRequest::Organization(request),
             WorkerRequest::Configuration(mut request) => {
                 use gmux_client::connections::ConfigurationRequest as C;
                 match &mut request {
@@ -856,31 +857,39 @@ impl Connections {
                 RoutedRequest::Configuration(request)
             }
             WorkerRequest::Execution(request) => {
-                let selected = Cell::new(None);
-                let check = |id| -> anyhow::Result<u64> {
-                    let (origin, raw) = id;
-                    anyhow::ensure!(
-                        selected.get().is_none_or(|id| id == origin),
-                        "Panes belong to different connections"
-                    );
-                    selected.set(Some(origin));
-                    Ok(raw)
-                };
-                let request = request
-                    .map_ids(&mut |pane| check((pane.daemon, pane.id)), &mut |tab| {
-                        check((tab.daemon, tab.id))
-                    })?;
-                let daemon = selected
-                    .get()
-                    .or(self.primary)
-                    .context("No connection is selected")?;
+                let (target, operation) = self.route_execution(request, self.primary)?;
                 RoutedRequest::Execution {
-                    target: self.target(daemon)?,
-                    request,
+                    target,
+                    request: operation.into(),
                     workspace: None,
                 }
             }
         })
+    }
+    /// Select the daemon that owns the request's targets, or `destination` without any.
+    fn route_execution(
+        &self,
+        request: ExecutionRequest,
+        destination: Option<DaemonId>,
+    ) -> anyhow::Result<(Target, execution::ExecutionRequest)> {
+        let selected = Cell::new(None);
+        let select = |daemon, id: u64| {
+            anyhow::ensure!(
+                selected.get().is_none_or(|selected| selected == daemon),
+                "Panes belong to different connections"
+            );
+            selected.set(Some(daemon));
+            Ok(id)
+        };
+        let operation = request.map_ids(
+            &mut |pane| select(pane.daemon, pane.id).map(Some),
+            &mut |tab| select(tab.daemon, tab.id),
+        )?;
+        let daemon = selected
+            .get()
+            .or(destination)
+            .context("No connection is selected")?;
+        Ok((self.target(daemon)?, operation))
     }
     fn target(&self, daemon: DaemonId) -> anyhow::Result<Target> {
         let origin = self
@@ -900,7 +909,7 @@ impl Connections {
     /// constrains the target even when it is also the window's default connection.
     pub fn incoming_command(
         &self,
-        command: Command<u64, u64>,
+        command: Command<Option<u64>, u64>,
         connection: Option<&str>,
         active_pane: Option<PaneRef>,
         active_tab: Option<TabRef>,
@@ -922,7 +931,16 @@ impl Connections {
         }
         let mut command = command.map_ids(
             &mut |id| {
-                let r = self.external_pane(connection, id)?;
+                let r = if let Some(id) = id {
+                    self.external_pane(connection, id)?
+                } else {
+                    let active = active_pane.context("No active pane")?;
+                    anyhow::ensure!(
+                        selected.is_none_or(|d| d == active.daemon),
+                        "Specify a pane on the selected connection"
+                    );
+                    active
+                };
                 destination.set(Some(r.daemon));
                 Ok(r)
             },
@@ -932,28 +950,16 @@ impl Connections {
                 Ok(r)
             },
         )?;
-        match &mut command {
-            Command::Tab(TabCommand::Split { pane, .. } | TabCommand::Close { pane, .. })
-                if pane.is_none() =>
-            {
-                let active = active_pane.context("No active pane")?;
-                anyhow::ensure!(
-                    selected.is_none_or(|d| d == active.daemon),
-                    "Specify a pane on the selected connection"
-                );
-                *pane = Some(active);
-                destination.set(Some(active.daemon));
-            }
-            Command::Move { tab, .. } if tab.is_none() => {
-                let active = active_tab.context("No active tab")?;
-                anyhow::ensure!(
-                    selected.is_none_or(|d| d == active.daemon),
-                    "Specify a tab on the selected connection"
-                );
-                *tab = Some(active);
-                destination.set(Some(active.daemon));
-            }
-            _ => (),
+        if let Command::Move { tab, .. } = &mut command
+            && tab.is_none()
+        {
+            let active = active_tab.context("No active tab")?;
+            anyhow::ensure!(
+                selected.is_none_or(|d| d == active.daemon),
+                "Specify a tab on the selected connection"
+            );
+            *tab = Some(active);
+            destination.set(Some(active.daemon));
         }
         Ok((command, destination.get()))
     }
@@ -967,57 +973,41 @@ impl Connections {
         mut command: Command,
         destination: Option<DaemonId>,
     ) -> anyhow::Result<RoutedRequest> {
-        let mut daemon = destination;
-        command.resolve_directory(daemon.is_some() && daemon == self.local)?;
+        command.resolve_directory(destination.is_some() && destination == self.local)?;
         let mut assigned = None;
-        let creates_pane = matches!(
-            command,
-            Command::New { .. } | Command::Tab(TabCommand::Split { .. })
-        );
-        match &mut command {
-            Command::New {
-                workspace,
-                directory,
-                ..
-            } => {
-                let workspace = workspace.flatten();
-                *directory = self.store.starting_directory(
-                    workspace,
-                    daemon.context(
-                        "Enable the Local Daemon or add a connection in Manage Connections",
-                    )?,
-                    directory.take(),
-                )?;
-                assigned = workspace;
-            }
-            Command::Tab(TabCommand::Split { pane: Some(id), .. })
-            | Command::Tab(TabCommand::Close { pane: Some(id), .. }) => {
-                daemon = Some(id.daemon);
-            }
-            Command::Tab(TabCommand::CloseTab { tab, .. })
-            | Command::Tab(TabCommand::Rename { tab, .. })
-            | Command::Tab(TabCommand::ResetName { tab }) => {
-                daemon = Some(tab.daemon);
-            }
-            _ => (),
+        if let Command::New {
+            workspace,
+            directory,
+            ..
+        } = &mut command
+        {
+            assigned = workspace.flatten();
+            *directory = self.store.starting_directory(
+                assigned,
+                destination
+                    .context("Enable the Local Daemon or add a connection in Manage Connections")?,
+                directory.take(),
+            )?;
         }
         let request = match command.into_execution() {
-            Ok(command) => RoutedRequest::Execution {
-                target: self.target(daemon.context("No connection is selected")?)?,
-                request: execution::Request::Internal(execution::InternalRequest::Command {
-                    command: command.map_ids(&mut |pane| Ok(pane.id), &mut |tab| Ok(tab.id))?,
-                }),
-                workspace: assigned,
-            },
-            Err(command) => RoutedRequest::Organization(command),
+            Ok(request) => request,
+            Err(command) => return Ok(RoutedRequest::Organization(command)),
         };
-        if creates_pane {
-            anyhow::ensure!(
-                daemon.is_some_and(|id| self.connected(id)),
-                "Connection is disconnected or connecting. Wait for reconnection or check Manage Connections before creating a tab or pane"
-            );
-        }
-        Ok(request)
+        let creates_pane = request.is_creation();
+        let (target, operation) = self.route_execution(request, destination)?;
+        anyhow::ensure!(
+            !creates_pane || self.connected(target.daemon()),
+            "Connection is disconnected or connecting. Wait for reconnection or check Manage Connections before creating a tab or pane"
+        );
+        Ok(RoutedRequest::Execution {
+            target,
+            // The window shows the change from the reply, before its stream reports it.
+            request: execution::Request {
+                operation,
+                snapshot: true,
+            },
+            workspace: assigned,
+        })
     }
 }
 

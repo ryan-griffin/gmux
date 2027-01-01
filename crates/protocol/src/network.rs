@@ -205,12 +205,8 @@ pub fn check_error(value: &Value) -> anyhow::Result<()> {
 }
 
 /// Check the error envelope without allocating JSON trees for successful payloads.
-pub fn check_response(bytes: &[u8]) -> anyhow::Result<()> {
-    check_response_from(bytes, None)
-}
-
 /// Validate any supplied identity, including on otherwise payload-free replies.
-pub fn check_response_from(bytes: &[u8], expected: Option<DaemonId>) -> anyhow::Result<()> {
+pub fn check_response(bytes: &[u8], expected: Option<DaemonId>) -> anyhow::Result<()> {
     use serde_json::value::RawValue;
     fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'de RawValue>, D::Error> {
         <&RawValue>::deserialize(d).map(Some)
@@ -252,13 +248,15 @@ mod tests {
             let value = json!({"error":error,"busy":false});
             let bytes = serde_json::to_vec(&value).unwrap();
             assert_eq!(
-                check_response(&bytes).unwrap_err().to_string(),
+                check_response(&bytes, None).unwrap_err().to_string(),
                 check_error(&value).unwrap_err().to_string(),
             );
             assert!(
-                crate::control::ExecutionRequest::Busy { panes: vec![] }
-                    .decode_reply(&bytes)
-                    .is_err()
+                crate::control::Request::from(crate::control::ExecutionRequest::Busy {
+                    panes: vec![]
+                })
+                .decode_reply(&bytes, None)
+                .is_err()
             );
         }
     }

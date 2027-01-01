@@ -204,7 +204,7 @@ with (artifacts / "progress-smoke.log").open("w") as log, AppFixture() as owner,
             owner.rpc("close", pane=pane)
             replacement = owner.rpc("new", directory=str(owner.path))["pane"]
             assert replacement != pane
-            assert owner.rpc("_metadata", pane=replacement)["meta"]["progress"] == dict(state="inactive", percentage=0)
+            assert owner.rpc("metadata", pane=replacement)["meta"]["progress"] == dict(state="inactive", percentage=0)
             replacement_probe = ProgressProbe(owner, replacement)
             replacement_probe.report(1, 27)
             replacement_probe.expect("determinate", 27)
@@ -213,7 +213,7 @@ with (artifacts / "progress-smoke.log").open("w") as log, AppFixture() as owner,
             clients.clear()
             stop_daemon(owner.env["GMUX_SOCKET"])
             owner.start(daemon, "serve", stdout=log, stderr=log)
-            wait_for(lambda: owner.rpc("_metadata", pane=replacement)["meta"]["progress"] == dict(state="inactive", percentage=0))
+            wait_for(lambda: owner.rpc("metadata", pane=replacement)["meta"]["progress"] == dict(state="inactive", percentage=0))
     finally:
         for client in clients:
             client.close()

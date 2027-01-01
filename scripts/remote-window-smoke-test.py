@@ -93,7 +93,7 @@ with scenario("a standalone GTK client aggregates remotes and owns workspaces wi
     command(receiver, "rename", "--tab", original["tab"], "Before GUI", "--connection", "server")
     assert server.rpc("list")["tabs"][0]["name"] == "Before GUI"
     command(receiver, "rename", "--reset", "--tab", original["tab"], "--connection", "server")
-    assert not server.rpc("_state")["execution"]["tabs"][0]["custom_name"]
+    assert not server.rpc("state")["execution"]["tabs"][0]["custom_name"]
     command(receiver, "rename", "--tab", original["tab"], "Server", "--connection", "server")
     temporary = command(receiver, "new", "--connection", "server")
     command(receiver, "close", "--tab", temporary["tab"], "--connection", "server")
@@ -587,13 +587,13 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
 
     check_caller_directories()
     with scenario("requests for a window fail instead of reaching the local daemon when GTK is closed"):
-        before = a.rpc("_state")["execution"]
+        before = a.rpc("state")["execution"]
         target = dict(window=1, pane=own[0]["pane"])
         for request in (dict(method="send", text="echo DO_NOT_SEND", enter=True, **target),
                         dict(method="read", **target), dict(method="new", window=1), dict(method="list", window=1)):
             assert "GTK app is not running" in command(a, "rpc", json.dumps(request), check=False)
         assert "omit window" in command(a, "rpc", '{"method":"stop","window":1}', check=False)
-        assert pa.poll() is None and a.rpc("_state")["execution"] == before
+        assert pa.poll() is None and a.rpc("state")["execution"] == before
         assert "DO_NOT_SEND" not in a.rpc("read", pane=own[0]["pane"])["text"]
         assert command(a, "rpc", '{"method":"list"}')["tabs"]
     app = a.start_app(cli, stdout=log, stderr=log)
@@ -687,7 +687,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
                           env=dict(a.env, XDG_CONFIG_HOME=str(a.path / "no-connections")))
         assert "neither saved nor" in refused, refused
         assert "DO_NOT_SEND" not in a.rpc("read", client=False, pane=own[0]["pane"])["text"]
-        remote_execution = b.rpc("_state")["execution"]
+        remote_execution = b.rpc("state")["execution"]
         command(a, "rename", "--connection", "local", "--tab", own[0]["tab"], "Explicit local")
         assert a.rpc("list", client=False)["tabs"][0]["name"] == "Explicit local"
         created_local = command(a, "new", "--connection", "local", "--directory", str(a.path))
@@ -703,7 +703,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         command(a, "close", env=dict(inherited, GMUX_PANE=str(split["pane"])))
         workspace = a.rpc("workspace-add", name="Shell target")["workspace"]
         # The same IDs from another daemon's shell are refused, unless given as options.
-        before = a.rpc("_state", client=False)["execution"]
+        before = a.rpc("state", client=False)["execution"]
         foreign = dict(inherited, GMUX_DAEMON=identities[1])
         unknown = {key: value for key, value in inherited.items() if key != "GMUX_DAEMON"}
         for env, reason in ((foreign, "another daemon"), (unknown, "GMUX_DAEMON is missing")):
@@ -713,7 +713,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
                     refused = command(a, *args, *selector, env=env, check=False)
                     option = "--tab" if args[0] in ("rename", "move") else "--pane"
                     assert reason in refused and "explicit" in refused and option in refused, refused
-        assert a.rpc("_state", client=False)["execution"] == before
+        assert a.rpc("state", client=False)["execution"] == before
         assert tab(identities[0], own[0]["tab"])["workspace"] is None
         command(a, "move", "--connection", "local", "--tab", own[0]["tab"], "--workspace", workspace, env=foreign)
         assert tab(identities[0], own[0]["tab"])["workspace"] == workspace
@@ -721,7 +721,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         command(a, "move", "--workspace", workspace, env=inherited)
         assert tab(identities[0], own[0]["tab"])["workspace"] == workspace
         a.rpc("workspace-remove", workspace=workspace)
-        assert b.rpc("_state")["execution"] == remote_execution
+        assert b.rpc("state")["execution"] == remote_execution
         command(a, "rename", "--connection", "local", "--tab", own[0]["tab"], "Local")
         launcher = a.start(cli, "--connection", "local", stdout=log, stderr=log)
         assert launcher.wait(timeout=8) == 0
@@ -783,7 +783,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
     with scenario("explicit local selectors reject implicit targets on an active remote tab"):
         assert view()["daemon"] == identities[0]
         a.rpc("focus", connection="server", pane=own[1]["pane"])
-        before = [fixture.rpc("_state", client=False)["execution"] for fixture in (a, b, c)]
+        before = [fixture.rpc("state", client=False)["execution"] for fixture in (a, b, c)]
         clean_env = {key: value for key, value in a.env.items() if key not in ("GMUX_PANE", "GMUX_TAB")}
         for connection in ("local", local_name):
             for method, target in (("split", "pane"), ("close", "pane"), ("move", "tab")):
@@ -792,7 +792,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
                 params = {"workspace": None} if method == "move" else {}
                 error = a.rpc(method, connection=connection, check=False, **params)
                 assert f"Specify a {target} on the selected connection" in error["error"], error
-        assert [fixture.rpc("_state", client=False)["execution"] for fixture in (a, b, c)] == before
+        assert [fixture.rpc("state", client=False)["execution"] for fixture in (a, b, c)] == before
         assert all(item["workspace"] is None for item in view()["tabs"])
 
     with scenario("GTK CLI renames, resets, and closes tabs on the selected connection"):
@@ -809,7 +809,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
                     assert tab(identities[other], own[other]["tab"])["name"] == original_names[other]
             reset = command(a, "rename", "--reset", "--tab", target, "--connection", connection)
             assert reset["daemon"] == identities[index], reset
-            assert not fixture.rpc("_state", client=False)["execution"]["tabs"][0]["custom_name"]
+            assert not fixture.rpc("state", client=False)["execution"]["tabs"][0]["custom_name"]
             wait_for(lambda: tab(identities[index], target)["name"] != "CLI renamed")
             command(a, "rename", "--tab", target, original_names[index], "--connection", connection)
             wait_for(lambda: tab(identities[index], target)["name"] == original_names[index])
@@ -850,7 +850,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
                 yield connection
 
         workspace = a.rpc("workspace-add", name="Disconnected")["workspace"]
-        daemon_names = lambda: [item["name"] for item in a.rpc("_state", client=False)["execution"]["tabs"]]
+        daemon_names = lambda: [item["name"] for item in a.rpc("state", client=False)["execution"]["tabs"]]
         def assigned(daemon, workspace):
             saved = json.loads((a.config / "clients/gtk/state.json").read_text())["assignments"]
             return any(tab["daemon"] == daemon and target == workspace for tab, target in saved)
@@ -942,7 +942,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
 
     with scenario("explicit remote commands never infer local targets or ignore a connection selector"):
         a.rpc("focus", pane=own[0]["pane"])
-        before = [f.rpc("_state", client=False)["execution"] for f in (a, b, c)]
+        before = [f.rpc("state", client=False)["execution"] for f in (a, b, c)]
         for method, params in [
             ("split", {}), ("close", {}), ("move", {"workspace": None}),
             ("metadata", {"pane": own[1]["pane"]}),
@@ -955,7 +955,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
                 env=dict(a.env, GMUX_PANE=str(own[0]["pane"])),
                 text=True, capture_output=True, timeout=10)
             assert result.returncode != 0, result.stdout
-        assert [f.rpc("_state", client=False)["execution"] for f in (a, b, c)] == before
+        assert [f.rpc("state", client=False)["execution"] for f in (a, b, c)] == before
         split = command(a, "--connection", "server", "split", "--pane", own[1]["pane"])
         assert split["daemon"] == identities[1]
         closed = command(a, "--connection", "server", "close", "--pane", split["pane"])
@@ -987,8 +987,8 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         created = dict(tab=selected["id"], pane=selected["active_pane"])
         assert selected["reference"]["daemon"] == identities[1]
         assert selected["panes"][0]["directory"] == str(Path(b.env["HOME"])), "New Tab inherited the selected pane's directory"
-        assert len(a.rpc("_state", client=False)["execution"]["tabs"]) == 1
-        assert len(b.rpc("_state")["execution"]["tabs"]) == 2
+        assert len(a.rpc("state", client=False)["execution"]["tabs"]) == 1
+        assert len(b.rpc("state")["execution"]["tabs"]) == 2
         a.rpc("send", text="printf '\\n%s%s\\n' REMOTE_UI_ INPUT", paste=True, enter=True)
         wait_for(lambda: "REMOTE_UI_INPUT" in b.rpc("read", pane=created["pane"])["text"].splitlines())
         wait_for(lambda: "REMOTE_UI_INPUT" in a.rpc("read")["text"].splitlines(), message="Remote viewport did not reach GTK")
@@ -1040,7 +1040,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         a.rpc("filter", workspace=workspace)
         assert added["daemon"] == identities[1] and added .get("workspace") is None
         assert tab(identities[1], added["tab"])["workspace"] == workspace
-        assert next(t for t in b.rpc("_state")["execution"]["tabs"] if t["id"] == added["tab"]).get("workspace") is None
+        assert next(t for t in b.rpc("state")["execution"]["tabs"] if t["id"] == added["tab"]).get("workspace") is None
         a.rpc("filter", value="all")
         a.rpc("search-tabs", query="other")
         assert [t["connection"] for t in view()["tabs"] if t["visible"]] == ["other"]
@@ -1067,7 +1067,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
             if t["reference"] == dict(daemon=identities[1], id=created_cli["tab"])), None))
         wait_for(lambda: tab(identities[1], created_cli["tab"])["workspace"] == workspace)
         assert routed_tab["panes"][0]["directory"] == str(b.path)
-        assert next(t for t in b.rpc("_state")["execution"]["tabs"] if t["id"] == created_cli["tab"]).get("workspace") is None
+        assert next(t for t in b.rpc("state")["execution"]["tabs"] if t["id"] == created_cli["tab"]).get("workspace") is None
         b.rpc("close", pane=created_cli["pane"])
         wait_for(lambda: all(t["reference"] != dict(daemon=identities[1], id=created_cli["tab"]) for t in view()["tabs"]))
         a.rpc("workspace-edit", workspace=workspace, name="Mixed", directories={identities[0]: str(a.path)})
@@ -1087,7 +1087,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         assert not tab(identities[0], own[0]["tab"])["unread"]
 
     with scenario("explicit local IDs still target local execution while a remote pane is selected"):
-        extra = a.rpc("_command", command=dict(method="new", name="Later local", directory=str(a.path)))["result"]
+        extra = a.rpc("new", client=False, name="Later local", directory=str(a.path))
         wait_for(lambda: any(t["reference"] == dict(daemon=identities[0], id=extra["tab"]) for t in view()["tabs"]))
         a.rpc("focus", connection="other", pane=own[2]["pane"])
         a.rpc("send", pane=extra["pane"], text="printf '\\n%s%s\\n' LOCAL_ID_ ROUTING", paste=True, enter=True)
@@ -1215,7 +1215,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         assert tab(identities[1], added["tab"])["workspace"] == workspace
 
     with scenario("window creation rejects disconnected streams before starting remote shells"):
-        before = b.rpc("_state")["execution"]
+        before = b.rpc("state")["execution"]
         remote_access = b.rpc("connection-list")["remote_access"]
         remote_access["enabled"] = False
         b.rpc("connection-edit", connection="local", remote_access=remote_access)
@@ -1224,19 +1224,19 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
             result = subprocess.run([str(cli), "--connection", "server", *args], env=a.env,
                                     text=True, capture_output=True, timeout=10)
             assert result.returncode != 0 and "Wait for reconnection" in result.stderr, result
-        assert b.rpc("_state")["execution"] == before, "A rejected creation started a remote shell"
+        assert b.rpc("state")["execution"] == before, "A rejected creation started a remote shell"
         assert not tab(identities[1], added["tab"])["connected"]
         remote_access.update(enabled=True, listen_address=addresses[1])
         b.rpc("connection-edit", connection="local", remote_access=remote_access)
         wait_for(lambda: tab(identities[1], added["tab"])["connected"])
-        assert b.rpc("_state")["execution"] == before
+        assert b.rpc("state")["execution"] == before
 
     with scenario("queued directory launches retain their destination across default changes"):
         remote_access["enabled"] = False
         b.rpc("connection-edit", connection="local", remote_access=remote_access)
         wait_for(lambda: not tab(identities[1], added["tab"])["connected"])
         original = {t["id"] for t in b.rpc("list")["tabs"]}
-        local_before = a.rpc("_state", client=False)["execution"]
+        local_before = a.rpc("state", client=False)["execution"]
         for path in (b.path, b.path.parent):
             launcher = a.start(cli, "--connection", "server", "--directory", str(path), stdout=log, stderr=log)
             assert launcher.wait(timeout=8) == 0
@@ -1248,7 +1248,7 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
             return [t for t in b.rpc("list")["tabs"] if t["id"] not in original]
         wait_for(lambda: len(launched()) == 2)
         assert {t["panes"][0]["directory"] for t in launched()} == {str(b.path), str(b.path.parent)}
-        assert a.rpc("_state", client=False)["execution"] == local_before
+        assert a.rpc("state", client=False)["execution"] == local_before
         for t in launched():
             b.rpc("close-tab", tab=t["id"])
 

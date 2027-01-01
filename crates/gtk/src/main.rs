@@ -15,7 +15,7 @@ mod settings;
 mod terminal;
 mod terminal_canvas;
 
-use crate::client::control::PublicRequest;
+use crate::client::control::{WindowRequest, layout_method, workspace_method};
 use anyhow::Context as _;
 type LayoutCommand = crate::client::control::Command<u64, u64>;
 use crate::client::model;
@@ -235,7 +235,7 @@ use crate::client::ipc::call;
 /// Resolve a request's relative directory against the caller's working directory, not the app's.
 fn resolve_directory(request: &mut serde_json::Value) -> anyhow::Result<()> {
     let method = request["method"].as_str().unwrap_or("");
-    let workspace = LayoutCommand::workspace_method(method);
+    let workspace = workspace_method(method);
     if !workspace && !matches!(method, "new" | "launch") {
         return Ok(());
     }
@@ -262,7 +262,7 @@ fn launch_in_running_app(cli: &Cli) -> anyhow::Result<bool> {
     if !cli.new_window && cli.connection.is_none() && cli.directory.is_none() {
         return Ok(false);
     }
-    let mut request = serde_json::to_value(PublicRequest::Launch {
+    let mut request = serde_json::to_value(WindowRequest::Launch {
         connection: cli.connection.clone(),
         directory: cli.directory.clone(),
         directory_base: None,
@@ -333,8 +333,8 @@ fn main() -> anyhow::Result<ExitCode> {
             "This command controls the GTK app; omit --connection"
         );
         let mut request = match command {
-            Command::Quit => serde_json::to_value(PublicRequest::Quit {})?,
-            Command::List => serde_json::to_value(PublicRequest::List {})?,
+            Command::Quit => serde_json::to_value(WindowRequest::Quit {})?,
+            Command::List => serde_json::to_value(WindowRequest::List {})?,
             Command::New {
                 name,
                 directory,
@@ -384,18 +384,18 @@ fn main() -> anyhow::Result<ExitCode> {
             Command::Move { tab, workspace } => {
                 serde_json::to_value(LayoutCommand::Move { tab, workspace })?
             }
-            Command::Terminal(command) => command.request()?,
+            Command::Terminal(command) => serde_json::to_value(command.request())?,
             Command::Focus {
                 tab,
                 workspace,
                 pane,
-            } => serde_json::to_value(PublicRequest::Focus {
+            } => serde_json::to_value(WindowRequest::Focus {
                 connection: None,
                 tab,
                 workspace,
                 pane,
             })?,
-            Command::Screenshot { path } => serde_json::to_value(PublicRequest::Screenshot {
+            Command::Screenshot { path } => serde_json::to_value(WindowRequest::Screenshot {
                 path: std::path::absolute(path)?,
             })?,
             Command::Rpc { request } => gmux_protocol::json::parse(request.as_bytes())?,
@@ -431,12 +431,12 @@ fn main() -> anyhow::Result<ExitCode> {
                     );
                 }
                 anyhow::ensure!(
-                    !LayoutCommand::workspace_method(method),
+                    !workspace_method(method),
                     "Workspace commands control the GTK app; omit --connection"
                 );
             }
             if request["method"] == "focus"
-                || LayoutCommand::supports(request["method"].as_str().unwrap_or(""))
+                || layout_method(request["method"].as_str().unwrap_or(""))
             {
                 request["connection"] = serde_json::json!(connection);
                 call(request)?

@@ -49,7 +49,7 @@ with (artifacts / "ownership-smoke.log").open("w") as log, \
                                ("focus",dict(pane=x["pane"])),("new",dict(workspace=1))]:
             assert "error" in a.rpc(method, check=False, **params), method
         assert path.read_bytes() == before
-        state = a.rpc("_state")
+        state = a.rpc("state")
         assert set(state["execution"]) == {"tabs"}, state
         assert all("workspace" not in tab and "active" not in tab for tab in state["execution"]["tabs"])
         assert invalid_client.read_text() == "{invalid client state"
@@ -58,14 +58,14 @@ with (artifacts / "ownership-smoke.log").open("w") as log, \
     with scenario("persistence failures remain warnings on successful command outcomes and snapshots"):
         path = a.config / "execution.json"
         saved = path.read_bytes()
-        before = a.rpc("_state")["revision"]
+        before = a.rpc("state")["revision"]
         path.unlink()
         path.mkdir()  # Atomic replacement cannot overwrite a directory.
         try:
             outcome = a.rpc("rename", tab=x["tab"], name="Unsaved outcome")
             assert outcome["ok"] and outcome["daemon"] == identity, outcome
             assert "Could not save execution" in outcome["warning"] and "error" not in outcome, outcome
-            reply = a.rpc("_execution", request=dict(method="rename", tab=x["tab"], name="Unsaved snapshot"))
+            reply = a.rpc("rename", tab=x["tab"], name="Unsaved snapshot", snapshot=True)
             assert reply["result"]["ok"] and reply["revision"] > before, reply
             assert "Could not save execution" in reply["result"]["warning"], reply
             assert reply["execution"]["tabs"][0]["name"] == "Unsaved snapshot", reply
@@ -85,7 +85,7 @@ with (artifacts / "ownership-smoke.log").open("w") as log, \
         assert ids["reserved_through"] >= greatest
         assert saved["scrollback"], "Stop must publish checkpoint references on disk"
         first = start(a,log)
-        state = a.rpc("_state")
+        state = a.rpc("state")
         assert set(state["execution"]) == {"tabs"}, state
         assert state["daemon"] == identity
         with scenario("control replies and reconnect streams contain only client execution fields"):
@@ -94,7 +94,7 @@ with (artifacts / "ownership-smoke.log").open("w") as log, \
                 attached = client.state(state["revision"])
                 assert set(attached["execution"]) == {"tabs"}, attached
                 assert attached["daemon"] == identity
-                reply = a.rpc("_execution", request=dict(method="rename", tab=x["tab"], name="Restored"))
+                reply = a.rpc("rename", tab=x["tab"], name="Restored", snapshot=True)
                 assert set(reply["execution"]) == {"tabs"}, reply
                 assert reply["revision"] > state["revision"]
                 updated = client.state(reply["revision"])
@@ -147,7 +147,7 @@ with (artifacts / "ownership-smoke.log").open("w") as log, \
                 peer.connect(crash.env["GMUX_SOCKET"])
                 peer.sendall(b'{"method":"new","name":"Pending"}\n')
                 pending = wait_for(lambda: next(
-                    (t for t in crash.rpc("_state")["execution"]["tabs"] if t["name"] == "Pending"), None
+                    (t for t in crash.rpc("state")["execution"]["tabs"] if t["name"] == "Pending"), None
                 ))
                 process.kill()
                 process.wait(timeout=5)
@@ -198,7 +198,7 @@ with (artifacts / "ownership-smoke.log").open("w") as log, \
             for _ in range((boundary - base["pane"]) // 2):
                 tab = runtime.rpc("new")
                 runtime.rpc("close-tab", tab=tab["tab"])
-            before = runtime.rpc("_state")
+            before = runtime.rpc("state")
             failed = runtime.rpc("new", check=False)
             assert "Could not durably reserve IDs" in failed["error"], failed
             assert ids_path.read_text() == "{corrupt"
@@ -216,7 +216,7 @@ with (artifacts / "ownership-smoke.log").open("w") as log, \
                         assert json.loads(ids_path.read_text())["reserved_through"] > boundary
         finally:
             runtime.config.chmod(mode)
-        after = runtime.rpc("_state")
+        after = runtime.rpc("state")
         assert after["revision"] == before["revision"] and after["execution"] == before["execution"]
         assert runtime.rpc("new")["tab"] == boundary + 1
         runtime.rpc("stop")

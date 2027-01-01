@@ -120,7 +120,7 @@ with received.open('ab', buffering=0) as output:
             output.write(data)
 ''')
         fixture.rpc("send", pane=self.pane, text=" ".join(map(shlex.quote, [sys.executable, str(script), str(self.control), str(self.received)])), enter=True)
-        wait_for(lambda: fixture.rpc("_metadata", pane=self.pane)["meta"]["title"] == "READ_PROBE_READY")
+        wait_for(lambda: fixture.rpc("metadata", pane=self.pane)["meta"]["title"] == "READ_PROBE_READY")
 
     def write(self, text):
         self.serial += 1
