@@ -6,6 +6,8 @@ import shlex
 import subprocess
 import time
 
+from gi.repository import Gio, GLib
+
 from cargo_test_support import cargo_binary
 from test_support import AppFixture, create_tab_when_connected, delayed_saves, scenario, wait_for
 from wayland_test_support import WaylandInput, ensure_wayland_session
@@ -43,6 +45,13 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-im-") as fixture
         native.tap(ord("t"))
         native.key(SHIFT, False)
         native.key(CONTROL, False)
+
+    def act_on(action, target):
+        window = fixture.rpc("windows")["windows"][0]["id"]
+        Gio.bus_get_sync(Gio.BusType.SESSION).call_sync(
+            "dev.gmux.Gmux", f"/dev/gmux/Gmux/window/{window}", "org.gtk.Actions", "Activate",
+            GLib.Variant("(sava{sv})", (action, [GLib.Variant("s", target)], {})), None,
+            Gio.DBusCallFlags.NONE, 3000)
 
     def received():
         return file.read_text()
@@ -158,6 +167,18 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-im-") as fixture
         type_text("\n")
         wait_for(lambda: len(received()) > len(earlier))
         assert received() == earlier + "1\n", received()
+        earlier = received()
+
+    with scenario("Enter stays behind its text if another tab closes while the input method handles it"):
+        tab = next(t for t in fixture.rpc("list")["tabs"] if t["active_pane"] != first)
+        with delayed_saves(fixture):
+            type_text("xa~\n")
+            time.sleep(.2)
+            act_on("close-tab", f"{tab['reference']['daemon']}:{tab['reference']['id']}")
+            time.sleep(1)
+        wait_for(lambda: tab["active_pane"] not in panes())
+        wait_for(lambda: len(received()) > len(earlier))
+        assert received() == earlier + "xa\n", received()
 
     with scenario("the window can close while the input method handles a key"):
         with delayed_saves(fixture):

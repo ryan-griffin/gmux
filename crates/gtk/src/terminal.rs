@@ -97,6 +97,8 @@ pub struct Terminal {
     /// Whether this terminal's input method receives keys. What it commits later still belongs
     /// to the line here, whatever an action does with keys.
     im_used: ValueCell<bool>,
+    /// Whether the key it handles belongs to this pane, along with any text it commits.
+    key_passes: ValueCell<bool>,
     /// The key that the input method is handling.
     pending_key: ValueCell<Option<(gdk::Key, KeyLayout, u16, KeyAction)>>,
     on_error: ErrorHandler,
@@ -343,6 +345,7 @@ impl Terminal {
             on_input,
             hold,
             im_used: Default::default(),
+            key_passes: Default::default(),
             pending_key: Default::default(),
             on_error,
             size_label,

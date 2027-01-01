@@ -554,7 +554,7 @@ impl Terminal {
         let weak = Rc::downgrade(self);
         self.im.connect_commit(move |_, text| {
             if let Some(t) = weak.upgrade() {
-                t.commit(text, t.im_used.get());
+                t.commit(text, t.im_used.get() && !t.key_passes.get());
             }
         });
         let weak = Rc::downgrade(self);
@@ -632,11 +632,13 @@ impl Terminal {
                 (t.pending_key).set(Some((key, layout, encoded_modifiers, action)));
                 // An input method can commit text and leave the key to the program, as Enter
                 // after a Hangul syllable.
+                let outer_passes = t.key_passes.replace(passes);
                 let used = match &other {
                     Some(im) => t.hold.compose(im, key, &event),
                     None if passes => t.im.filter_keypress(&event),
                     None => t.hold.filter(&t.im, &event),
                 };
+                t.key_passes.set(outer_passes);
                 t.pending_key.take();
                 if used {
                     return glib::Propagation::Stop;
