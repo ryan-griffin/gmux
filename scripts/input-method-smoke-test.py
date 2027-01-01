@@ -126,6 +126,12 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-im-") as fixture
             select_first()
             time.sleep(1)
         select_first()
+        with created_tab(shown=False):
+            type_text("~\n")
+            time.sleep(.2)
+            fixture.rpc("action", name="search-tabs")
+            time.sleep(1)
+        select_first()
         # The input method does not get keys with Ctrl.
         select_first()
         with created_tab():

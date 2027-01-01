@@ -409,12 +409,11 @@ impl Ui {
             if abandoned {
                 held.composition = Composition::default();
             }
-            let overtaken = std::mem::take(&mut held.overtaken);
-            if !overtaken {
-                // The key itself can still end the line.
-                held.discarding = Some(Instant::now());
+            if !std::mem::take(&mut held.overtaken) {
+                let ends_line = !used && matches!(key, gdk::Key::Return | gdk::Key::KP_Enter);
+                held.discarding = (!ends_line).then(Instant::now);
             }
-            return used || overtaken;
+            return true;
         }
         held.handling -= 1;
         let (shown, unsettled) = (held.composition.shown, held.composition.unsettled());
