@@ -117,7 +117,7 @@ fn update_status(label: &gtk::Label, status: ConnectionStatus<'_>) {
 
 fn authentication_value(selected: u32, token: &str) -> anyhow::Result<Authentication> {
     if selected == 0 {
-        return Ok(Authentication::None);
+        return Ok(Authentication::None {});
     }
     let file = gmux_platform::unix::paths::expand_home(Path::new(token.trim()));
     Ok(Authentication::Token {
@@ -223,19 +223,22 @@ impl ConnectionControls {
             return;
         }
         let weak = Rc::downgrade(self);
-        ui.request_configuration(ConfigurationRequest::ConnectionList, move |ui, result| {
-            let Some(controls) = weak.upgrade() else {
-                return;
-            };
-            controls.loading.set(false);
-            match result.and_then(|v| Ok(serde_json::from_value::<ConnectionList>(v)?)) {
-                Ok(list) => controls.populate(ui, list),
-                Err(error) => show_error(&controls.error, error),
-            }
-            if controls.reload.replace(false) {
-                controls.refresh(ui);
-            }
-        });
+        ui.request_configuration(
+            ConfigurationRequest::ConnectionList {},
+            move |ui, result| {
+                let Some(controls) = weak.upgrade() else {
+                    return;
+                };
+                controls.loading.set(false);
+                match result.and_then(|v| Ok(serde_json::from_value::<ConnectionList>(v)?)) {
+                    Ok(list) => controls.populate(ui, list),
+                    Err(error) => show_error(&controls.error, error),
+                }
+                if controls.reload.replace(false) {
+                    controls.refresh(ui);
+                }
+            },
+        );
     }
     fn populate(self: &Rc<Self>, ui: &Rc<Ui>, mut list: ConnectionList) {
         self.error.set_visible(false);
@@ -276,8 +279,9 @@ impl ConnectionControls {
             let weak = Rc::downgrade(ui);
             row.connect_activated(move |_| {
                 if let Some(ui) = weak.upgrade() {
-                    ui.request_configuration(ConfigurationRequest::ConnectionList, |ui, result| {
-                        match result
+                    ui.request_configuration(
+                        ConfigurationRequest::ConnectionList {},
+                        |ui, result| match result
                             .and_then(|value| Ok(serde_json::from_value::<ConnectionList>(value)?))
                         {
                             Ok(list) => ui.local_connection_editor(
@@ -287,8 +291,8 @@ impl ConnectionControls {
                                 list.remote_access_error.as_deref(),
                             ),
                             Err(error) => ui.message(&error.to_string()),
-                        }
-                    });
+                        },
+                    );
                 }
             });
             self.group.add(&row);
@@ -484,7 +488,7 @@ impl Ui {
             &remote
                 .as_ref()
                 .map(|r| r.authentication.clone())
-                .unwrap_or(Authentication::None),
+                .unwrap_or(Authentication::None {}),
         );
         if let Some(remote) = &remote {
             name.set_text(&remote.name);
@@ -831,7 +835,7 @@ impl Ui {
                         if let Authentication::Token { file } = &current.authentication {
                             token_path.set(&token, file);
                         }
-                        authentication.set_selected((current.authentication != Authentication::None).into());
+                        authentication.set_selected((current.authentication != Authentication::None {}).into());
                     }
                     validate();
                 }
@@ -905,7 +909,7 @@ mod tests {
                     file: gmux_platform::unix::paths::home().join("gmux-token"),
                 }
         );
-        assert!(!path.changed(&Authentication::None, 0, "hidden token path"));
+        assert!(!path.changed(&Authentication::None {}, 0, "hidden token path"));
     }
 
     #[cfg(unix)]

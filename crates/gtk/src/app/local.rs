@@ -195,18 +195,21 @@ impl Ui {
         self: &Rc<Self>,
         callback: impl FnOnce(&Rc<Self>, anyhow::Result<()>) + 'static,
     ) {
-        self.request_configuration(ConfigurationRequest::LocalDaemonStart, move |ui, result| {
-            let result = result.and_then(|value| {
-                let machine: model::Machine = serde_json::from_value(value["local"].clone())?;
-                ui.each_window(|window| {
-                    window.backend.set_local(Some(machine.daemon));
-                    window.sessions.borrow_mut().enable_local(machine.clone());
-                    window.refresh_connections_ui();
+        self.request_configuration(
+            ConfigurationRequest::LocalDaemonStart {},
+            move |ui, result| {
+                let result = result.and_then(|value| {
+                    let machine: model::Machine = serde_json::from_value(value["local"].clone())?;
+                    ui.each_window(|window| {
+                        window.backend.set_local(Some(machine.daemon));
+                        window.sessions.borrow_mut().enable_local(machine.clone());
+                        window.refresh_connections_ui();
+                    });
+                    Ok(())
                 });
-                Ok(())
-            });
-            callback(ui, result);
-        });
+                callback(ui, result);
+            },
+        );
     }
     pub(super) fn set_local_daemon_enabled(
         self: &Rc<Self>,

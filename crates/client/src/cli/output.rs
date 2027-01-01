@@ -494,7 +494,7 @@ impl Incoming {
 
 fn authentication(value: &Authentication) -> String {
     match value {
-        Authentication::None => "None".into(),
+        Authentication::None {} => "None".into(),
         Authentication::Token { file } => format!("Token from {}", path_text(file, None)),
     }
 }

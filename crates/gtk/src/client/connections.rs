@@ -846,11 +846,11 @@ impl Connections {
                             *daemon = Some(origin.machine.daemon);
                         }
                     }
-                    C::ConnectionList
-                    | C::RemoteAccessGet
+                    C::ConnectionList {}
+                    | C::RemoteAccessGet {}
                     | C::RemoteAccessSet { .. }
                     | C::ConnectionAdd { .. }
-                    | C::LocalDaemonStart
+                    | C::LocalDaemonStart {}
                     | C::LocalDaemonStop { .. } => (),
                 }
                 RoutedRequest::Configuration(request)

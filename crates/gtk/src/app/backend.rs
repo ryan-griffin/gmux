@@ -554,7 +554,7 @@ impl Ui {
     }
     pub(super) fn handle_request(self: &Rc<Self>, request: PublicRequest) -> anyhow::Result<Value> {
         match request {
-            PublicRequest::Detach => {
+            PublicRequest::Detach {} => {
                 let window = self.window.clone();
                 glib::timeout_add_local_once(Duration::from_millis(50), move || {
                     window.close();
@@ -583,7 +583,7 @@ impl Ui {
                     "viewport": pane.map(|pane| pane.renderer_geometry()),
                 }))
             }
-            PublicRequest::List => {
+            PublicRequest::List {} => {
                 let tabs = self.tabs.borrow();
                 let daemon = self.sessions.borrow().default_daemon();
                 Ok(json!({

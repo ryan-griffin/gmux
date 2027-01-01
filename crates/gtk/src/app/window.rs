@@ -1005,7 +1005,7 @@ impl Ui {
         let reply_or_error = |result: anyhow::Result<Value>| {
             result.unwrap_or_else(|error| gmux_platform::unix::ipc::error_response(&error))
         };
-        if matches!(request, Request::Public(PublicRequest::Quit)) {
+        if matches!(request, Request::Public(PublicRequest::Quit {})) {
             if ui.sessions.borrow().local_connected() {
                 ui.save_session();
                 ui.request_stop(Some(state), false, move |ui, result| {
@@ -1026,7 +1026,7 @@ impl Ui {
             }
             return;
         }
-        if matches!(request, Request::Internal(InternalRequest::State)) {
+        if matches!(request, Request::Internal(InternalRequest::State {})) {
             if !state.begin() {
                 return;
             }
@@ -1128,7 +1128,7 @@ impl Ui {
             });
             return;
         }
-        if let Request::Public(PublicRequest::Pane(body)) = request {
+        if let Request::Pane(body) = request {
             let connection = connection.as_deref();
             let resolved = body
                 .map_ids(&mut |id| ui.sessions.borrow().external_pane(connection, id))

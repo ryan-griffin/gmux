@@ -20,10 +20,10 @@ impl From<InternalRequest> for Request {
                 Ok(command) => E::Command { command },
                 Err(command) => return Self::Organization(command),
             },
-            InternalRequest::Hello => E::Hello,
+            InternalRequest::Hello {} => E::Hello {},
             InternalRequest::Execution { request } => E::Execution { request },
             InternalRequest::Busy { panes } => E::Busy { panes },
-            InternalRequest::State => E::State,
+            InternalRequest::State {} => E::State {},
             InternalRequest::Metadata { pane } => E::Metadata { pane },
             InternalRequest::Copy { pane } => E::Copy {
                 pane,
@@ -36,9 +36,7 @@ impl From<InternalRequest> for Request {
 }
 impl From<execution::PaneRequest<PaneRef>> for Request {
     fn from(request: execution::PaneRequest<PaneRef>) -> Self {
-        Self::Execution(execution::Request::Public(execution::PublicRequest::Pane(
-            request,
-        )))
+        Self::Execution(execution::Request::Pane(request))
     }
 }
 impl From<connections::ConfigurationRequest> for Request {

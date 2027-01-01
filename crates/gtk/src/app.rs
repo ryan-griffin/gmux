@@ -347,13 +347,9 @@ impl Windows {
             && !matches!(
                 body,
                 Request::Layout(_)
-                    | Request::Public(
-                        PublicRequest::Focus { .. }
-                            | PublicRequest::Launch { .. }
-                            | PublicRequest::Pane(
-                                control::PaneRequest::Read { .. }
-                                    | control::PaneRequest::Links { .. }
-                            )
+                    | Request::Public(PublicRequest::Focus { .. } | PublicRequest::Launch { .. })
+                    | Request::Pane(
+                        control::PaneRequest::Read { .. } | control::PaneRequest::Links { .. }
                     )
             )
         {
@@ -366,8 +362,8 @@ impl Windows {
             && matches!(
                 body,
                 Request::Public(
-                    PublicRequest::Windows
-                        | PublicRequest::NewWindow
+                    PublicRequest::Windows {}
+                        | PublicRequest::NewWindow {}
                         | PublicRequest::Launch { .. }
                 )
             )
@@ -377,7 +373,7 @@ impl Windows {
             }));
             return;
         }
-        if matches!(body, Request::Public(PublicRequest::Windows)) {
+        if matches!(body, Request::Public(PublicRequest::Windows {})) {
             if !request.state.begin() {
                 return;
             }
@@ -386,7 +382,7 @@ impl Windows {
                 let active = ui.active.get();
                 json!({"id":ui.id,"active":ui.window.is_active(),"active_tab":active.map(|r| r.id),"active_reference":active})
             }).collect::<Vec<_>>() }));
-        } else if matches!(body, Request::Public(PublicRequest::NewWindow)) {
+        } else if matches!(body, Request::Public(PublicRequest::NewWindow {})) {
             if !request.state.begin() {
                 return;
             }

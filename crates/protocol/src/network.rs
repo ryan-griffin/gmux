@@ -55,7 +55,7 @@ fn deserialize_listen_address_change<'de, D: serde::Deserializer<'de>>(
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Authentication {
-    None,
+    None {},
     Token {
         #[serde(with = "crate::directory")]
         file: PathBuf,
@@ -74,7 +74,7 @@ impl Default for RemoteAccess {
         Self {
             enabled: false,
             listen_address: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
-            authentication: Authentication::None,
+            authentication: Authentication::None {},
         }
     }
 }
@@ -111,7 +111,7 @@ impl std::fmt::Display for RemoteAccessConflict {
             current.listen_address
         )?;
         match &current.authentication {
-            Authentication::None => f.write_str("no authentication"),
+            Authentication::None {} => f.write_str("no authentication"),
             Authentication::Token { file } => write!(f, "token file {}", file.display()),
         }
     }
@@ -322,6 +322,11 @@ mod tests {
             }))
             .unwrap()
                 == text
+        );
+        // A token file with the wrong mode must not turn authentication off.
+        assert!(
+            serde_json::from_value::<Authentication>(json!({"mode":"none","file":"/tmp/token"}))
+                .is_err()
         );
     }
 

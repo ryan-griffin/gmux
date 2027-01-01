@@ -169,7 +169,10 @@ fn workers_decode_snapshots_by_request_and_preserve_ordinary_response_fields() {
     let f = Fixture::new();
     let backend = f.backend();
     backend
-        .request(execution(f.local, Execution::Public(Public::Status)), None)
+        .request(
+            execution(f.local, Execution::Public(Public::Status {})),
+            None,
+        )
         .unwrap();
     f.incoming()
         .reply
@@ -182,7 +185,7 @@ fn workers_decode_snapshots_by_request_and_preserve_ordinary_response_fields() {
 
     backend
         .request(
-            execution(f.local, Execution::Internal(Internal::State)),
+            execution(f.local, Execution::Internal(Internal::State {})),
             None,
         )
         .unwrap();
@@ -194,7 +197,7 @@ fn workers_decode_snapshots_by_request_and_preserve_ordinary_response_fields() {
 
     backend
         .request(
-            execution(f.local, Execution::Internal(Internal::State)),
+            execution(f.local, Execution::Internal(Internal::State {})),
             None,
         )
         .unwrap();
@@ -253,7 +256,7 @@ fn full_remote_capacity_leaves_room_for_local_daemon_and_configuration() {
                 gmux_client::connections::ConfigurationRequest::ConnectionAdd {
                     name: None,
                     address: String::new(),
-                    authentication: gmux_protocol::network::Authentication::None,
+                    authentication: gmux_protocol::network::Authentication::None {},
                 },
             ),
             None,
@@ -339,7 +342,7 @@ fn stalled_remote_does_not_block_other_connections_or_organization_and_preserves
         .unwrap();
     let local = backend
         .request(
-            execution(f.local, Execution::Internal(Internal::State)),
+            execution(f.local, Execution::Internal(Internal::State {})),
             None,
         )
         .unwrap();
@@ -452,7 +455,7 @@ fn removing_a_connection_cancels_its_requests_and_shutdown_flushes_the_latest_sa
     assert!(
         backend
             .request(
-                execution(f.local, Execution::Internal(Internal::State)),
+                execution(f.local, Execution::Internal(Internal::State {})),
                 None
             )
             .is_err()

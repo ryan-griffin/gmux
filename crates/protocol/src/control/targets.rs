@@ -8,9 +8,9 @@ impl<P, T> ExecutionRequest<P, T> {
         map_tab: &mut impl FnMut(T) -> anyhow::Result<U>,
     ) -> anyhow::Result<ExecutionRequest<Q, U>> {
         Ok(match self {
-            Self::State => ExecutionRequest::State,
-            Self::List => ExecutionRequest::List,
-            Self::Status => ExecutionRequest::Status,
+            Self::State {} => ExecutionRequest::State {},
+            Self::List {} => ExecutionRequest::List {},
+            Self::Status {} => ExecutionRequest::Status {},
             Self::Scrollback {
                 max_bytes,
                 max_lines,
@@ -179,7 +179,7 @@ impl<P, T> InternalRequest<P, T> {
         map_tab: &mut impl FnMut(T) -> anyhow::Result<U>,
     ) -> anyhow::Result<InternalRequest<Q, U>> {
         Ok(match self {
-            Self::Hello => InternalRequest::Hello,
+            Self::Hello {} => InternalRequest::Hello {},
             Self::Execution { request } => InternalRequest::Execution {
                 request: request.map_ids(map_pane, map_tab)?,
             },
@@ -192,7 +192,7 @@ impl<P, T> InternalRequest<P, T> {
             Self::Command { command } => InternalRequest::Command {
                 command: command.map_ids(map_pane, map_tab)?,
             },
-            Self::State => InternalRequest::State,
+            Self::State {} => InternalRequest::State {},
             Self::Metadata { pane } => InternalRequest::Metadata {
                 pane: pane.map(&mut *map_pane).transpose()?,
             },
@@ -203,20 +203,6 @@ impl<P, T> InternalRequest<P, T> {
             Self::Read { pane } => InternalRequest::Read {
                 pane: pane.map(&mut *map_pane).transpose()?,
             },
-        })
-    }
-}
-
-impl<P> PublicRequest<P> {
-    pub fn map_ids<Q>(
-        self,
-        map_pane: &mut impl FnMut(P) -> anyhow::Result<Q>,
-    ) -> anyhow::Result<PublicRequest<Q>> {
-        Ok(match self {
-            Self::Status => PublicRequest::Status,
-            Self::Stop => PublicRequest::Stop,
-            Self::List => PublicRequest::List,
-            Self::Pane(value) => PublicRequest::Pane(value.map_ids(map_pane)?),
         })
     }
 }
@@ -274,7 +260,8 @@ impl<P, T> Request<P, T> {
             Self::Layout(value) => Request::Layout(value.map_ids(map_pane, map_tab)?),
             Self::Execution(value) => Request::Execution(value.map_ids(map_pane, map_tab)?),
             Self::Internal(value) => Request::Internal(value.map_ids(map_pane, map_tab)?),
-            Self::Public(value) => Request::Public(value.map_ids(map_pane)?),
+            Self::Public(value) => Request::Public(value),
+            Self::Pane(value) => Request::Pane(value.map_ids(map_pane)?),
         })
     }
 }

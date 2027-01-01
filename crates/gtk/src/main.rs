@@ -333,8 +333,8 @@ fn main() -> anyhow::Result<ExitCode> {
             "This command controls the GTK app; omit --connection"
         );
         let mut request = match command {
-            Command::Quit => serde_json::to_value(PublicRequest::Quit)?,
-            Command::List => serde_json::to_value(PublicRequest::List)?,
+            Command::Quit => serde_json::to_value(PublicRequest::Quit {})?,
+            Command::List => serde_json::to_value(PublicRequest::List {})?,
             Command::New {
                 name,
                 directory,

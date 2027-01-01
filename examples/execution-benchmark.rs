@@ -37,7 +37,7 @@ fn measure_decode(bytes: &[u8], typed: bool) -> anyhow::Result<serde_json::Value
         let began = Instant::now();
         if typed {
             drop(black_box(
-                ExecutionRequest::State.decode_reply(black_box(bytes))?,
+                ExecutionRequest::State {}.decode_reply(black_box(bytes))?,
             ));
         } else {
             let value: serde_json::Value = serde_json::from_slice(black_box(bytes))?;

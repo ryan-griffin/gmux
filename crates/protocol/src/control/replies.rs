@@ -191,15 +191,15 @@ impl ExecutionRequest {
     fn decode_payload(&self, bytes: &[u8]) -> anyhow::Result<ExecutionReply> {
         use ExecutionReply as Reply;
         Ok(match self {
-            Self::State
+            Self::State {}
             | Self::New { .. }
             | Self::Split { .. }
             | Self::Close { .. }
             | Self::CloseTab { .. }
             | Self::Rename { .. }
             | Self::ResetName { .. } => Reply::Snapshot(serde_json::from_slice(bytes)?),
-            Self::List => Reply::List(serde_json::from_slice(bytes)?),
-            Self::Status => Reply::Status(crate::json::parse(bytes)?),
+            Self::List {} => Reply::List(serde_json::from_slice(bytes)?),
+            Self::Status {} => Reply::Status(crate::json::parse(bytes)?),
             Self::Scrollback { .. } => Reply::Scrollback(serde_json::from_slice(bytes)?),
             Self::Stop { .. } => Reply::Stopped(serde_json::from_slice(bytes)?),
             Self::Send { .. } | Self::Key { .. } | Self::Notify { .. } => {
@@ -227,30 +227,28 @@ impl Request {
                 return request.decode_payload(bytes);
             }
             Self::Layout(_) => Reply::Outcome(serde_json::from_slice(bytes)?),
-            Self::Internal(InternalRequest::Command { .. } | InternalRequest::State) => {
+            Self::Internal(InternalRequest::Command { .. } | InternalRequest::State {}) => {
                 Reply::Snapshot(serde_json::from_slice(bytes)?)
             }
             Self::Internal(InternalRequest::Busy { .. }) => {
                 Reply::Busy(serde_json::from_slice(bytes)?)
             }
             Self::Internal(InternalRequest::Metadata { .. })
-            | Self::Public(PublicRequest::Pane(PaneRequest::Metadata { .. })) => {
+            | Self::Pane(PaneRequest::Metadata { .. }) => {
                 Reply::Metadata(serde_json::from_slice(bytes)?)
             }
             Self::Internal(InternalRequest::Read { .. } | InternalRequest::Copy { .. })
-            | Self::Public(PublicRequest::Pane(
-                PaneRequest::Read { .. } | PaneRequest::CommandOutput { .. },
-            )) => Reply::Content(serde_json::from_slice(bytes)?),
-            Self::Public(PublicRequest::Pane(PaneRequest::Links { .. })) => {
-                Reply::Links(serde_json::from_slice(bytes)?)
+            | Self::Pane(PaneRequest::Read { .. } | PaneRequest::CommandOutput { .. }) => {
+                Reply::Content(serde_json::from_slice(bytes)?)
             }
-            Self::Public(PublicRequest::Pane(
+            Self::Pane(PaneRequest::Links { .. }) => Reply::Links(serde_json::from_slice(bytes)?),
+            Self::Pane(
                 PaneRequest::Send { .. } | PaneRequest::Key { .. } | PaneRequest::Notify { .. },
-            )) => Reply::Done(serde_json::from_slice(bytes)?),
-            Self::Public(PublicRequest::Status) => Reply::Status(crate::json::parse(bytes)?),
-            Self::Public(PublicRequest::List) => Reply::List(serde_json::from_slice(bytes)?),
-            Self::Public(PublicRequest::Stop) => Reply::Stopped(serde_json::from_slice(bytes)?),
-            Self::Internal(InternalRequest::Hello) => {
+            ) => Reply::Done(serde_json::from_slice(bytes)?),
+            Self::Public(PublicRequest::Status {}) => Reply::Status(crate::json::parse(bytes)?),
+            Self::Public(PublicRequest::List {}) => Reply::List(serde_json::from_slice(bytes)?),
+            Self::Public(PublicRequest::Stop {}) => Reply::Stopped(serde_json::from_slice(bytes)?),
+            Self::Internal(InternalRequest::Hello {}) => {
                 anyhow::bail!("Hello is part of connection setup")
             }
         })

@@ -255,7 +255,7 @@ impl Auth {
             "--token-file requires --auth token"
         );
         Ok(match self {
-            Self::None => gmux_protocol::network::Authentication::None,
+            Self::None => gmux_protocol::network::Authentication::None {},
             Self::Token => gmux_protocol::network::Authentication::Token {
                 file: std::path::absolute(file.context("Token file is required")?)?,
             },
@@ -271,7 +271,7 @@ fn stop_daemon(endpoint: &ipc::Endpoint, force: bool) -> anyhow::Result<StopRepl
     }
     let list = || -> anyhow::Result<ExecutionList> {
         Ok(serde_json::from_value(
-            endpoint.call(PublicRequest::<u64>::List)?,
+            endpoint.call(PublicRequest::List {})?,
         )?)
     };
     // Pane IDs repeat across daemons, so an inherited one counts only on its own.
@@ -410,8 +410,8 @@ fn run() -> anyhow::Result<ExitCode> {
                 max_lines,
             },
         )?,
-        Command::Status => serde_json::to_value(PublicRequest::<u64>::Status)?,
-        Command::List => serde_json::to_value(PublicRequest::<u64>::List)?,
+        Command::Status => serde_json::to_value(PublicRequest::Status {})?,
+        Command::List => serde_json::to_value(PublicRequest::List {})?,
         Command::New {
             name,
             directory,
@@ -440,7 +440,7 @@ fn run() -> anyhow::Result<ExitCode> {
                 OutputFormat::Text
             },
         })?,
-        Command::Stop { .. } => serde_json::to_value(PublicRequest::<u64>::Stop)?,
+        Command::Stop { .. } => serde_json::to_value(PublicRequest::Stop {})?,
         Command::RemoteAccess {
             state,
             listen_address,

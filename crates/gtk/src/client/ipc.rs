@@ -5,6 +5,11 @@ use gmux_client::ipc;
 use serde_json::Value;
 
 fn client_request(body: &Value) -> anyhow::Result<Option<Request>> {
+    // The daemon serves these, so its error is the useful one.
+    let daemon_serves = matches!(
+        body["method"].as_str(),
+        Some("stop" | "scrollback" | "state" | "busy" | "copy" | "wait" | "_copy")
+    );
     match Request::decode(body.clone()) {
         Ok(request) => Ok(Some(request)),
         Err(error) => {
@@ -16,10 +21,10 @@ fn client_request(body: &Value) -> anyhow::Result<Option<Request>> {
                 fields.remove("window");
                 fields.remove("daemon");
             }
-            if gmux_protocol::control::Request::decode(execution).is_ok() {
-                Ok(None)
-            } else {
-                Err(error)
+            match gmux_protocol::control::Request::decode(execution) {
+                Ok(_) => Ok(None),
+                Err(daemon_error) if daemon_serves => Err(daemon_error),
+                Err(_) => Err(error),
             }
         }
     }
@@ -145,6 +150,13 @@ mod tests {
             assert!(client_request(&body).is_err());
         }
         assert!(client_request(&json!({"method":"stop"})).unwrap().is_none());
+        for (body, field) in [
+            (json!({"method":"stop", "if_idle":true}), "if_idle"),
+            (json!({"method":"scrollback", "max_byts":1}), "max_byts"),
+        ] {
+            let error = client_request(&body).err().unwrap().to_string();
+            assert!(error.contains(field), "{error}");
+        }
         assert!(
             client_request(&json!({"method":"scrollback", "connection":"server", "max_bytes":0}))
                 .unwrap()

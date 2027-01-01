@@ -75,7 +75,7 @@ pub fn ensure_expected_daemon(expected: DaemonId, daemon: DaemonId) -> anyhow::R
 
 /// Reject destination fields that this request cannot honor. Ignoring one would
 /// run the command on whichever daemon received it. Internal requests nest another
-/// request, whose own type ignores extra fields on methods without any.
+/// request.
 pub fn reject_destination(request: &serde_json::Value) -> anyhow::Result<()> {
     let method = request["method"].as_str().unwrap_or("This request");
     anyhow::ensure!(
@@ -105,12 +105,15 @@ pub enum OutputFormat {
 
 /// Numeric selectors are the wire format. Clients can carry qualified pane/tab
 /// references until choosing their execution endpoint.
+///
+/// In request types, write variants without fields as `Name {}`. Serde ignores extra
+/// fields on `Name`, even with `deny_unknown_fields`.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ExecutionRequest<P = u64, T = u64> {
-    State,
-    List,
-    Status,
+    State {},
+    List {},
+    Status {},
     Scrollback {
         #[serde(
             default,
@@ -314,7 +317,7 @@ pub enum TabCommand<P = u64, T = u64> {
 #[serde(tag = "method", deny_unknown_fields)]
 pub enum InternalRequest<P = u64, T = u64> {
     #[serde(rename = "_hello")]
-    Hello,
+    Hello {},
     #[serde(rename = "_execution")]
     Execution { request: ExecutionRequest<P, T> },
     #[serde(rename = "_busy")]
@@ -322,7 +325,7 @@ pub enum InternalRequest<P = u64, T = u64> {
     #[serde(rename = "_command")]
     Command { command: Command<P, T> },
     #[serde(rename = "_state")]
-    State,
+    State {},
     #[serde(rename = "_metadata")]
     Metadata { pane: Option<P> },
     #[serde(rename = "_copy")]
@@ -336,18 +339,16 @@ pub enum InternalRequest<P = u64, T = u64> {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "method", rename_all = "kebab-case")]
-pub enum PublicRequest<P = u64> {
-    Status,
-    Stop,
-    List,
-    #[serde(untagged)]
-    Pane(PaneRequest<P>),
+#[serde(tag = "method", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum PublicRequest {
+    Status {},
+    Stop {},
+    List {},
 }
 
 /// Input and inspection requests with the same options in every client.
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "method", rename_all = "kebab-case")]
+#[serde(tag = "method", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum PaneRequest<P = u64> {
     Metadata {
         pane: Option<P>,
@@ -397,7 +398,8 @@ pub enum Request<P = u64, T = u64> {
     Layout(Command<P, T>),
     Execution(ExecutionRequest<P, T>),
     Internal(InternalRequest<P, T>),
-    Public(PublicRequest<P>),
+    Public(PublicRequest),
+    Pane(PaneRequest<P>),
 }
 impl<P, T> Request<P, T> {
     /// Whether a daemon reports a live tab or pane before replying.
@@ -468,7 +470,7 @@ impl Request {
                 }
                 (request, false)
             }
-            Self::Internal(InternalRequest::State) => (ExecutionRequest::State, false),
+            Self::Internal(InternalRequest::State {}) => (ExecutionRequest::State {}, false),
             Self::Internal(InternalRequest::Busy { panes }) => {
                 (ExecutionRequest::Busy { panes }, false)
             }
@@ -489,15 +491,15 @@ impl Request {
                 };
                 (request.into_execution(resolve_pane)?, false)
             }
-            Self::Internal(InternalRequest::Hello) => {
+            Self::Internal(InternalRequest::Hello {}) => {
                 anyhow::bail!("Hello is part of connection setup")
             }
-            Self::Public(PublicRequest::Status) => (ExecutionRequest::Status, false),
-            Self::Public(PublicRequest::Stop) => (ExecutionRequest::Stop { if_idle: false }, false),
-            Self::Public(PublicRequest::List) => (ExecutionRequest::List, false),
-            Self::Public(PublicRequest::Pane(request)) => {
-                (request.into_execution(resolve_pane)?, false)
+            Self::Public(PublicRequest::Status {}) => (ExecutionRequest::Status {}, false),
+            Self::Public(PublicRequest::Stop {}) => {
+                (ExecutionRequest::Stop { if_idle: false }, false)
             }
+            Self::Public(PublicRequest::List {}) => (ExecutionRequest::List {}, false),
+            Self::Pane(request) => (request.into_execution(resolve_pane)?, false),
         })
     }
     pub fn decode(value: serde_json::Value) -> anyhow::Result<Self> {
@@ -510,13 +512,35 @@ impl Request {
             value.get("daemon").is_none(),
             "Only local requests accept a daemon field"
         );
-        Ok(if Command::supports(method) {
-            Self::Layout(serde_json::from_value(value)?)
+        // Choose the type by method. Serde's error then names a field it does not accept,
+        // which errors of types with untagged variants do not.
+        Ok(if TabCommand::supports(method) {
+            Self::Layout(Command::Tab(serde_json::from_value(value)?))
+        } else if method == "new" {
+            let ExecutionRequest::<u64, u64>::New {
+                directory,
+                name,
+                command,
+            } = serde_json::from_value(value)?
+            else {
+                unreachable!("The method selects the variant")
+            };
+            Self::Layout(Command::New {
+                directory,
+                name,
+                command,
+            })
+        } else if PaneRequest::supports(method) {
+            Self::Pane(serde_json::from_value(value)?)
         } else if matches!(method, "state" | "busy" | "copy" | "scrollback" | "wait") {
             Self::Execution(serde_json::from_value(value)?)
         } else if method.starts_with('_') {
             Self::Internal(serde_json::from_value(value)?)
         } else {
+            anyhow::ensure!(
+                matches!(method, "status" | "stop" | "list"),
+                "Unknown method `{method}`"
+            );
             Self::Public(serde_json::from_value(value)?)
         })
     }
@@ -527,7 +551,7 @@ impl Request {
             }
             Self::Layout(_)
             | Self::Internal(InternalRequest::Command { .. })
-            | Self::Public(PublicRequest::Stop) => true,
+            | Self::Public(PublicRequest::Stop {}) => true,
             _ => false,
         }
     }
@@ -580,6 +604,14 @@ pub struct CommandOutcome {
 impl Command {
     pub fn supports(method: &str) -> bool {
         method == "new" || TabCommand::supports(method)
+    }
+}
+impl PaneRequest {
+    pub fn supports(method: &str) -> bool {
+        matches!(
+            method,
+            "metadata" | "command-output" | "read" | "links" | "send" | "key" | "notify"
+        )
     }
 }
 impl TabCommand {
@@ -670,6 +702,31 @@ mod tests {
                     assert!(error.contains(&format!("{method} does not accept a {field}")));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn requests_name_fields_they_do_not_accept() {
+        for (body, field) in [
+            (json!({"method":"send", "pnae":2, "text":"hello"}), "pnae"),
+            (json!({"method":"read", "pane":2, "strat":1}), "strat"),
+            (json!({"method":"new", "comand":["ls"]}), "comand"),
+            (json!({"method":"split", "pane":2, "dwon":true}), "dwon"),
+            (json!({"method":"stop", "if_idle":true}), "if_idle"),
+            (json!({"method":"list", "pane":2}), "pane"),
+            (json!({"method":"state", "pane":2}), "pane"),
+            (json!({"method":"_state", "pane":2}), "pane"),
+        ] {
+            let method = body["method"].as_str().unwrap().to_owned();
+            let error = Request::decode(body).err().unwrap().to_string();
+            assert!(error.contains(field), "{method}: {error}");
+        }
+        // Nested requests are as strict, though a nested command's error does not name the field.
+        for nested in [
+            json!({"method":"_execution", "request":{"method":"state", "pane":2}}),
+            json!({"method":"_command", "command":{"method":"new", "comand":["ls"]}}),
+        ] {
+            assert!(Request::decode(nested).is_err());
         }
     }
 

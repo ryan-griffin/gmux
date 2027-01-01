@@ -379,7 +379,7 @@ mod tests {
             request.body,
             gmux_protocol::control::Request::Internal(
                 gmux_protocol::control::InternalRequest::Execution {
-                    request: ExecutionRequest::State
+                    request: ExecutionRequest::State {}
                 }
             )
         ));

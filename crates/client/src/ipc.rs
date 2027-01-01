@@ -204,7 +204,7 @@ impl Endpoint {
             } => {
                 use gmux_protocol::control::{InternalRequest, Request};
                 let request = Request::decode(body)?;
-                if matches!(request, Request::Internal(InternalRequest::Hello)) {
+                if matches!(request, Request::Internal(InternalRequest::Hello {})) {
                     let deadline = Instant::now() + gmux_protocol::network::TIMEOUT;
                     let client =
                         connect_tcp(address, credentials, *daemon, deadline, context).await?;
@@ -445,7 +445,7 @@ impl Endpoint {
         cancellation: Option<&Cancellation>,
     ) -> anyhow::Result<gmux_protocol::control::CommandReply> {
         self.execute_async(
-            &ExecutionRequest::State,
+            &ExecutionRequest::State {},
             &RequestContext::from_cancellation(cancellation),
         )
         .await?
