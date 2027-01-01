@@ -76,58 +76,20 @@ display scanout. Three-second CPU/RSS samples include caches and allocator arena
 The remote-window suite separately checks routing, stalls, reconnection and
 independent window selections.
 
-## GTK snapshot projection
+## Cell storage and transport
 
-```sh
-cargo test --locked -p gmux-gtk measure_snapshot_projection -- --ignored --nocapture --test-threads=1
-```
-
-This Linux/glibc probe combines cached snapshots from two daemons with 512 tabs
-and 1,024 panes. It warms up 100 projections and times 5,000 more. Retained heap
-bytes come from `mallinfo2` before and after fixture construction and initial
-projection. Run the test alone in a fresh process and compare the same build
-profile and CPU. The measurement excludes terminal widgets, rendering, stream
-buffers, and persistence I/O.
-
-## Grapheme storage and transport
-
-```sh
-cargo test --locked --release -p gmux-daemon grapheme_measurements -- --ignored --nocapture
-cargo run --locked --release -p gmux-client --example scroll-benchmark -- 0
-```
-
-The grapheme probe rewrites a 120 × 40 grid 500 times for ASCII, `e` with one
-combining acute accent, and `a` with 64 three-byte combining marks. It reports
-PTY parsing plus snapshot time, packet encode/decode time, retained packet
-storage including overflow charges, wire bytes, and exported glyph length.
-Encode and decode also run separately. This excludes sockets, shaping, GTK,
-and display presentation. Run without other builds or benchmarks competing
-for CPU. On hybrid CPUs, pin comparison runs to the same core with `taskset`.
-The long fixture is 193 UTF-8 bytes per occupied cell.
-
-On x86-64, cells occupy 40 bytes before overflow text. The probe's ASCII and
-short-combining packets each retain 192,856 bytes; their uniform rows encode to
-871 and 873 bytes. The long fixture retains a conservative 1,229,656 bytes and
-sends 936,869 bytes. Retention includes each cell's overflow allocation even if
-other snapshots share it. The common case has no per-cell text allocation;
-unchanged overflow text reuses its allocation across dirty-row rewrites.
+On x86-64, cells occupy 40 bytes before overflow text. Short text needs no
+per-cell allocation, and unchanged overflow text reuses its allocation across
+dirty-row rewrites. Retained packet size charges each cell's overflow allocation
+even if other snapshots share it.
 Native extraction and wire decoding handle empty and single-byte ASCII values
 directly; other values pass through the UTF-8, NUL and byte-limit checks.
+Cells travel as styled runs, so cost depends on how often the style changes.
+Wide characters cost the most, because each alternates with a flagged spacer cell.
 
-Cells travel as styled runs, so cost depends on how often the style changes. For
-a full 200 × 50 frame, encoding, a Unix socket transfer, and decoding on one core
-take about 45 µs when blank, 62 µs for ASCII, 99 µs with a new color every six
-cells, and 173 µs with a new color in every cell. Wide characters cost the most,
-at 267 µs, because each alternates with a flagged spacer cell.
-
-Owned overflow values and validated variable-length decoding cost more CPU
-than fixed byte-buffer copies. Measure both packet CPU time and Unix/TCP
-scroll latency when changing this representation. The scroll benchmark's
-cached path includes cloning the requested viewport, and its uncached path
-includes socket delivery and packet decoding. The prediction cache includes
-row allocations and overflow text within its 2 MiB budget. See
-[native grapheme limits](native-library.md#grapheme-storage) and the
-[wire format](daemon-api.md) for admission bounds.
+Measure both the daemon and the [scroll latency](#remote-scrolling) when changing
+this representation. See [native grapheme limits](native-library.md#grapheme-storage)
+and the [wire format](daemon-api.md) for admission bounds.
 
 ## Blinking text
 
@@ -137,9 +99,6 @@ Measure retained text phases separately from output and cursor changes:
 cargo build --release --locked -p gmux-gtk --example renderer-benchmark
 GTK_A11Y=none GSK_RENDERER=cairo target/release/examples/renderer-benchmark \
   --blink --frames 60 --cols 120 --rows 40 --output artifacts/text-blink-renderer
-python3 scripts/cargo_build.py --release gmux gmux-gtk
-GSK_RENDERER=gl python3 scripts/text-blink-benchmark.py \
-  --binary target/release/gmux-gtk --seconds 5 --output artifacts/text-blink-cpu.json
 ```
 
 The renderer benchmark alternates visible and hidden phases over ASCII, Unicode,
@@ -149,127 +108,37 @@ new glyph nodes. The shape cache remains unchanged. Rust allocation counters
 measure scene preparation and exclude GTK/Pango/GSK allocations. Phase nodes
 share glyphs and backgrounds instead of storing a second cell grid.
 
-The process benchmark uses a private Wayland session, disables the terminal
-cursor and sets a 1200 ms desktop cycle. It measures ordinary, sparse, dense and
-alternating decorated text, a hidden blinking tab, removed blink and detached
-idle. Samples contain no RPCs or writer output. Each interval checks that daemon
-snapshot and sent-row counters stay unchanged. CPU is a percentage of one core;
-main-thread context switches approximate wakeups and include compositor event
-delivery. RSS samples include shared libraries, caches and the rest of the app.
-The detached sample measures only the daemon. Native prerequisites are listed
-in [testing](testing.md#native-prerequisites).
-
-An i7-13700H run with GTK 4.24.1, Monospace 12 and Cairo measured these
-120 × 40 preparation medians across 60 warmed frames:
-
-| Blink density | Mixed Unicode | Colored decorations |
-| --- | ---: | ---: |
-| None | 0.280 ms | 0.412 ms |
-| One cell | 0.280 ms | 0.402 ms |
-| Every cell | 0.268 ms | 0.369 ms |
-| Alternating cells | 0.342 ms | 0.952 ms |
-
-The native 84 × 28 decorated viewport used the following frontend CPU across
-five-second intervals on the same machine:
-
-| Content | Cairo, % of one core | OpenGL, % of one core |
-| --- | ---: | ---: |
-| Ordinary | 0 observed ticks | 0 observed ticks |
-| One blinking cell | 0.4% | 0.4% |
-| Every cell blinking | 2.0% | 1.2% |
-| Alternating blinking cells | 5.4% | 3.4% |
-| Hidden blinking tab | 0 observed ticks | 0 observed ticks |
-| Blink removed | 0 observed ticks | 0 observed ticks |
-
-Active blinking produced about 6–21 main-thread context switches per second,
-depending on density and backend. Hidden text measured 0 switches/s on Cairo
-and 0.2/s on OpenGL; removing blink measured 0/s on both. Detached daemon idle
-had zero CPU ticks and switches. All intervals produced zero daemon viewport
-snapshots and sent rows. The clock resolution was 0.2% of one core per sample.
-Frontend RSS across the four visible cases was 64.93–65.12 MiB on Cairo and
-285.38–285.45 MiB on OpenGL. Backend/driver memory is included, so these totals
-do not isolate retained-node storage.
+Visible blinking text wakes only the frontend. It sends no daemon snapshots or
+rows, and hidden tabs and panes without blinking text run no blink timer.
 
 ## Keyboard input
 
-Run `python3 scripts/keyboard-benchmark.py` to measure the native encoder bridge
-and the production GTK layout lookup/device snapshot in a private Wayland
-display. It builds the release GTK example and an optimized C probe, and writes
-samples, source/binary hashes and summaries to `artifacts/keyboard-benchmark.json`.
-The native desktop prerequisites in [testing](testing.md) apply. The C probe uses
-an indirect call to preserve the FFI boundary, and the public Ghostty allocator
-API to count key-object allocations. The C workload cycles press, repeat and
-release of Shift+A. Metadata timing covers the layout lookup and lock-state
-snapshot, excluding event dispatch, JSON, IPC, PTY handling and presentation.
-
-The measured loops make zero native key-object allocations and zero Rust metadata
-allocations. GDK's C allocations are not counted. Consumed shortcuts bypass
+Encoding a key makes no native key-object allocations, and looking up its layout
+and lock state makes no Rust allocations. Consumed shortcuts bypass
 layout translation, and Wayland translates base characters without allocating a
 keymap entry list.
 
 ## Application clipboard writes
 
-Measure admission and binary transport independently of GTK:
-
-```sh
-cargo run --locked --release -p gmux-client --example clipboard-benchmark > artifacts/clipboard-transport-benchmark.json
-cargo test --locked --release -p gmux-daemon clipboard_admission_measurements -- --ignored --nocapture
-python3 scripts/check.py --native --only clipboard clipboard-ui
-```
-
-The client benchmark performs 100 encode/decode/byte-comparison iterations per
-case with a reusable output buffer. Allocation counts cover Rust allocation and
-reallocation calls during those iterations, excluding source construction and
-GTK/native allocators. Binary cases use synthetic NUL bytes with the PNG MIME
-type; native tests separately transfer a real PNG. Text cases include bytes
-that JSON would escape. The whole payload travels as raw bytes.
-
-On an x86-64 i7-13700H release build, a 4 MiB binary offer took a median 0.48 ms
-and maximum 0.71 ms for encoding, decoding and comparison. Its wire record added
-575 bytes. Each iteration allocated five times, totaling 4,195,056 bytes,
-including one decoded payload allocation. A 4 MiB three-format offer allocated
-nine times, totaling 4,195,242 bytes, and added 646 wire bytes. The source offer,
-reusable transport buffer, and decoded offer each retain one payload copy.
+The whole payload travels as raw bytes. The source offer, reusable transport
+buffer, and decoded offer each retain one payload copy.
 GDK takes ownership of the decoded byte vectors without another payload copy;
 actual plain text also needs a String provider.
 
-Borrowed 4 MiB PNG admission took a median 0.12 ms and maximum 1.15 ms over 100
-requests, including the first allocation. The event queue retained the payload
-plus bounded MIME/vector metadata. A second large request returned busy without
-copying its payload. Queue-overflow tests also verify that rejected encoding
-does not allocate a payload-sized output buffer or lose earlier offers.
-
-The same benchmarks measure full-queue rejection separately. Size admission runs
-before UTF-8/NUL validation, so backpressure never scans a rejected payload. A
-4 MiB plain-text request took a median 112 ns to return busy from engine admission
-and 58 ns to reject in transport encoding. Transport rejection allocated only its
-72-byte error object and left the queue buffer's length and capacity unchanged.
-These timings exclude native protocol decoding, which precedes the callback.
+The event queue retains one payload copy plus bounded MIME/vector metadata.
+Size admission runs before UTF-8/NUL validation, so a full queue rejects a request
+without scanning or copying its payload. Transport rejection leaves the queue
+buffer's length and capacity unchanged. Clipboard delivery adds no polling timer.
 
 The `clipboard` smoke suite records `artifacts/clipboard-stream-measurements.json`.
 It sends 48 one-MiB rich writes at 5 ms intervals to a stopped reader, observes
 the daemon detaching that recipient, and verifies a replacement receives no old
-offers. A debug-build run completed in 1.01 s including fixture file I/O and the
-intentional pauses. Another PTY processed input in 1.98 ms during the flood.
-Daemon RSS was 54,144 KiB before, 111,464 KiB at its process high-water mark, and
-63,772 KiB after. Idle sampling with writes enabled and disabled recorded zero
-daemon CPU ticks over 1.1 s in each case. These short idle samples do not measure
-sub-tick work. Clipboard delivery adds no polling timer.
+offers. It also reports input latency in another PTY during the flood, daemon RSS,
+and idle CPU.
 
 The native parser bounds Kitty MIME and alias counts separately from decoded
-data. Measure metadata retained before commit against the pinned library:
-
-```sh
-cc -O2 -std=c11 '-DGMUX_VERSION="test"' -I.deps/ghostty/include \
-  scripts/clipboard-alias-benchmark.c -L.deps/ghostty/lib \
-  -Wl,-rpath,"$PWD/.deps/ghostty/lib" -lghostty-vt \
-  -o artifacts/clipboard-alias-benchmark
-artifacts/clipboard-alias-benchmark 1000000
-```
-
-Repeated aliases update their targets in place. The probe verifies that the
-embedding callback runs only at commit and reports RSS before and after the
-transaction. See the [current clipboard limits](clipboard.md#application-writes).
+data. Repeated aliases update their targets in place, and the embedding callback
+runs only at commit. See the [current clipboard limits](clipboard.md#application-writes).
 
 ## Program status
 
@@ -289,30 +158,11 @@ retained OSC 7501 status skip sidebar updates. Sidebar aggregation borrows its
 selected summary without cloning report strings. Protocol-specific CLI lists
 clone only their selected record.
 
-Measure native parsing and retained storage with the matching pinned library:
+At the record cap, maximum valid text retains under 180,000 bytes, excluding
+allocator bookkeeping. Transport queue accounting includes retained summary strings.
 
-```sh
-cargo test --locked --release -p gmux-daemon program_status_measurements -- --ignored --nocapture
-cargo test --locked --release -p gmux-daemon maximum_text_and_json_escaping -- --nocapture
-```
-
-An x86-64 release run at the record cap took about 1.8 microseconds per unchanged
-short report and 2.3 microseconds per changing report. The inline record owner is
-152 bytes before allocation. Maximum valid text across 64 records plus the cached
-summary retained 163,168 bytes, excluding allocator bookkeeping and the inline
-owner. Worst-case JSON escaping produced 302,657 bytes for complete records and
-4,750 bytes for the live summary. Transport queue accounting includes retained
-summary strings.
-
-Protocol-specific CLI aggregation borrows candidates and clones only the chosen
-record. The combined sidebar selector allocates no strings or report copies. A
-release microbenchmark with maximum-length messages measured about 0.5 microseconds
-for 64 OSC 7501 panes, or 0.9 microseconds when alternating OSC 7501 and OSC 9;4.
-At 256 panes those figures were 1.9 and 3.5 microseconds. The borrowed selection
-occupies 24 inline bytes on x86-64. The sidebar icon and unread badge share a
-fixed 16-pixel slot and retain three GTK widgets, with no additional report storage.
-The ignored benchmark above measures protocol-specific and combined aggregation
-with 1, 16, 64 and 256 panes.
+The sidebar icon and unread badge share a fixed 16-pixel slot and retain three
+GTK widgets, with no additional report storage.
 
 Measure visible, hidden and detached reporting alongside real input:
 
@@ -328,17 +178,6 @@ This workload retains 64 records in each of three reporting panes and sends
 It starts with idle records and samples indeterminate working records separately.
 Use `--workload program-status-mixed` to measure changing OSC 9;4 progress beneath
 a retained OSC 7501 report, including the sidebar update suppression.
-On the measured system, visible reporting used 10% of one frontend core;
-composited input latency was 66 ms median and 86 ms at the 95th percentile,
-including PipeWire capture. Hidden reporting used about 5% of a frontend core
-and had 51 ms median and 67 ms 95th-percentile input latency. Three visible native
-activity bars used about 7.5% of a frontend core with zero daemon CPU ticks.
-Hidden indeterminate work, true attached idle and detached idle samples all
-measured zero CPU ticks. Frontend resident memory stayed around 119 MiB across
-these scenarios. These figures include the whole application and depend on the
-machine and compositor. With the mixed-protocol workload, visible and hidden
-reporting each used about 2% of a frontend core, with 48–49 ms median input
-latency. Idle and hidden indeterminate samples still measured zero CPU ticks.
 
 The headless program-status suite also records daemon CPU, retained bytes and
 input round-trip time under rapid hidden reports. It asserts zero viewport
@@ -370,30 +209,10 @@ adjacent rectangle endpoints cover the same cells. The benchmark checks the
 exact number of rebuilt rows in each frame, including those unchanged wide
 glyph boundaries.
 
-`accessible-terminal-benchmark` reports rectangle range updates and retained
-range capacity independently of GTK. It reuses one character range per selected
-physical row, including blank cells and complete wide/combining glyphs.
-
-The native benchmark measures selection updates and copies without GTK or
-sockets. It counts newly created tracked references after drag setup:
-
-```sh
-ghostty_prefix=${GHOSTTY_PREFIX:-"$PWD/.deps/ghostty"}
-mkdir -p artifacts
-cc -O2 -std=c11 -DGMUX_VERSION='"benchmark"' -Isrc -I"$ghostty_prefix/include" \
-  scripts/selection-benchmark.c src/ghostty_bridge.c \
-  -L"$ghostty_prefix/lib" -Wl,-rpath,"$ghostty_prefix/lib" \
-  -Wl,--wrap=ghostty_terminal_grid_ref_track -lghostty-vt \
-  -o artifacts/selection-benchmark
-artifacts/selection-benchmark 512 200000
-artifacts/selection-benchmark 10000 200000
-```
-
-Mode 0 is linear and mode 3 is rectangular. Timings use process CPU time;
-copying formats the final selection, whose output differs by shape. Rectangle
-copy uses Ghostty's formatter per physical row, then restores trailing unwritten
-cell padding. Selection updates reuse the two tracked corners and do not scan
-history.
+Accessible text reuses one character range per selected physical row, including
+blank cells and complete wide/combining glyphs. Rectangle copy uses Ghostty's
+formatter per physical row, then restores trailing unwritten cell padding.
+Selection updates reuse the two tracked corners and do not scan history.
 
 ## Application
 
@@ -433,34 +252,10 @@ without applying input-latency thresholds.
 
 ## Semantic shell markers
 
-`scripts/shell-benchmark.c` measures native marker processing and prompt jumps
-with 24 inactive views. It also counts tracked references, allocator usage, and
-render updates. Compile with the same pinned Ghostty library for comparisons:
-
-```sh
-ghostty_prefix=${GHOSTTY_PREFIX:-"$PWD/.deps/ghostty"}
-cc -O2 -std=c11 -DGMUX_VERSION='"benchmark"' -I"$ghostty_prefix/include" \
-  scripts/shell-benchmark.c src/ghostty_bridge.c \
-  -L"$ghostty_prefix/lib" -Wl,-rpath,"$ghostty_prefix/lib" \
-  -Wl,--wrap=ghostty_terminal_new \
-  -Wl,--wrap=ghostty_terminal_grid_ref_track \
-  -Wl,--wrap=ghostty_tracked_grid_ref_free \
-  -Wl,--wrap=ghostty_render_state_update -lghostty-vt \
-  -o artifacts/shell-benchmark
-artifacts/shell-benchmark 1 50000 100000 0
-artifacts/shell-benchmark 1 50000 100000 1
-```
-
-Arguments select OSC 133 markers, command count, retained-line limit, and
-allocation counting. A zero line limit uses the terminal's default history
-budget. Timing uses process CPU and excludes GTK, Rust metadata serialization,
-socket delivery, and shell execution. Count allocations separately from CPU
-measurements. The allocator figures cover libghostty bookkeeping, excluding
-its memory-mapped grid pages. `prompt_anchor_bytes` separately measures the
-bridge's prompt index. It starts at 768 bytes on 64-bit systems, doubles
-as needed up to 48 KiB, and is released when no prompt anchors remain.
-The benchmark asserts that all tracked references and counted allocations
-are released and no render updates occur for inactive views.
+The bridge's prompt index starts at 768 bytes on 64-bit systems, doubles
+as needed up to 48 KiB, and is released when no prompt anchors remain. Shell
+markers cause no render updates for inactive views. The `shell` suite checks
+that tracked references stay bounded and are released.
 
 Each pane has at most 2,048 prompt references, two reusable output targets, and a
 reusable reference to the end of the latest output. A prompt keeps a second
@@ -501,25 +296,6 @@ and `compressed_bytes` describe native page storage. Whole-process RSS also
 includes allocator retention, engine bookkeeping, stacks, and caches. Neither
 page statistic is an RSS cap. The report records binary and library hashes.
 See [retention configuration](scrollback.md) for defaults and page granularity.
-
-An x86-64 Linux release run on an Intel Core i7-13700H used 100 samples per
-latency phase. The first workload
-had four panes with 20,000 generated lines each; the second had twelve panes
-with 12,000 lines each. Values below sum native memory across all panes.
-
-| Workload | Page virtual MiB, before / after | Page resident MiB, before / after | Process RSS MiB, before / after | Save + prune |
-| --- | ---: | ---: | ---: | ---: |
-| 4 panes | 102.27 / 8.23 | 96.14 / 2.11 | 102.70 / 11.45 | 6.20 ms |
-| 12 panes | 192.19 / 26.25 | 173.81 / 7.88 | 180.57 / 19.45 | 15.62 ms |
-
-Input p95 was 15.97 / 15.93 ms for four panes and 15.66 / 15.75 ms for twelve.
-Control p95 was 0.74 / 0.75 ms and 0.86 / 0.89 ms respectively. These are
-single-process observations, not latency guarantees. After compression, pruning
-took 2.86 ms and 3.55 ms, removing 140 and 252 compressed pages respectively.
-Their compressed payloads occupied 12.07 MiB and 21.76 MiB before pruning.
-Neither detached daemon woke its main thread during the final 5.5-second idle
-observation. Byte zero erased remaining history while preserving active-page
-allocations, so native page bytes did not fall further in that step.
 
 ## Idle scrollback compression
 
@@ -627,43 +403,6 @@ It also checks GTK's display interval. Its report includes observed
 input-to-snapshot timing, reply bytes, and retained history-cache bytes. This
 timing includes test IPC and excludes compositor presentation.
 
-## Accessible text
-
-```sh
-cargo build --release --locked -p gmux-gtk --example accessible-terminal-benchmark
-mkdir -p artifacts
-target/release/examples/accessible-terminal-benchmark \
-  > artifacts/accessibility-benchmark.json
-```
-
-This benchmark isolates text construction for ASCII and Unicode grids. It
-compares fresh allocation, retained-buffer rebuilds, and color-only row updates.
-It excludes GTK, transport, rendering, and AT-SPI delivery. Timings are calibrated
-batch means per operation, not individual input-latency percentiles.
-
-## OSC 8 snapshots
-
-The native probe measures unchanged snapshots and identical first-row rewrites
-on an 80 × 24 grid with 20 rows of ordinary text, one repeated short target, or
-one repeated 1,500-byte target. It reports process CPU per snapshot, bridge
-allocation calls, URI lookups and retained link capacity before and after clear.
-The counters exclude allocations inside the shared Ghostty library.
-
-```sh
-mkdir -p artifacts
-cc -O2 -std=c11 -DGMUX_VERSION='"benchmark"' -I.deps/ghostty/include -Isrc \
-  scripts/hyperlink-benchmark.c -L.deps/ghostty/lib \
-  -Wl,-rpath,"$PWD/.deps/ghostty/lib" -Wl,--wrap=malloc \
-  -Wl,--wrap=calloc -Wl,--wrap=realloc \
-  -Wl,--wrap=ghostty_grid_ref_hyperlink_uri -lghostty-vt \
-  -o artifacts/hyperlink-benchmark
-artifacts/hyperlink-benchmark long-output 1000
-```
-
-Use matching compiler flags and Ghostty builds when comparing revisions. This
-probe does not measure frontend input latency or physical display latency.
-Use the renderer benchmark separately to check row rebuilds and drawing costs.
-
 ## Clipboard copy
 
 Plain copy streams one formatter pass into a bounded buffer. HTML is generated
@@ -671,89 +410,14 @@ only on request, with an independent 8 MiB writer budget and final-output limit.
 It adds no work to viewport extraction and no copy cache to engines or views.
 The desktop retains the current offer until it is replaced.
 
-Measure the complete Rust engine path, including HTML normalization and JSON
-size accounting, in fresh processes:
-
-```sh
-GMUX_COPY_CASE=styled GMUX_COPY_CELLS=100000 GMUX_COPY_FORMATS=text-html \
-  cargo test --locked --release -p gmux-daemon copy_measurements -- --ignored --nocapture
-```
-
-Cases are `uniform`, alternating indexed colors (`styled`), or alternating RGB
-colors with bold, italic and decorations (`heavy`). Formats are `text` and
-`text-html`. Cell counts are multiples of 1,000, up to 131,000. The probe reports
-50-copy mean wall time, actual representation sizes, RSS with the offer alive,
-and peak RSS growth after resetting Linux's ingestion high-water mark. RSS
-includes allocator retention and does not measure GTK, transport, or GPU memory.
-
 HTML normalization copies matching ASCII runs in batches and writes RGB colors
 without general-purpose formatting. It reserves room for inline wrappers and
 caps every output-buffer growth request at the HTML limit. A run that needs
 whitespace reconciliation falls back once, avoiding repeated scans of a long
 prefix before trimmed spaces.
 
-An x86-64 release measurement used three fresh processes per case, with 50
-copies per process. The table reports median process means for 100,000 selected
-characters, including formatting, normalization and JSON accounting:
-
-| Content | Plain + HTML | HTML bytes | Peak RSS growth |
-| --- | ---: | ---: | ---: |
-| Uniform | 2.58 ms | 100,285 | 0.3 MiB |
-| Alternating indexed colors | 39.72 ms | 5,400,285 | 14.7 MiB |
-| Heavy styles | 7.12 ms | Omitted at the limit | 12.7 MiB |
-
-At 2,000 characters, rich copies took 0.10 ms uniform, 0.99 ms with alternating
-indexed colors, and 1.73 ms with heavy styles. Reported peak growth stayed below
-1 MiB. RSS varies with allocator state and page accounting. These are engine
-measurements; destination paste performance varies.
-
-`copy-benchmark.c` measures native plain-text copies and temporarily permits 64 MiB
-of retained terminal data so large selections do not prune themselves:
-
-```sh
-ghostty_prefix=${GHOSTTY_PREFIX:-"$PWD/.deps/ghostty"}
-cc -O2 -std=c11 -DGMUX_VERSION='"benchmark"' -I"$ghostty_prefix/include" \
-  scripts/copy-benchmark.c -L"$ghostty_prefix/lib" \
-  -Wl,-rpath,"$ghostty_prefix/lib" -lghostty-vt -o artifacts/copy-benchmark
-artifacts/copy-benchmark 4000000 styled
-```
-
-## Copy formatter reuse
-
-`copy-formatter-benchmark.c` measures native plain-text and HTML copies over 64
-rows of colored text, unwritten gaps, and padding. Each copy configures one
-formatter and reuses it across styled fragments and rectangular rows.
-
-```sh
-ghostty_prefix=${GHOSTTY_PREFIX:-"$PWD/.deps/ghostty"}
-cc -O2 -std=c11 -I"$ghostty_prefix/include" \
-  scripts/copy-formatter-benchmark.c \
-  -Wl,--wrap=ghostty_formatter_terminal_new \
-  -L"$ghostty_prefix/lib" -Wl,-rpath,"$ghostty_prefix/lib" -lghostty-vt \
-  -o artifacts/copy-formatter-benchmark
-artifacts/copy-formatter-benchmark 1 1
-```
-
-The arguments enable HTML and rectangular selection, respectively; use `0` to
-disable either. The report records process CPU per copy, formatter constructions,
-and output bytes and hash. CPU includes the counting/hash writer, but excludes
-fixture ingestion, GTK, Rust HTML normalization, and socket delivery.
-Byte counts and hashes must match between revisions.
-
-## Client connections
-
-Measure idle client sockets without a daemon or GTK:
-
-```sh
-cargo run --locked --release -p gmux-client --example connection-benchmark -- 64
-```
-
-The example reports process thread count, resident and virtual memory, and setup
-and drop time. It keeps both ends of each Unix socket pair in the measured
-process, samples after 250 ms, and samples again 250 ms after dropping the
-managers. Peer sockets remain open until process exit. These totals include
-allocator retention and the shared I/O runtime; they do not represent the full
-GTK application or active terminal rendering. One I/O thread serves all streams.
+Each copy configures one formatter and reuses it across styled fragments and
+rectangular rows.
 
 ## Remote connections compared with SSH
 
@@ -810,37 +474,3 @@ would save 30%, but at about 50 MB/s, below the rate of a 1 Gbit/s link.
 
 Compare revisions with the same client example built for each protocol version.
 Use `--profiles` and `--systems` to run a subset.
-
-## Direct remote transport dispatch
-
-```sh
-python3 scripts/cargo_build.py --release --headless gmux
-python3 scripts/remote-transport-benchmark.py --binary /path/to/release/gmux \
-  --runs 3 --samples 100 --output artifacts/remote-transport.json
-python3 scripts/daemon-resource-benchmark.py --binary /path/to/release/gmux \
-  --verify --output artifacts/remote-transport-resources.json
-```
-
-Run these probes alone against matching release binaries and the same pinned
-native library. Preserve a baseline executable before building another revision.
-The transport probe hashes its executable and records Linux/kernel information
-and CPU affinity. It runs a Unix reader and TCP reader with four additional
-active TCP frontends. Its pressure case adds twelve slow/nonreading TCP peers
-and paced 160×50 terminal output. It reports heartbeat and input-to-view median,
-p95, p99 and maximum latency for each transport, ordered heartbeat throughput,
-drained stream bytes, generated snapshots/rows, CPU time, context switches,
-thread/FD counts, RSS and high-water memory. It also times one-shot Unix and
-persistent TCP control calls outside the CPU/context-switch measurement interval.
-
-Timings include Python framing, scheduling, shell input, and viewport application
-in the fixture; they exclude GTK and physical scanout. Input-to-view latency
-includes the daemon's frame interval. Paced output throughput measures delivered
-work under this load, not maximum terminal or network throughput. The 2,000-reply
-heartbeat batches also include Python receive overhead. `/proc` CPU time has
-clock-tick resolution; context switches sum surviving daemon threads and can
-miss exited threads. RSS includes allocator retention and output buffers but
-excludes kernel socket memory. Loopback results do not predict WAN latency or
-loss recovery. Compare repeated distributions rather than inferring lower
-interactive latency from fewer socket hops. Use the resource probe for longer
-backpressure, eviction, and cache-recovery checks, and the native remote-window,
-terminal-input, and clipboard suites for GTK behavior.

@@ -63,16 +63,12 @@ fn clipboard_admission_bounds_bytes_and_event_count_and_recovers_after_drain() {
     assert_eq!(admit(text.len()), GMUX_CLIPBOARD_SUCCESS as i32);
     assert_eq!(admit(1), GMUX_CLIPBOARD_BUSY as i32);
     assert_eq!(admit(text.len() + 1), GMUX_CLIPBOARD_INVALID as i32);
-    assert_eq!(
-        engine.take_clipboard_writes()[0]
-            .content
-            .as_ref()
-            .unwrap()
-            .plain_text()
-            .unwrap()
-            .len(),
-        text.len()
-    );
+    let writes = engine.take_clipboard_writes();
+    assert_eq!(writes.len(), 1);
+    let content = writes[0].content.as_ref().unwrap();
+    assert_eq!(content.plain_text().unwrap().len(), text.len());
+    // One copy of the payload, plus bounded metadata.
+    assert!(content.memory_size() <= text.len() + 256);
     assert_eq!(admit(0), GMUX_CLIPBOARD_SUCCESS as i32);
     assert_eq!(
         engine.take_clipboard_writes()[0]
@@ -142,61 +138,6 @@ fn rich_application_requests_are_atomic_owned_and_reply_to_the_program() {
         engine.take_events().0,
         b"\x1b]52;c;\x07\x1b]5522;type=read:status=ENOSYS:id=read\x1b\\"
     );
-}
-
-#[test]
-#[ignore = "clipboard admission latency and transient memory measurement"]
-fn clipboard_admission_measurements() {
-    for (mime, fill) in [("image/png", 0), ("text/plain", b'x')] {
-        let mut engine = Engine::new().unwrap();
-        let data = vec![fill; gmux_protocol::clipboard::MAX_APPLICATION_BYTES];
-        let content = GmuxClipboardContent {
-            mime: GmuxText {
-                ptr: mime.as_ptr(),
-                len: mime.len(),
-            },
-            data: GmuxText {
-                ptr: data.as_ptr(),
-                len: data.len(),
-            },
-        };
-        let ud = (&mut *engine.events as *mut Events).cast();
-        let mut times = Vec::with_capacity(100);
-        let mut busy_times = Vec::with_capacity(100);
-        for _ in 0..100 {
-            let began = std::time::Instant::now();
-            assert_eq!(
-                unsafe { clipboard_write(ud, 0, &content, 1) },
-                GMUX_CLIPBOARD_SUCCESS as i32
-            );
-            times.push(began.elapsed().as_secs_f64() * 1000.0);
-            let retained: usize = engine
-                .events
-                .clipboard
-                .iter()
-                .map(|w| w.content.as_ref().unwrap().memory_size())
-                .sum();
-            assert!(retained <= data.len() + 256);
-            // A full queue must reject a second large write before copying its data.
-            let began = std::time::Instant::now();
-            assert_eq!(
-                unsafe { clipboard_write(ud, 0, &content, 1) },
-                GMUX_CLIPBOARD_BUSY as i32
-            );
-            busy_times.push(began.elapsed().as_nanos());
-            drop(engine.take_clipboard_writes());
-        }
-        times.sort_by(f64::total_cmp);
-        busy_times.sort_unstable();
-        println!(
-            "4 MiB borrowed {mime} admission: median={:.3}ms max={:.3}ms; retained payload={} bytes; busy median={}ns max={}ns",
-            times[50],
-            times[99],
-            data.len(),
-            busy_times[50],
-            busy_times[99]
-        );
-    }
 }
 
 #[test]
@@ -308,83 +249,6 @@ fn rich_copy_falls_back_after_bounded_styled_expansion_and_keeps_view_selection(
     engine
         .with_view(&mut first, |e| assert_eq!(e.copy().unwrap().len(), 100_000))
         .unwrap();
-}
-
-#[test]
-#[ignore = "copy timing and transient memory measurements"]
-fn copy_measurements() {
-    use gmux_protocol::clipboard::Formats;
-    let case = std::env::var("GMUX_COPY_CASE").unwrap_or_else(|_| "uniform".into());
-    let cells = std::env::var("GMUX_COPY_CELLS")
-        .ok()
-        .map(|s| s.parse::<usize>().unwrap())
-        .unwrap_or(100_000);
-    let formats = if std::env::var("GMUX_COPY_FORMATS").as_deref() == Ok("text-html") {
-        Formats::TextHtml
-    } else {
-        Formats::Text
-    };
-    assert!(cells.is_multiple_of(1000) && cells <= 131_000);
-    let mut engine = Engine::new().unwrap();
-    engine.resize(1000, (cells / 1000) as u16, 0, 0).unwrap();
-    let (sequence, characters) = match case.as_str() {
-        "uniform" => ("x", 1),
-        "linked" => (
-            "\x1b]8;;https://example.test/a?x=1&y=2\x07\x1b[31m0123456789\x1b[32mabcdefghij\x1b]8;;\x07",
-            20,
-        ),
-        "styled" => ("\x1b[31mx\x1b[32mx", 2),
-        "heavy" => (
-            "\x1b[1;3;4:3;9;38;2;11;22;33;48;2;44;55;66mx\x1b[38;2;77;88;99mx",
-            2,
-        ),
-        _ => panic!("unknown case"),
-    };
-    engine.write(sequence.repeat(cells / characters).as_bytes());
-    engine
-        .select(
-            (0, 0),
-            (999, (cells / 1000 - 1) as u32),
-            SelectionMode::Cell,
-        )
-        .unwrap();
-    let memory = || {
-        let status = std::fs::read_to_string("/proc/self/status").unwrap();
-        let value = |key| {
-            status
-                .lines()
-                .find_map(|l| l.strip_prefix(key))
-                .unwrap()
-                .split_whitespace()
-                .next()
-                .unwrap()
-                .parse::<u64>()
-                .unwrap()
-        };
-        (value("VmRSS:"), value("VmHWM:"))
-    };
-    // Exclude fixture ingestion from the copy high-water mark on Linux.
-    std::fs::write("/proc/self/clear_refs", "5").unwrap();
-    let before = memory();
-    let content = engine.copy_content(formats).unwrap();
-    let during = memory();
-    let text_bytes = content.text.len();
-    let html_bytes = content.html.as_ref().map_or(0, String::len);
-    drop(content);
-    let started = std::time::Instant::now();
-    let iterations = 50;
-    for _ in 0..iterations {
-        let content = engine.copy_content(formats).unwrap();
-        assert_eq!(content.text.len(), text_bytes);
-        assert_eq!(content.html.as_ref().map_or(0, String::len), html_bytes);
-        std::hint::black_box(content);
-    }
-    let copy_us = started.elapsed().as_secs_f64() * 1e6 / f64::from(iterations);
-    let after = memory();
-    eprintln!(
-        "{}",
-        serde_json::json!({"case":case, "formats":formats, "cells":cells, "copy_us":copy_us, "text_bytes":text_bytes, "html_bytes":html_bytes, "before_rss_kib":before.0, "offer_rss_kib":during.0, "after_rss_kib":after.0, "peak_growth_kib":after.1.saturating_sub(before.1)})
-    );
 }
 
 #[test]

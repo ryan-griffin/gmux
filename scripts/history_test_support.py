@@ -1,4 +1,4 @@
-"""Shared terminal histories and Linux process measurements for benchmarks."""
+"""Shared terminal histories and Linux process measurements for smoke suites."""
 import hashlib
 import math
 import os

@@ -41,10 +41,6 @@ name = "renderer-check"
 test = false
 
 [[example]]
-name = "accessible-terminal-benchmark"
-test = false
-
-[[example]]
 name = "progress-check"
 test = false
 
@@ -54,8 +50,4 @@ test = false
 
 [[example]]
 name = "program-status-check"
-test = false
-
-[[example]]
-name = "keyboard-benchmark"
 test = false

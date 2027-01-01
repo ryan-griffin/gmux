@@ -449,7 +449,7 @@ impl TerminalSession {
     ) -> anyhow::Result<crate::engine::EngineView> {
         self.engine.new_view_in(resources)
     }
-    /// Inject terminal output without PTY scheduling in daemon tests/benchmarks.
+    /// Inject terminal output without PTY scheduling in daemon tests.
     #[cfg(test)]
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> (bool, usize) {
         self.engine.feed(bytes)

@@ -65,7 +65,8 @@ the same connection selection and queued directory handling. Its submodules hand
 - `machine.rs`: machine icons, labels, and connection captions.
 - `branches.rs`: Git subscriptions and labels for metadata collected by the owning daemon.
 
-`crates/gtk/examples/` contains the renderer and accessible-text benchmarks.
+`crates/gtk/examples/` contains the renderer benchmark and the programs that the
+desktop suites use to check widgets.
 `crates/gtk/src/settings.rs` owns GTK preferences. The client library contains no frontend
 appearance settings or GNOME icon names.
 

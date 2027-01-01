@@ -344,70 +344,6 @@ limits do not change actual scrollback retention.
 
 ## Measuring pressure
 
-Run the isolated client storage probe in release mode:
-
-```sh
-cargo test -p gmux-client --release resource_pressure -- --ignored --nocapture
-```
-
-It fills 64 row caches and eight ordered queues, pauses consumers, measures
-retained bytes and Linux RSS, checks executor responsiveness, copies cached
-viewports, then drains every event in order. Producer-owned arguments awaiting
-admission in this synthetic probe are outside its queue-byte measurement.
-
-Measure packet admission and decode scheduling separately:
-
-```sh
-cargo test -p gmux-client --release packet_admission_pressure -- --ignored --nocapture
-cargo test -p gmux-client --release clipboard_decode_pressure -- --ignored --nocapture
-cargo test -p gmux-protocol --release header_decode_cost -- --ignored --nocapture
-```
-
-This uses the real client reader with bounded in-memory sockets. Two partial
-records compete with an interactive stream, followed by thirty-two 8 MiB JSON
-records alongside independent input and update traffic. It reports reserved
-bytes, input/update latency, executor wake latency, CPU time, wall time, and sampled
-Linux RSS. The clipboard variant uses thirty-two 4 MiB clipboard records.
-`header_decode_cost` separates allocation-bound scanning, typed deserialization,
-and complete header decoding for small, plain, escaped, and string-array headers.
-CPU in the socket probe includes the interactive probes and socket copies.
-Run alone for comparable measurements. It excludes daemon generation,
-GTK application time, and display presentation. The normal tests separately
-check bulk-pool saturation, worker cancellation, deadlines, and permit release.
-
-For individual stream events, run:
-
-```sh
-cargo run --release -p gmux-protocol --example stream-codec
-```
-
-This standalone probe uses the counting allocator from `clipboard-benchmark`.
-It reports separate encode/blocking-decode elapsed timings, Linux thread CPU time,
-allocation/reallocation counts, cumulative allocated bytes, wire size, and
-source/decoded retained-size estimates. Cases include metadata, one-row and
-full-pane updates, execution snapshots with zero/one/eight tabs, Git metadata,
-clipboard reads, clears, and offers up to 4 MiB. Buffers are reused after warmup. Retained estimates
-include spare capacity and the full inline `Packet` enum size for every variant;
-allocator bookkeeping is excluded. Keeping pane metadata inline avoids an extra
-allocation per decoded pane update, but small events also occupy the largest
-variant's inline size. These measurements exclude socket I/O, worker scheduling,
-daemon generation, GTK application, and rendering. Run matching release builds
-with the same dependencies, CPU affinity, and workloads to compare versions.
-
-For the native workload, run:
-
-```sh
-python3 scripts/resource-budget-benchmark.py --output artifacts/resource-budget-native.json
-```
-
-This uses the isolated Wayland fixture and measures four windows, three daemons,
-18 panes, 72 pane views, and three raw subscribers that stop reading. It reports
-visible/hidden row-cache bytes, client and daemon RSS, control round trips,
-input-to-view latency, and scroll acknowledgements. The latency measurements
-include RPC overhead and 25 ms observation polling. They do not measure time to
-screen scanout. The native workload covers ordinary view lifecycles; use the
-storage probe to saturate the aggregate allowances.
-
 Measure daemon pressure without GTK:
 
 ```sh
@@ -426,29 +362,8 @@ The same workload can measure a pre-budget binary with `--verify` omitted if
 that binary exposes the `frontend_resources` counters. The headless
 `daemon-resource` smoke suite also checks admission saturation and recovery.
 
-Measure frontend pane ownership separately:
-
-```sh
-cargo test -p gmux-daemon --release frontend_pane_workload -- --ignored --nocapture --test-threads=1
-GMUX_BENCH_VISIBLE=0 cargo test -p gmux-daemon --release frontend_pane_workload -- --ignored --nocapture --test-threads=1
-```
-
-Run alone. This probe uses 32 panes and eight frontends. The default visits eight
-panes per frontend, then hides four. The zero-visible variant keeps all panes
-metadata-only. It counts retained Rust allocation sizes, including hash-table
-buckets and spare capacity, while excluding socket output capacity, native
-Ghostty allocations, and allocator overhead. It reports thread CPU time per
-update and pane-owner teardown time with PTYs and shared terminal engines kept
-alive outside the timed teardown. The default update alternates a row and
-generates a viewport delta; the metadata-only update compares pane metadata.
-Use the daemon pressure benchmark for native memory and disconnection behavior.
-
-Set `GMUX_BENCH_PANES=128 GMUX_BENCH_SCHEDULED=1` to time a complete scheduled
-broadcast to eight frontends with one active pane. The report also counts Rust
-allocations per update. This isolates frame planning and publication without
-poll readiness, socket input, metadata timers or display presentation. Use the
-[daemon scheduling workload](performance.md#event-loop-scheduling) to measure
-those costs and idle blocking end to end.
+Use the [daemon scheduling workload](performance.md#event-loop-scheduling) to
+measure frame planning, idle blocking, and input latency with many panes.
 
 Measure dense searches and ordinary complete navigation separately:
 
@@ -457,8 +372,6 @@ python3 scripts/view-search-benchmark.py --binary /path/to/release/gmux \
   --output artifacts/view-search-dense.json
 python3 scripts/view-search-benchmark.py --binary /path/to/release/gmux \
   --rows 600 --output artifacts/view-search-complete.json
-cargo test -p gmux-daemon --release dense_search_storage -- --ignored --nocapture
-GMUX_SEARCH_ROWS=600 cargo test -p gmux-daemon --release dense_search_storage -- --ignored --nocapture
 ```
 
 The daemon probe uses four independent frontend views, dense history, a rescan,
@@ -473,6 +386,3 @@ Both workloads support complete results with the default four views. Add
 retained histories can reach the explicit search limit. Existing scrollback
 retention determines how much of the generated history survives. Run benchmarks
 alone against matching release binaries.
-The daemon search unit benchmark isolates allocated search capacities and excludes
-native storage, allocator overhead, and process RSS. Use the native multi-window probe
-above for GTK rendering and window-lifecycle measurements.

@@ -90,7 +90,7 @@ class SelectionTest(unittest.TestCase):
 
     def test_known_paths_select_their_suites(self):
         for path, suites in (("scripts/shell-smoke-test.py", ["shell"]), ("scripts/clipboard-check.c", ["clipboard"]),
-                             ("docs/testing.md", []), ("scripts/keyboard-benchmark.py", []),
+                             ("docs/testing.md", []), ("scripts/performance-benchmark.py", []),
                              # Only a benchmark that a suite runs selects it.
                              ("scripts/daemon-resource-benchmark.py", ["daemon-resource"])):
             self.assertEqual(suites_for(path)[1], suites, path)

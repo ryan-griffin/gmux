@@ -1185,25 +1185,3 @@ fn snapshot_order_and_window_history_do_not_change_qualified_identity() {
         assert_eq!(tab.directories, matching.directories);
     }
 }
-
-#[test]
-#[ignore = "snapshot projection measurement; run alone with --nocapture"]
-fn measure_snapshot_projection() {
-    let before = unsafe { libc::mallinfo2() }.uordblks;
-    let mut f = Fixture::new(2);
-    for host in 0..2 {
-        f.hub.project_execution(f.execution(host, 256, 1)).unwrap();
-    }
-    let retained = unsafe { libc::mallinfo2() }.uordblks.saturating_sub(before);
-    for _ in 0..100 {
-        std::hint::black_box(f.hub.snapshot());
-    }
-    let start = Instant::now();
-    for _ in 0..5000 {
-        std::hint::black_box(f.hub.snapshot());
-    }
-    eprintln!(
-        "snapshot_projection tabs=512 panes=1024 iterations=5000 elapsed_us={} retained_heap_bytes={retained}",
-        start.elapsed().as_micros()
-    );
-}
