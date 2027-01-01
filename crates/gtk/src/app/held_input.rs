@@ -513,6 +513,9 @@ impl HoldInput for std::rc::Weak<Ui> {
     fn input_method(&self, pane: PaneRef) -> Option<gtk::IMMulticontext> {
         self.upgrade()?.input_method(pane)
     }
+    fn passes_input(&self) -> bool {
+        self.upgrade().is_some_and(|ui| ui.passes_input())
+    }
     fn composition_changed(&self, composing: bool) {
         if let Some(ui) = self.upgrade() {
             let mut held = ui.held.borrow_mut();
