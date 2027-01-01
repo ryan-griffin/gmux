@@ -226,3 +226,17 @@ fn keyboard_adjustment_keeps_the_fixed_end_of_reverse_drags() {
         })
         .unwrap();
 }
+
+#[test]
+fn copy_separates_rows_after_a_line_edit_removes_a_wrapped_continuation() {
+    for edit in ["\x1b[M", "\x1b[L"] {
+        let mut engine = Engine::new().unwrap();
+        engine.resize(10, 3, 8, 16).unwrap();
+        engine.write(b"0123456789ABCDEF");
+        engine.select((0, 0), (9, 1), SelectionMode::Cell).unwrap();
+        assert_eq!(engine.copy().unwrap(), "0123456789ABCDEF");
+        engine.write(format!("\x1b[2;1H{edit}\x1b[Habcdefghi \x1b[2;1Hsecond").as_bytes());
+        engine.select((0, 0), (9, 1), SelectionMode::Cell).unwrap();
+        assert_eq!(engine.copy().unwrap(), "abcdefghi\nsecond", "{edit:?}");
+    }
+}
