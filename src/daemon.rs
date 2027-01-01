@@ -354,8 +354,9 @@ impl Daemon {
 
     fn close(&mut self, id: u64) {
         self.git_dirty |= self.git.is_some();
-        self.sessions.remove(&id);
-        self.waits.close(id);
+        let session = self.sessions.remove(&id);
+        self.waits
+            .close(id, session.and_then(|session| session.exit_status()));
         self.state.scrollback.remove(&id);
         self.unread_checkpoints.remove(&id);
         self.unread.remove(&id);

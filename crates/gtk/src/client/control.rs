@@ -7,7 +7,7 @@ use gmux_protocol::directory;
 pub type PaneRequest = gmux_protocol::control::PaneRequest<PaneRef>;
 pub type TabCommand = gmux_protocol::control::TabCommand<PaneRef, TabRef>;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "kebab-case")]
@@ -29,6 +29,12 @@ pub enum Command<P = PaneRef, T = TabRef> {
             skip_serializing_if = "Option::is_none"
         )]
         workspace: Option<Option<u64>>,
+        #[serde(
+            default,
+            with = "directory::arguments",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        command: Vec<OsString>,
     },
     WorkspaceAdd {
         name: String,
@@ -359,8 +365,15 @@ impl<P, T> Command<P, T> {
         use gmux_protocol::control::Command as Execution;
         Ok(match self {
             Self::New {
-                directory, name, ..
-            } => Execution::New { directory, name },
+                directory,
+                name,
+                command,
+                ..
+            } => Execution::New {
+                directory,
+                name,
+                command,
+            },
             Self::Tab(command) => Execution::Tab(command),
             organization => return Err(organization),
         })
@@ -390,11 +403,13 @@ impl<P, T> Command<P, T> {
                 directory_base,
                 name,
                 workspace,
+                command,
             } => Command::New {
                 directory,
                 directory_base,
                 name,
                 workspace,
+                command,
             },
             Self::WorkspaceAdd {
                 name,
@@ -482,6 +497,7 @@ mod tests {
             };
             assert_eq!(workspace, expected);
             let encoded = serde_json::to_value(Command::<u64, u64>::New {
+                command: Vec::new(),
                 directory_base: None,
                 directory: None,
                 name: None,

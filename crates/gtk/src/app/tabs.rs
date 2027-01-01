@@ -73,6 +73,7 @@ impl Ui {
     ) {
         self.create_pane(
             Command::New {
+                command: Vec::new(),
                 directory_base: None,
                 directory,
                 name: None,
@@ -577,6 +578,7 @@ impl Ui {
     }
     pub(super) fn split_pane(self: &Rc<Self>, id: PaneRef, down: bool) {
         let split = TabCommand::Split {
+            command: Vec::new(),
             pane: Some(id),
             down,
         };

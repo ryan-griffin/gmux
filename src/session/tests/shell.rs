@@ -153,7 +153,7 @@ fn unlinking_the_running_shell_does_not_replace_it() {
         directory.0.clone(),
         CursorStyle::default(),
         &Theme::adwaita(true),
-        command,
+        command.into(),
         None,
         Default::default(),
     )
@@ -193,7 +193,7 @@ fn a_shell_that_cannot_execute_is_a_launch_error() {
         directory.0.clone(),
         CursorStyle::default(),
         &Theme::adwaita(true),
-        Command::new(&shell),
+        Command::new(&shell).into(),
         None,
         Default::default(),
     );
@@ -239,7 +239,7 @@ fn a_stalled_launch_holds_no_daemon_descriptors() {
         directory.0.clone(),
         CursorStyle::default(),
         &Theme::adwaita(true),
-        Command::new(&shell),
+        Command::new(&shell).into(),
         None,
         Default::default(),
     )

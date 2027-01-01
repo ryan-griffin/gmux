@@ -172,6 +172,12 @@ submitted. When the pane is idle, it returns the last command's status at once. 
 need an explicit `--pane` and refuse the pane they run in. They print nothing on
 success; use `gmux output` for the command's output.
 
+In a pane [created to run a program](terminal-sessions.md#running-a-program-in-a-pane),
+`wait` waits for that program to end, whatever markers appear inside it. A signal counts
+as 128 plus its number. The daemon remembers the status of the last 256 programs that
+ended and closed their panes, until it stops, so `wait` also works after a quick one.
+`send --wait` fails with `unsupported` there and sends nothing.
+
 | Exit status | Meaning |
 |---|---|
 | 0–255 | The command's own status. Values outside this range become 255. |
@@ -192,7 +198,7 @@ object on failure too, unless the request is invalid, such as one without `--pan
 | `busy` | The pane is running a command or has an unfinished line. Nothing was sent. |
 | `not-started` | The line started no command, such as a syntax error or an open quote. |
 | `no-status` | The command ended without a status, or no command has run. |
-| `unsupported` | The shell reports no markers, or cannot take several lines as one paste. |
+| `unsupported` | The shell reports no markers, or cannot take several lines as one paste. For `send --wait`, also a pane that runs a program instead of a shell. |
 | `closed` | The pane closed or its shell exited. |
 | `daemon-stopped` | The daemon stopped. |
 | `disconnected` | The connection to the daemon was lost. |

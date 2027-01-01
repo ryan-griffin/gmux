@@ -1,11 +1,11 @@
 //! Control commands and their ordered persistence.
 use super::*;
 use crate::persistence::{SaveMode, SaveResult};
-use crate::session::LaunchingSession;
+use crate::session::{LaunchingSession, Program};
 use gmux_platform::unix::ipc::CommittedCreation;
 use gmux_protocol::control::*;
 use gmux_protocol::directory::Directory;
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 
 enum Cancellation {
     /// Local Unix IPC request: transitions Pending -> Started atomically before
@@ -175,7 +175,7 @@ enum ControlStep {
         creation: Creation,
     },
 }
-/// Where a new pane goes once its shell has executed.
+/// Where a new pane goes once its process has executed.
 enum Creation {
     New { tab: u64, name: Option<String> },
     Split { target: u64, down: bool },
@@ -219,7 +219,7 @@ impl WaitingControl {
         )
     }
 }
-/// A creation waiting for its shell to execute.
+/// A creation waiting for its process to execute.
 pub(super) struct LaunchingControl {
     session: Box<LaunchingSession>,
     creation: Creation,
@@ -236,7 +236,7 @@ impl LaunchingControl {
         }
         .send(daemon);
     }
-    /// Create the pane, or keep waiting if its shell is still starting.
+    /// Create the pane, or keep waiting if its process is still starting.
     pub(super) fn finish(mut self, daemon: &mut Daemon, worker: &Worker) -> StartOutcome {
         let result = match self.session.finish() {
             Ok(result) => result,
@@ -273,9 +273,21 @@ impl PendingControl {
             if matches!(request.body, Request::Internal(InternalRequest::Hello)) {
                 return Ok(None);
             }
+            // A wait can follow the end of the program that closed its pane.
+            let finished = match &request.body {
+                Request::Execution(wait)
+                | Request::Internal(InternalRequest::Execution { request: wait }) => {
+                    matches!(wait, ExecutionRequest::Wait { pane, text: None }
+                        if daemon.waits.finished_program(*pane).is_some())
+                }
+                _ => false,
+            };
             request
                 .body
-                .into_execution(|pane| daemon.resolve_pane(pane))
+                .into_execution(|pane| match pane {
+                    Some(pane) if finished => Ok(pane),
+                    pane => daemon.resolve_pane(pane),
+                })
                 .map(Some)
         })();
         match prepared {
@@ -507,14 +519,16 @@ impl Daemon {
         pane: u64,
         tab: u64,
         directory: PathBuf,
+        command: Vec<OsString>,
         creation: Creation,
     ) -> anyhow::Result<ControlStep> {
+        let reference = PaneRef {
+            daemon: self.id,
+            id: pane,
+        };
         let session = TerminalSession::launch(
-            PaneRef {
-                daemon: self.id,
-                id: pane,
-            },
-            tab,
+            pane,
+            Program::new(reference, tab, command)?,
             directory,
             CursorStyle::default(),
             &Theme::adwaita(true),
@@ -526,7 +540,7 @@ impl Daemon {
             creation,
         })
     }
-    /// Add a pane whose shell has executed. Dropping the session ends the shell.
+    /// Add a pane whose process has executed. Dropping the session ends the process.
     fn create(
         &mut self,
         creation: Creation,
@@ -534,7 +548,7 @@ impl Daemon {
         cancellation: &Cancellation,
     ) -> anyhow::Result<Mutation<ControlValue>> {
         session.attach_reapers(self.reapers.clone());
-        // Limits can change while the shell starts.
+        // Limits can change while the process starts.
         session.set_scrollback_limits(self.limits)?;
         let pane = session.id();
         let directory = session.directory().to_path_buf();
@@ -606,7 +620,11 @@ impl Daemon {
             return Ok(ControlStep::Cancelled);
         }
         let value: anyhow::Result<ControlValue> = match request {
-            ExecutionRequest::New { directory, name } => {
+            ExecutionRequest::New {
+                directory,
+                name,
+                command,
+            } => {
                 let directory = directory.unwrap_or_else(gmux_platform::unix::paths::home);
                 let directory = gmux_platform::unix::paths::expand_home(&directory);
                 anyhow::ensure!(
@@ -623,6 +641,7 @@ impl Daemon {
                             request: ExecutionRequest::New {
                                 directory: Some(directory),
                                 name,
+                                command,
                             },
                             count: 2,
                         });
@@ -632,15 +651,23 @@ impl Daemon {
                 };
                 let pane = tab + 1;
                 let name = name.filter(|n| !n.trim().is_empty());
-                return self.launch(pane, tab, directory, Creation::New { tab, name });
+                return self.launch(pane, tab, directory, command, Creation::New { tab, name });
             }
-            ExecutionRequest::Split { pane: target, down } => {
+            ExecutionRequest::Split {
+                pane: target,
+                down,
+                command,
+            } => {
                 let tab = self.split_target(target)?.id;
                 let pane = match self.ids.allocate_if(1, || cancellation.begin()) {
                     AllocResult::Allocated(id) => id,
                     AllocResult::NeedRefill => {
                         return Ok(ControlStep::NeedIds {
-                            request: ExecutionRequest::Split { pane: target, down },
+                            request: ExecutionRequest::Split {
+                                pane: target,
+                                down,
+                                command,
+                            },
                             count: 1,
                         });
                     }
@@ -649,7 +676,8 @@ impl Daemon {
                 };
                 self.sessions.get_mut(&target).unwrap().refresh_directory();
                 let directory = self.sessions[&target].directory().to_path_buf();
-                return self.launch(pane, tab, directory, Creation::Split { target, down });
+                let creation = Creation::Split { target, down };
+                return self.launch(pane, tab, directory, command, creation);
             }
             ExecutionRequest::Close { pane, if_idle } => {
                 if if_idle && self.any_busy(&[pane]) {
@@ -1186,6 +1214,7 @@ mod tests {
             ExecutionRequest::New {
                 directory: Some(directory),
                 name: None,
+                command: Vec::new(),
             },
             Reply::remote(reply, gmux_platform::unix::ipc::Wake::new().unwrap()),
             flag.clone(),

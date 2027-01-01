@@ -962,6 +962,22 @@ with (artifacts / "remote-window-smoke.log").open("w") as log, \
         assert closed["daemon"] == identities[1], closed
         wait_for(lambda: len(tab(identities[1], own[1]["tab"])["panes"]) == 1)
 
+    with scenario("panes created through the app can run a program instead of a shell"):
+        for selector, fixture in ((("--connection", "local"), a), (("--connection", "server"), b)):
+            created = command(a, "new", *selector, "--name", "Program", "--", "sh", "-c", 'read x; exit "$1"', "sh", "3")
+            split = command(a, "split", *selector, "--pane", created["pane"], "--", "sleep", "100")
+            daemon_id = identities[0 if fixture is a else 1]
+            assert created["daemon"] == split["daemon"] == daemon_id
+            wait_for(lambda: [p["title"] for p in tab(daemon_id, created["tab"])["panes"]] == ["sh", "sleep"])
+            refused = command(a, "new", *selector, "--", "missing-program", check=False)
+            assert "daemon's PATH" in refused, refused
+            fixture.rpc("send", client=False, pane=created["pane"], text="", enter=True)
+            result = subprocess.run([str(cli), "wait", *selector, "--pane", str(created["pane"])],
+                                    env=a.env, capture_output=True, timeout=10)
+            assert result.returncode == 3, result
+            command(a, "close", *selector, "--pane", split["pane"])
+            wait_for(lambda: all(t["reference"] != dict(daemon=daemon_id, id=created["tab"]) for t in view()["tabs"]))
+
     with scenario("explicit remote creation keeps All Tabs visible and targets the chosen connection"):
         assert "error" in a.rpc("filter", connection="server", check=False)
         assert view()["filter"] == "all"

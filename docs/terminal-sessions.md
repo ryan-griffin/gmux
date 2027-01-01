@@ -2,8 +2,8 @@
 
 `gmux` owns local PTYs, shells, terminal state, and tab/pane topology. Closing a
 window or losing the frontend leaves those sessions running. Reopening Gmux
-reconnects to the same processes. Closing a pane terminates its process; an
-exited shell removes its pane.
+reconnects to the same processes. Closing a pane terminates its process. When a
+pane's shell or program exits, the pane closes.
 
 Quit Gmux and Ctrl+Shift+Q stop the local daemon when the app is connected to it,
 including terminals used by other clients. Remote terminals keep running. A
@@ -12,6 +12,46 @@ the addressed daemon and all of its terminals, whether or not GTK is open. It fa
 if another pane is busy, unless you add `--force`.
 SIGTERM and SIGINT detach a frontend or shut down the daemon, depending on which
 process receives the signal.
+
+## Running a program in a pane
+
+```sh
+gmux new --directory . -- npm run dev
+gmux split -- tail -f 'my log.txt'
+```
+
+`new` and `split` run the program after `--` instead of the login shell. No shell
+interprets it, so it receives its arguments exactly as given. For shell syntax, run a
+shell yourself: `gmux split -- sh -c 'make 2>&1 | tee log'`.
+
+The program starts where the pane's shell would: in the home directory for `new`, or
+the workspace's directory in `gmux-gtk`, and in the target pane's directory for
+`split`. If that directory no longer exists, the command fails. If the program cannot
+start, the command fails and creates no pane.
+
+The program runs on the daemon's machine with the daemon's environment, not that of
+the shell that runs `gmux`. Startup files such as `~/.zshrc` do not run, so `PATH` can
+lack directories that they add. Gmux adds its own directory to the end of `PATH`, sets
+`GMUX_SOCKET`, `GMUX_DAEMON`, `GMUX_TAB`, and `GMUX_PANE`, and describes the terminal
+in `TERM` and similar variables. To use your shell's `PATH`, or other variables, on
+the same machine:
+
+```sh
+gmux split -- env PATH="$PATH" npm run dev
+```
+
+- The pane closes when the program ends, as it does when a shell exits. A
+  [finished or failed report](program-status.md#lifetime-and-limits) keeps it open.
+- [`gmux wait`](shell-integration.md#waiting-for-commands) returns the program's exit
+  status, also after the pane closed.
+- The pane is busy until the program ends, so closing it asks for confirmation and
+  `gmux stop` needs `--force`. An interactive Bash, Zsh, Fish, Nushell, or tcsh is idle
+  at its prompt.
+- The pane's automatic title is the program's name, or the title that it sets.
+- Gmux does not load its shell hooks into a shell started this way. Prompt navigation
+  and `gmux output` need [manual setup](shell-integration.md#manual-and-nested-shells).
+- After a daemon restart, the pane returns with a login shell in the same directory.
+  The program does not run again.
 
 ## Multiple windows
 

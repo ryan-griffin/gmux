@@ -106,6 +106,7 @@ With the daemon running, its CLI can create panes, send input, and deliver alert
 gmux list
 gmux new --name server --directory ~/Projects/my-app
 gmux split --down
+gmux split -- tail -f 'my log.txt'      # runs a program instead of a shell
 gmux send 'cargo test' --enter
 gmux key ctrl+c
 gmux send 'cargo test' --wait --pane 2 # exits with the command's status
@@ -118,11 +119,16 @@ gmux notify --title 'Tests finished' 'All 32 tests passed'
 Commands print readable text. For scripts, add `--json` to any management command,
 as in `gmux new --json`, to get its complete reply with IDs. The text layout may change.
 
+Put a program and its arguments after `--` in `gmux new` or `gmux split` to run it
+directly. The pane closes when the program ends. See
+[running a program in a pane](docs/terminal-sessions.md#running-a-program-in-a-pane).
+
 `gmux key` presses keys the way the program in the pane expects them. Give several
 to press them in order, as in `gmux key escape : w q enter`. See
 [key names](docs/daemon-api.md#key-names).
 
 `--wait` and `wait` need Bash or Zsh with Gmux's hooks, or another shell integration.
+In a pane created to run a program, `wait` returns that program's status.
 See [waiting for commands](docs/shell-integration.md#waiting-for-commands).
 
 Use `gmux read --ansi` to save the visible screen with colors and text styles,

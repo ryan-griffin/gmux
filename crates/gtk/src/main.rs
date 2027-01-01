@@ -79,6 +79,10 @@ enum Command {
         directory: Option<PathBuf>,
         #[arg(long)]
         workspace: Option<u64>,
+        /// Program to run instead of the login shell, with its arguments. No shell interprets
+        /// them. The pane closes when the program ends.
+        #[arg(last = true)]
+        command: Vec<OsString>,
     },
     /// Manage the workspaces shown in GTK. Removing one keeps its tabs open.
     ///
@@ -335,7 +339,9 @@ fn main() -> anyhow::Result<ExitCode> {
                 name,
                 directory,
                 workspace,
+                command,
             } => serde_json::to_value(LayoutCommand::New {
+                command,
                 directory_base: None,
                 name,
                 directory,

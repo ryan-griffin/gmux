@@ -77,6 +77,8 @@ impl AsRawFd for Master {
 pub(super) struct Launch {
     pub(super) command: Command,
     pub(super) slave: OwnedFd,
+    /// Whether the command is the pane's login shell, not a program given by the caller.
+    pub(super) shell: bool,
 }
 
 /// A process that has replaced Gmux's image with its own program.
@@ -88,12 +90,19 @@ pub(super) struct Started {
 impl Launch {
     /// Wait until the program executes or fails to. Slow storage can delay this.
     pub(super) fn run(self) -> anyhow::Result<Started> {
-        let Self { command, slave } = self;
-        // A pane can outlive its saved directory.
-        let directory = command
-            .get_current_dir()
-            .filter(|dir| dir.is_dir())
-            .map_or_else(gmux_platform::unix::paths::home, Path::to_owned);
+        let Self {
+            command,
+            slave,
+            shell,
+        } = self;
+        let directory = command.get_current_dir().filter(|dir| dir.is_dir());
+        // A pane can outlive its saved directory. A program could do harm in another one.
+        anyhow::ensure!(
+            shell || directory.is_some(),
+            "Could not start {}: the pane's directory no longer exists",
+            command.get_program().display()
+        );
+        let directory = directory.map_or_else(gmux_platform::unix::paths::home, Path::to_owned);
         let (mut status, sender) = io::pipe()?;
         let image = Image::new(&command, &directory, sender.as_raw_fd())?;
         // Command only forks and connects the terminal. The image executes itself, so
@@ -111,11 +120,22 @@ impl Launch {
         if let Ok(code) = error.try_into() {
             child.wait()?;
             let error = io::Error::from_raw_os_error(i32::from_ne_bytes(code));
-            let program = command.get_program().display();
-            let directory = directory.display();
-            anyhow::bail!("Could not start {program} in {directory}: {error}");
+            let program = command.get_program();
+            let searched = !shell
+                && error.kind() == io::ErrorKind::NotFound
+                && !program.as_bytes().contains(&b'/');
+            anyhow::bail!(
+                "Could not start {} in {}: {error}{}",
+                program.display(),
+                directory.display(),
+                if searched {
+                    ". Programs are found through the daemon's PATH"
+                } else {
+                    ""
+                }
+            );
         }
-        let shell = ShellTracker::new(Some(child.id()));
+        let shell = ShellTracker::new(Some(child.id()), !shell);
         Ok(Started { child, shell })
     }
 }

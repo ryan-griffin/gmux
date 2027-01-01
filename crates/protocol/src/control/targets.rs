@@ -19,10 +19,23 @@ impl<P, T> ExecutionRequest<P, T> {
                 max_lines,
             },
             Self::Stop { if_idle } => ExecutionRequest::Stop { if_idle },
-            Self::New { directory, name } => ExecutionRequest::New { directory, name },
-            Self::Split { pane, down } => ExecutionRequest::Split {
+            Self::New {
+                directory,
+                name,
+                command,
+            } => ExecutionRequest::New {
+                directory,
+                name,
+                command,
+            },
+            Self::Split {
+                pane,
+                down,
+                command,
+            } => ExecutionRequest::Split {
                 pane: map_pane(pane)?,
                 down,
+                command,
             },
             Self::Close { pane, if_idle } => ExecutionRequest::Close {
                 pane: map_pane(pane)?,
@@ -112,7 +125,15 @@ impl<P, T> Command<P, T> {
         map_tab: &mut impl FnMut(T) -> anyhow::Result<U>,
     ) -> anyhow::Result<Command<Q, U>> {
         Ok(match self {
-            Self::New { directory, name } => Command::New { directory, name },
+            Self::New {
+                directory,
+                name,
+                command,
+            } => Command::New {
+                directory,
+                name,
+                command,
+            },
             Self::Tab(value) => Command::Tab(value.map_ids(map_pane, map_tab)?),
         })
     }
@@ -125,9 +146,14 @@ impl<P, T> TabCommand<P, T> {
         map_tab: &mut impl FnMut(T) -> anyhow::Result<U>,
     ) -> anyhow::Result<TabCommand<Q, U>> {
         Ok(match self {
-            Self::Split { pane, down } => TabCommand::Split {
+            Self::Split {
+                pane,
+                down,
+                command,
+            } => TabCommand::Split {
                 pane: pane.map(&mut *map_pane).transpose()?,
                 down,
+                command,
             },
             Self::Close { pane, if_idle } => TabCommand::Close {
                 pane: pane.map(&mut *map_pane).transpose()?,

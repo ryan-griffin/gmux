@@ -976,6 +976,7 @@ impl Ui {
                 .filter(|&id| self.sessions.borrow().has_workspace(id));
             self.command_requested(
                 Command::New {
+                    command: Vec::new(),
                     directory: Some(launch.directory),
                     directory_base: launch.directory_base,
                     name: None,
@@ -1041,6 +1042,7 @@ impl Ui {
             {
                 match name.as_str() {
                     "new" => Some(Command::New {
+                        command: Vec::new(),
                         directory_base: None,
                         directory: None,
                         name: None,
@@ -1048,6 +1050,7 @@ impl Ui {
                     }),
                     "split-right" | "split-down" => ui.active_pane().map(|pane| {
                         Command::Tab(TabCommand::Split {
+                            command: Vec::new(),
                             pane: Some(pane.id),
                             down: name == "split-down",
                         })

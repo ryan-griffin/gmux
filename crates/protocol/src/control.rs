@@ -9,7 +9,7 @@ mod replies;
 mod targets;
 pub use replies::*;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 
 /// Another process owns the daemon socket or state directory.
 #[derive(Debug)]
@@ -134,11 +134,25 @@ pub enum ExecutionRequest<P = u64, T = u64> {
         #[serde(default, with = "crate::directory::optional")]
         directory: Option<PathBuf>,
         name: Option<String>,
+        /// A program to run instead of the login shell, and its arguments.
+        #[serde(
+            default,
+            with = "crate::directory::arguments",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        command: Vec<OsString>,
     },
     Split {
         pane: P,
         #[serde(default)]
         down: bool,
+        /// A program to run instead of the login shell, and its arguments.
+        #[serde(
+            default,
+            with = "crate::directory::arguments",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        command: Vec<OsString>,
     },
     Close {
         pane: P,
@@ -250,6 +264,13 @@ pub enum Command<P = u64, T = u64> {
         #[serde(default, with = "crate::directory::optional")]
         directory: Option<PathBuf>,
         name: Option<String>,
+        /// A program to run instead of the login shell, and its arguments.
+        #[serde(
+            default,
+            with = "crate::directory::arguments",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        command: Vec<OsString>,
     },
     #[serde(untagged)]
     Tab(TabCommand<P, T>),
@@ -263,6 +284,12 @@ pub enum TabCommand<P = u64, T = u64> {
         pane: Option<P>,
         #[serde(default)]
         down: bool,
+        #[serde(
+            default,
+            with = "crate::directory::arguments",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        command: Vec<OsString>,
     },
     Close {
         pane: Option<P>,
@@ -398,7 +425,15 @@ impl Request {
     ) -> anyhow::Result<(ExecutionRequest, bool)> {
         let mut command = |command: Command| -> anyhow::Result<ExecutionRequest> {
             Ok(match command {
-                Command::New { directory, name } => ExecutionRequest::New { directory, name },
+                Command::New {
+                    directory,
+                    name,
+                    command,
+                } => ExecutionRequest::New {
+                    directory,
+                    name,
+                    command,
+                },
                 Command::Tab(command) => command.into_execution(&mut resolve_pane)?,
             })
         };
@@ -559,9 +594,14 @@ impl TabCommand {
         mut resolve_pane: impl FnMut(Option<u64>) -> anyhow::Result<u64>,
     ) -> anyhow::Result<ExecutionRequest> {
         Ok(match self {
-            Self::Split { pane, down } => ExecutionRequest::Split {
+            Self::Split {
+                pane,
+                down,
+                command,
+            } => ExecutionRequest::Split {
                 pane: resolve_pane(pane)?,
                 down,
+                command,
             },
             Self::Close { pane, if_idle } => ExecutionRequest::Close {
                 pane: resolve_pane(pane)?,

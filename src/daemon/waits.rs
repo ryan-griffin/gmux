@@ -5,6 +5,8 @@ use crate::commands::{Activity, START_TIMEOUT};
 use gmux_protocol::control::{WaitOutcome, WaitReply, WaitSent};
 
 const MAX_WAITS: usize = 64;
+/// How many programs that closed their panes can still be waited for.
+const MAX_FINISHED: usize = 256;
 
 /// The caller's end of a wait. Its closing cancels the wait.
 pub(super) enum Peer {
@@ -92,6 +94,19 @@ impl Wait {
     /// Move on as far as the pane's state allows, and return how the wait ended if it did.
     fn advance(&mut self, session: &mut TerminalSession, now: Instant) -> Option<Ended> {
         self.deadline = None;
+        if session.runs_program() {
+            if self.sent.is_some() {
+                return Some(failed(
+                    WaitOutcome::Unsupported,
+                    "The pane runs a program instead of a shell, so nothing was sent",
+                ));
+            }
+            // Markers can only come from something inside the program.
+            return session.exited().then(|| match session.exit_status() {
+                Some(status) => finished(Some(status)),
+                None => closed(),
+            });
+        }
         let activity = session.commands().activity(now);
         if let Stage::Holding { text, until } = &self.stage {
             let until = *until;
@@ -188,6 +203,9 @@ impl Wait {
 fn exited() -> Ended {
     failed(WaitOutcome::Closed, "The pane's shell exited")
 }
+fn closed() -> Ended {
+    failed(WaitOutcome::Closed, "The pane was closed")
+}
 fn unsupported() -> Ended {
     failed(
         WaitOutcome::Unsupported,
@@ -196,19 +214,24 @@ fn unsupported() -> Ended {
 }
 
 #[derive(Default)]
-pub(super) struct Waits(Vec<Wait>);
+pub(super) struct Waits {
+    active: Vec<Wait>,
+    /// Panes that closed as their program ended, with its exit status. A quick program can
+    /// end before its creator starts to wait. Pane IDs are never reused.
+    finished: VecDeque<(u64, i32)>,
+}
 
 impl Waits {
     pub(super) fn len(&self) -> usize {
-        self.0.len()
+        self.active.len()
     }
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.0.iter().filter_map(|wait| wait.deadline).min()
+        self.active.iter().filter_map(|wait| wait.deadline).min()
     }
     /// One entry per wait, in order. Only a hangup is reported, so a caller can close
     /// its sending side. Remote callers are watched by their own reactor.
     pub(super) fn poll_fds(&self) -> impl Iterator<Item = libc::pollfd> {
-        self.0.iter().map(|wait| libc::pollfd {
+        self.active.iter().map(|wait| libc::pollfd {
             fd: match &wait.peer {
                 Peer::Local(stream) => stream.as_raw_fd(),
                 Peer::Remote { .. } => -1,
@@ -220,15 +243,27 @@ impl Waits {
     /// Drop waits whose callers left, given the polled entries. Unsent text stays unsent.
     pub(super) fn disconnect(&mut self, polled: &[libc::pollfd]) {
         let mut polled = polled.iter();
-        self.0.retain(|wait| {
+        self.active.retain(|wait| {
             polled.next().is_none_or(|fd| fd.revents == 0) && !wait.peer.cancelled()
         });
     }
-    pub(super) fn close(&mut self, pane: u64) {
-        self.0.retain(|wait| {
+    pub(super) fn finished_program(&self, pane: u64) -> Option<i32> {
+        self.finished
+            .iter()
+            .find_map(|&(id, status)| (id == pane).then_some(status))
+    }
+    /// End a pane's waits. `status` is that of its program, if it ended by itself.
+    pub(super) fn close(&mut self, pane: u64, status: Option<i32>) {
+        if let Some(status) = status {
+            if self.finished.len() == MAX_FINISHED {
+                self.finished.pop_front();
+            }
+            self.finished.push_back((pane, status));
+        }
+        self.active.retain(|wait| {
             let open = wait.pane != pane;
             if !open {
-                wait.finish(failed(WaitOutcome::Closed, "The pane was closed"));
+                wait.finish(closed());
             }
             open
         });
@@ -239,7 +274,7 @@ impl Waits {
         now: Instant,
         holding: bool,
     ) {
-        self.0.retain_mut(|wait| {
+        self.active.retain_mut(|wait| {
             if matches!(wait.stage, Stage::Holding { .. }) != holding {
                 return true;
             }
@@ -270,6 +305,9 @@ impl Daemon {
         if self.quitting {
             return wait.finish(stopped());
         }
+        if !self.sessions.contains_key(&pane) {
+            return wait.finish(finished(self.waits.finished_program(pane)));
+        }
         if self.waits.len() >= MAX_WAITS {
             return wait.finish(failed(
                 WaitOutcome::Error,
@@ -287,12 +325,12 @@ impl Daemon {
         session.commands_mut().watch();
         match wait.advance(session, now) {
             Some(ended) => wait.finish(ended),
-            None => self.waits.0.push(wait),
+            None => self.waits.active.push(wait),
         }
     }
     /// Settle waits after terminal output, input, or a deadline.
     pub(super) fn advance_waits(&mut self) {
-        if self.waits.0.is_empty() {
+        if self.waits.active.is_empty() {
             return;
         }
         let now = Instant::now();
@@ -302,7 +340,7 @@ impl Daemon {
         self.waits.settle(&mut self.sessions, now, true);
     }
     pub(super) fn stop_waits(&mut self) {
-        for wait in self.waits.0.drain(..) {
+        for wait in self.waits.active.drain(..) {
             wait.finish(stopped());
         }
     }
