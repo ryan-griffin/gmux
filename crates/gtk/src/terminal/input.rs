@@ -1111,7 +1111,7 @@ fn application_shortcut(
         })
 }
 
-fn modifier_event(controller: &gtk::EventControllerKey) -> bool {
+pub(crate) fn modifier_event(controller: &gtk::EventControllerKey) -> bool {
     controller.current_event().is_some_and(|event| {
         event
             .downcast_ref::<gdk::KeyEvent>()

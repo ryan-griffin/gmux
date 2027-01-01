@@ -1,8 +1,9 @@
 // An input method for tests, which treats keys as IBus and its Hangul engine do.
 //
 // A letter is composed until the next one commits it. Any other key commits it too, and is
-// left to the application. Two keys cause what otherwise depends on timing:
+// left to the application. Three keys cause what otherwise depends on timing:
 //   !  drops the composed text once the key is handled, as when IBus resets its engine
+//   @  drops it while the next key is handled
 //   ~  lets the next key run other events for a while, as when IBus replies late
 #include <gtk/gtk.h>
 #include <gtk/gtkimmodule.h>
@@ -12,6 +13,7 @@ typedef struct {
     char text[2];
     guint drop;
     gboolean slow;
+    gboolean drop_next;
 } TestContext;
 typedef GtkIMContextClass TestContextClass;
 
@@ -52,6 +54,8 @@ static gboolean filter_keypress(GtkIMContext *context, GdkEvent *event) {
     if (key == '!') {
         if (!self->drop)
             self->drop = g_idle_add(drop, self);
+    } else if (key == '@') {
+        self->drop_next = TRUE;
     } else if (key == '~') {
         self->slow = TRUE;
     } else {
@@ -61,6 +65,10 @@ static gboolean filter_keypress(GtkIMContext *context, GdkEvent *event) {
             while (g_get_monotonic_time() < end)
                 if (!g_main_context_iteration(NULL, FALSE))
                     g_usleep(1000);
+        }
+        if (self->drop_next) {
+            self->drop_next = FALSE;
+            show(self, 0);
         }
         if (key == GDK_KEY_BackSpace && self->text[0]) {
             show(self, 0);

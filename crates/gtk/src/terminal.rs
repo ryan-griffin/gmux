@@ -153,7 +153,7 @@ mod cursor;
 mod input;
 mod keyboard;
 mod links;
-pub(crate) use input::{HeldKey, KeyboardState};
+pub(crate) use input::{HeldKey, KeyboardState, modifier_event};
 use keyboard::mods;
 
 pub(crate) struct InputContext {
@@ -173,9 +173,9 @@ pub(crate) trait HoldInput {
     fn refuse_paste(&self, pane: PaneRef) -> bool;
     /// The input method for keys that are for another place than the pane with the focus.
     fn input_method(&self, pane: PaneRef) -> Option<gtk::IMMulticontext>;
-    /// Let that input method handle a key. Returns whether it used the key.
+    /// Let that input method handle a key. Returns whether the key needs nothing more.
     fn compose(&self, im: &gtk::IMMulticontext, key: gdk::Key, event: &gdk::Event) -> bool;
-    /// Take a key that it did not use. The focus can have moved meanwhile.
+    /// Take a key that does. The focus can have moved meanwhile.
     fn enter_key(&self, key: &HeldKey);
     /// The text being composed at the focus changed. `composing` is whether there is any.
     fn composition_changed(&self, composing: bool);
