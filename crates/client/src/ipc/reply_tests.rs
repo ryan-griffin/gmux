@@ -97,6 +97,7 @@ fn sync_async_and_queued_execution_preserve_payloads_and_errors_on_both_transpor
         let reply = endpoint
             .command(
                 Command::Tab(TabCommand::Split {
+                    command: Vec::new(),
                     pane: Some(7),
                     down: false,
                 }),
@@ -206,6 +207,7 @@ fn command_outcomes_keep_warnings_and_rpc_json_keeps_qualified_identity() {
         let (endpoint, server) = peer(tcp, vec![wire, json!({"error":"Cannot split"})]);
         let command = || {
             Command::<u64, u64>::Tab(TabCommand::Split {
+                command: Vec::new(),
                 pane: Some(7),
                 down: false,
             })
@@ -261,6 +263,7 @@ fn canceled_commands_do_not_resolve_or_connect_to_saved_endpoints() {
     cancellation.cancel();
     let command = || {
         Command::Tab(TabCommand::Split {
+            command: Vec::new(),
             pane: Some(7),
             down: false,
         })
@@ -298,6 +301,7 @@ fn unix_control_replies_do_not_require_resolving_implicit_targets() {
     endpoint
         .command(
             Command::Tab(TabCommand::Split {
+                command: Vec::new(),
                 pane: None,
                 down: false,
             }),
@@ -320,6 +324,7 @@ fn unix_control_replies_do_not_require_resolving_implicit_targets() {
         .request(
             gmux_protocol::control::InternalRequest::<u64, u64>::Execution {
                 request: ExecutionRequest::New {
+                    command: Vec::new(),
                     directory: Some("relative".into()),
                     name: None,
                 },
@@ -361,6 +366,7 @@ fn unix_control_paths_decode_structured_timeout_outcomes() {
         unreachable!();
     };
     let command = Command::Tab(TabCommand::Split {
+        command: Vec::new(),
         pane: Some(7),
         down: false,
     });
@@ -503,6 +509,7 @@ fn direct_tcp_creations_keep_their_ids_when_the_reply_is_lost() {
     };
     let (endpoint, server) = peer(true, vec![serde_json::json!({"receipt": ids})]);
     let request = ExecutionRequest::New {
+        command: Vec::new(),
         directory: None,
         name: None,
     };
@@ -528,6 +535,7 @@ fn canceling_an_unsent_creation_is_immediate_even_after_it_expired() {
         let pending = runtime::spawn(async move {
             let request = Request::Internal(InternalRequest::Command {
                 command: Command::New {
+                    command: Vec::new(),
                     directory: None,
                     name: None,
                 },
@@ -563,6 +571,7 @@ fn a_creation_canceled_before_it_starts_is_never_sent() {
     context.cancellation.as_ref().unwrap().cancel();
     let request = Request::Internal(InternalRequest::Command {
         command: Command::New {
+            command: Vec::new(),
             directory: None,
             name: None,
         },

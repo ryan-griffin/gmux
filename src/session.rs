@@ -22,7 +22,8 @@ use shell::ShellTracker;
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
-    os::fd::AsRawFd,
+    ffi::OsString,
+    os::{fd::AsRawFd, unix::process::ExitStatusExt},
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::mpsc,
@@ -153,6 +154,9 @@ pub(crate) struct TerminalSession {
     graphics_deadline: Option<Instant>,
     pty: Option<Pty>,
     pid: Option<u32>,
+    /// Whether the process is a program given by the pane's creator, not a login shell.
+    program: bool,
+    exit_status: Option<i32>,
     shell: ShellTracker,
     /// Whether the shell had background or suspended jobs at the last refresh.
     jobs: bool,
@@ -170,7 +174,7 @@ pub(crate) struct TerminalSession {
     delayed_resize: Option<TerminalGeometry>,
 }
 
-/// A session whose shell has not executed yet.
+/// A session whose process has not executed yet.
 pub(crate) struct LaunchingSession {
     session: TerminalSession,
     started: mpsc::Receiver<anyhow::Result<Started>>,
@@ -192,7 +196,7 @@ impl LaunchingSession {
         Ok(Self { session, started })
     }
 
-    /// Return the outcome, or the launch itself while its shell is still starting.
+    /// Return the outcome, or the launch itself while its process is still starting.
     pub(crate) fn finish(
         mut self: Box<Self>,
     ) -> Result<anyhow::Result<TerminalSession>, Box<Self>> {
@@ -200,7 +204,7 @@ impl LaunchingSession {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return Err(self),
             Err(mpsc::TryRecvError::Disconnected) => {
-                Err(anyhow::anyhow!("The shell launch was interrupted"))
+                Err(anyhow::anyhow!("The launch was interrupted"))
             }
         };
         Ok(started.map(|started| {
@@ -210,16 +214,58 @@ impl LaunchingSession {
     }
 }
 
-fn login_shell(pane: PaneRef, tab: u64) -> Command {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-    let mut command = Command::new(&shell);
-    command.env("SHELL", &shell);
-    crate::shell::configure(&mut command, Path::new(&shell));
-    command.arg("-l");
-    command.env("GMUX_TAB", tab.to_string());
-    command.env("GMUX_PANE", pane.id.to_string());
-    command.env("GMUX_DAEMON", pane.daemon.to_string());
-    command
+/// The process that a new pane runs.
+pub(crate) struct Program {
+    command: Command,
+    shell: bool,
+}
+
+impl Program {
+    /// Run a program with its arguments, or a login shell if `command` is empty.
+    pub(crate) fn new(pane: PaneRef, tab: u64, command: Vec<OsString>) -> anyhow::Result<Self> {
+        let login_shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        let mut arguments = command.into_iter();
+        let program = arguments.next();
+        let shell = program.is_none();
+        let mut command = if let Some(program) = program {
+            anyhow::ensure!(!program.is_empty(), "The command has an empty program name");
+            let mut command = Command::new(program);
+            command.args(arguments);
+            crate::shell::export_resources(&mut command);
+            command
+        } else {
+            let mut command = Command::new(&login_shell);
+            crate::shell::configure(&mut command, Path::new(&login_shell));
+            command.arg("-l");
+            command
+        };
+        command.env("SHELL", login_shell);
+        command.env("GMUX_TAB", tab.to_string());
+        command.env("GMUX_PANE", pane.id.to_string());
+        command.env("GMUX_DAEMON", pane.daemon.to_string());
+        Ok(Self { command, shell })
+    }
+
+    /// `PATH` with the directory of this executable, so that the pane can run `gmux`.
+    fn search_path(&self) -> Option<OsString> {
+        let executable = std::env::current_exe().ok()?;
+        let own = executable.parent()?.as_os_str();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        // An empty entry would mean the working directory.
+        if path.is_empty() {
+            return Some(own.to_owned());
+        }
+        // Startup files of a shell can reorder PATH. Nothing does that for a program, so
+        // it must not find other programs beside Gmux first.
+        let (mut first, second) = if self.shell {
+            (own.to_owned(), path)
+        } else {
+            (path, own.to_owned())
+        };
+        first.push(":");
+        first.push(second);
+        Some(first)
+    }
 }
 
 impl TerminalSession {
@@ -430,7 +476,7 @@ impl TerminalSession {
             directory,
             cursor_style,
             theme,
-            login_shell(pane, tab),
+            Program::new(pane, tab, Vec::new())?,
             checkpoint,
             limits,
         )
@@ -441,7 +487,7 @@ impl TerminalSession {
         directory: PathBuf,
         cursor_style: CursorStyle,
         theme: &Theme,
-        command: Command,
+        program: Program,
         checkpoint: Option<&PaneCheckpoint>,
         limits: gmux_protocol::retention::ScrollbackLimits,
     ) -> anyhow::Result<Self> {
@@ -450,7 +496,7 @@ impl TerminalSession {
             directory,
             cursor_style,
             theme,
-            command,
+            program,
             checkpoint,
             limits,
         )?;
@@ -458,25 +504,18 @@ impl TerminalSession {
         Ok(session)
     }
 
-    /// Start a login shell without waiting for it. `wake` signals completion.
+    /// Start a program without waiting for it. `wake` signals completion.
     pub(crate) fn launch(
-        pane: PaneRef,
-        tab: u64,
+        id: u64,
+        program: Program,
         directory: PathBuf,
         cursor_style: CursorStyle,
         theme: &Theme,
         limits: gmux_protocol::retention::ScrollbackLimits,
         wake: gmux_platform::unix::ipc::Wake,
     ) -> anyhow::Result<LaunchingSession> {
-        let (session, launch) = Self::prepare(
-            pane.id,
-            directory,
-            cursor_style,
-            theme,
-            login_shell(pane, tab),
-            None,
-            limits,
-        )?;
+        let (session, launch) =
+            Self::prepare(id, directory, cursor_style, theme, program, None, limits)?;
         LaunchingSession::start(session, launch, wake)
     }
 
@@ -486,6 +525,7 @@ impl TerminalSession {
         self.pty.as_mut().unwrap().child = Some(started.child);
         // The process may have exited already, and its SIGCHLD may be gone. Poll once.
         self.read_yielded = true;
+        self.refresh_title(None);
     }
 
     /// Set up everything except the process.
@@ -494,7 +534,7 @@ impl TerminalSession {
         directory: PathBuf,
         cursor_style: CursorStyle,
         theme: &Theme,
-        mut command: Command,
+        mut program: Program,
         checkpoint: Option<&PaneCheckpoint>,
         limits: gmux_protocol::retention::ScrollbackLimits,
     ) -> anyhow::Result<(Self, pty::Launch)> {
@@ -539,6 +579,8 @@ impl TerminalSession {
             pixel_height,
         };
         let (master, slave) = Master::open(size)?;
+        let path = program.search_path();
+        let Program { command, shell } = &mut program;
         command.current_dir(&directory);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
@@ -548,12 +590,7 @@ impl TerminalSession {
             "GMUX_SOCKET",
             std::path::absolute(gmux_platform::unix::ipc::socket_path())?,
         );
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(parent) = exe.parent()
-        {
-            let mut path = parent.as_os_str().to_owned();
-            path.push(":");
-            path.push(std::env::var_os("PATH").unwrap_or_default());
+        if let Some(path) = path {
             command.env("PATH", path);
         }
         let session = Self {
@@ -570,7 +607,9 @@ impl TerminalSession {
                 eof: false,
             }),
             pid: None,
-            shell: ShellTracker::new(None),
+            program: !*shell,
+            exit_status: None,
+            shell: ShellTracker::new(None, false),
             jobs: false,
             directory,
             geometry: TerminalGeometry {
@@ -590,7 +629,13 @@ impl TerminalSession {
             delayed_resize: None,
             kitty_media: None,
         };
-        Ok((session, pty::Launch { command, slave }))
+        let Program { command, shell } = program;
+        let launch = pty::Launch {
+            command,
+            slave,
+            shell,
+        };
+        Ok((session, launch))
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -616,7 +661,20 @@ impl TerminalSession {
     }
 
     pub(crate) fn title(&self) -> String {
-        self.title.display(&self.directory, self.pid)
+        // Only a shell's pane is named after its directory.
+        let shell = self.pid.filter(|_| !self.program);
+        self.title.display(&self.directory, shell)
+    }
+
+    /// Whether the pane runs a program given by its creator instead of a login shell.
+    pub(crate) fn runs_program(&self) -> bool {
+        self.program
+    }
+
+    /// The exit status of that program, once it ended. A signal counts as 128 plus its
+    /// number, as in shells.
+    pub(crate) fn exit_status(&self) -> Option<i32> {
+        self.exit_status.filter(|_| self.program)
     }
 
     pub(crate) fn send(&self, bytes: &[u8]) -> anyhow::Result<()> {
@@ -860,10 +918,12 @@ impl TerminalSession {
         }
         let mut read_budget_exhausted = false;
         if let Some(pty) = &mut self.pty {
-            if matches!(
-                pty.child.as_mut().map(|child| child.try_wait()),
-                Some(Ok(Some(_)))
-            ) {
+            if let Some(child) = &mut pty.child
+                && let Ok(Some(status)) = child.try_wait()
+            {
+                self.exit_status = status
+                    .code()
+                    .or_else(|| status.signal().map(|signal| 128 + signal));
                 pty.child = None;
             }
             if pty.child.is_none() {
@@ -1417,6 +1477,15 @@ mod tests {
     mod shell;
 
     use super::*;
+
+    impl From<Command> for Program {
+        fn from(command: Command) -> Self {
+            Self {
+                command,
+                shell: true,
+            }
+        }
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TestDirectory(PathBuf);
@@ -1450,7 +1519,7 @@ mod tests {
             directory.to_path_buf(),
             CursorStyle::default(),
             &Theme::adwaita(true),
-            command,
+            command.into(),
             None,
             Default::default(),
         )
@@ -2011,7 +2080,7 @@ mod tests {
             directory.0.clone(),
             CursorStyle::default(),
             &Theme::adwaita(true),
-            command,
+            command.into(),
             None,
             Default::default(),
         )

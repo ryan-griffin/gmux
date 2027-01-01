@@ -13,7 +13,7 @@ use gmux_protocol::control::{
 };
 use gmux_protocol::directory::Directory;
 use serde_json::{Value, json};
-use std::{net::SocketAddr, path::PathBuf, process::ExitCode};
+use std::{ffi::OsString, net::SocketAddr, path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
 #[command(
@@ -56,6 +56,10 @@ enum Command {
         /// Starting directory; remote paths must be absolute or start with ~/.
         #[arg(long)]
         directory: Option<PathBuf>,
+        /// Program to run instead of the login shell, with its arguments. No shell interprets
+        /// them. The pane closes when the program ends.
+        #[arg(last = true)]
+        command: Vec<OsString>,
     },
     #[command(flatten)]
     Terminal(TerminalCommand),
@@ -408,9 +412,15 @@ fn run() -> anyhow::Result<ExitCode> {
         )?,
         Command::Status => serde_json::to_value(PublicRequest::<u64>::Status)?,
         Command::List => serde_json::to_value(PublicRequest::<u64>::List)?,
-        Command::New { name, directory } => {
-            serde_json::to_value(LayoutCommand::<u64, u64>::New { name, directory })?
-        }
+        Command::New {
+            name,
+            directory,
+            command,
+        } => serde_json::to_value(LayoutCommand::<u64, u64>::New {
+            name,
+            directory,
+            command,
+        })?,
         Command::Terminal(command) => command.request()?,
         Command::Info { pane } => serde_json::to_value(PaneRequest::Metadata { pane })?,
         Command::Output {

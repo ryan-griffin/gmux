@@ -1051,6 +1051,7 @@ mod tests {
         let endpoint = Endpoint::unix(path.clone(), companion_at(&path, ".stream"));
         let make_request = || {
             Request::Layout(Command::Tab(TabCommand::Split {
+                command: Vec::new(),
                 pane: Some(7),
                 down: false,
             }))

@@ -133,7 +133,7 @@ See [terminal rendering](renderer.md) for cache behavior and diagnostics.
 `src/session/pty.rs` opens PTYs and starts their processes. A launch finishes
 only once the program executes or fails to, so exec errors reach the caller.
 Restoring saved panes waits for each launch. New panes launch on a short-lived
-thread and join the layout when their shell executes, so slow storage does not
+thread and join the layout when their process executes, so slow storage does not
 block the daemon.
 
 `src/daemon.rs` owns live sessions and execution state. Its submodules handle:
@@ -143,7 +143,7 @@ block the daemon.
 - `profile.rs`: opt-in owner-stage timing and work counts, reported at shutdown.
 - `commands.rs`: layout and control handlers, ordered command replies, and save warnings.
 - `waits.rs`: replies held until a command finishes, using the shell markers that
-  `src/commands.rs` tracks per terminal.
+  `src/commands.rs` tracks per terminal, or the exit of a pane's own program.
 - `mutation.rs`: typed mutation outcomes, live execution revision publication,
   save-before-apply scrollback settings, process-exit topology changes, and shutdown checkpoints.
 

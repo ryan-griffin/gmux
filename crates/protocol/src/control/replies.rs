@@ -33,9 +33,10 @@ pub enum WaitOutcome {
     NotStarted,
     /// The command ended, or none ran, without an exit status being reported.
     NoStatus,
-    /// The shell does not report its commands.
+    /// The shell does not report its commands, or text was given for a pane without a shell.
     Unsupported,
-    /// The pane closed or its shell exited.
+    /// The pane closed or its shell exited. A program that the pane was created to run
+    /// finishes instead.
     Closed,
     DaemonStopped,
     /// The connection to the daemon was lost.

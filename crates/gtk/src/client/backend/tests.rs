@@ -126,6 +126,7 @@ fn create_in(daemon: DaemonId, workspace: u64) -> RoutedRequest {
         target: Target::Local(daemon),
         request: Execution::Internal(Internal::Command {
             command: control::Command::New {
+                command: Vec::new(),
                 directory: None,
                 name: None,
             },
@@ -629,10 +630,12 @@ fn closing_a_window_still_assigns_the_tab_it_was_creating() {
 fn closing_a_window_does_not_cancel_a_sent_tab_or_split_without_a_workspace() {
     for command in [
         control::Command::New {
+            command: Vec::new(),
             directory: None,
             name: None,
         },
         control::Command::Tab(control::TabCommand::Split {
+            command: Vec::new(),
             pane: Some(2),
             down: false,
         }),
@@ -662,6 +665,7 @@ fn canceling_forwarded_requests_reports_whether_they_may_have_run() {
     let new = || {
         Execution::Internal(Internal::Command {
             command: control::Command::New {
+                command: Vec::new(),
                 directory: None,
                 name: None,
             },

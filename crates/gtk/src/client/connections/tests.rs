@@ -455,6 +455,7 @@ fn routing_rejects_removed_connections_while_views_retain_references() {
             if_idle: false,
         }),
         Command::New {
+            command: Vec::new(),
             directory_base: None,
             directory: None,
             name: None,

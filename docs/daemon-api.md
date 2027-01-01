@@ -27,6 +27,7 @@ let endpoint = Endpoint::tcp(address, Credentials::token(token)?, None);
 let reply = endpoint.command(Command::New {
     directory: Some("/srv/project".into()),
     name: Some("Build".into()),
+    command: vec!["make".into(), "all".into()],
 }, None)?;
 let daemon = reply.daemon;
 ```
@@ -75,8 +76,8 @@ started is not canceled. Timeout and disconnect errors include an `outcome`:
 
 - `not_started`: the request did not run and is safe to retry.
 - `started`: the request began, but its reply is late. Creations also include
-  their `daemon`, `tab`, and `pane` once the shell has executed. Without those
-  IDs, the pane may still appear or its shell may fail to start. Check state
+  their `daemon`, `tab`, and `pane` once the shell or program has executed. Without
+  those IDs, the pane may still appear or its process may fail to start. Check state
   before retrying.
 - `unknown`: the request may have run. Check state before retrying.
 
@@ -84,8 +85,8 @@ GTK forwards the caller's deadline to the daemon. Once GTK has sent a request to
 the daemon, disconnecting the caller no longer cancels it. Direct TCP requests
 do not carry deadlines, and the only outcome they report is `started`.
 
-`new` and `split` wait for the shell to execute and return an error if it cannot.
-They reply after the daemon saves its layout. Once the shell has executed, the
+`new` and `split` wait for the shell or program to execute and return an error if it
+cannot. They reply after the daemon saves its layout. Once it has executed, the
 Rust client receives a receipt with the live `daemon`, `tab`, and `pane`, so a
 timeout or disconnect during the save reports `started` with those IDs. `Endpoint::create_async` runs
 client work as soon as the receipt arrives.
@@ -166,6 +167,10 @@ Local and TCP control connections support these methods:
 - `new` creates a tab. Optional `directory` and `name` fields choose its working
   directory and shared name. Omitted directories use the daemon's home directory.
 - `split` creates a pane beside `pane`. Set `down` to true for a vertical split.
+- `new` and `split` accept `command`, an array with a program and its arguments, to
+  [run it instead of the login shell](terminal-sessions.md#running-a-program-in-a-pane).
+  An omitted or empty array starts the shell. Elements use the [directory
+  encoding](#directory-encoding), so arguments need not be UTF-8.
 - `close` terminates `pane`; `close-tab` terminates every pane in `tab`. Set
   `if_idle` to true to keep them all if any is busy when the daemon performs the
   request. The reply then has `ok` set to false.
@@ -175,7 +180,8 @@ Local and TCP control connections support these methods:
   `enter` works with both raw input and paste handling.
 - `key` presses `keys`, an array of [key names](#key-names), in `pane` in order.
   Keys from one request stay together in the pane's input.
-- `wait` replies when the command in `pane` finishes. With `text`, it first sends that as
+- `wait` replies when the command in `pane` finishes, or the program that the pane was
+  created to run. With `text`, it first sends that as
   a command line, if the pane is at a prompt. See [waits](#waits).
 - `read` returns a pane's visible terminal contents in `text`. Optional `start`,
   `end`, and `ansi` fields control [terminal export](#terminal-export).
@@ -244,6 +250,8 @@ The reply has the fields described in [waiting for
 commands](shell-integration.md#waiting-for-commands). Once `text` is in the pane's
 input, `{"sent":true}` precedes the reply on its own line. A request that is refused
 before the wait begins, such as one for a missing pane, gets an ordinary `error` reply.
+Without `text`, a pane that closed because its program ended still gives that program's
+status.
 
 The reply has no deadline. Closing the connection cancels the wait, and text that is
 still held is not sent. A local client can close its sending side and keep waiting. A
@@ -269,7 +277,7 @@ request opens `/tmp/a-` followed by byte `0xff`.
 
 Both forms reject NUL bytes. The object form rejects valid UTF-8 paths,
 duplicate keys and extra fields.
-Control replies, handshakes, stream events, saved directories, and
+Arguments in `command`, control replies, handshakes, stream events, saved directories, and
 authentication token file paths use the same encoding. Titles and labels may
 show replacement characters for invalid bytes.
 

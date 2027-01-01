@@ -1,4 +1,5 @@
-//! JSON directories use strings for UTF-8 and tagged bytes for other Unix paths.
+//! JSON directories and program arguments use strings for UTF-8 and tagged bytes for other
+//! Unix values.
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::path::{Path, PathBuf};
 
@@ -20,7 +21,7 @@ impl<'de> Deserialize<'de> for Directory {
 #[inline]
 pub fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
     if path.as_os_str().as_encoded_bytes().contains(&0) {
-        return Err(serde::ser::Error::custom("Directory contains NUL"));
+        return Err(serde::ser::Error::custom("Value contains NUL"));
     }
     if let Some(text) = path.to_str() {
         return serializer.serialize_str(text);
@@ -28,7 +29,7 @@ pub fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::
     #[cfg(unix)]
     return unix::encode(path, serializer);
     #[cfg(not(unix))]
-    Err(serde::ser::Error::custom("Directory is not UTF-8"))
+    Err(serde::ser::Error::custom("Value is not UTF-8"))
 }
 
 pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
@@ -37,7 +38,7 @@ pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf
         type Value = PathBuf;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a directory string or Unix directory bytes")
+            f.write_str("a string or an object with Unix bytes")
         }
 
         fn visit_str<E: de::Error>(self, text: &str) -> Result<PathBuf, E> {
@@ -46,7 +47,7 @@ pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf
 
         fn visit_string<E: de::Error>(self, text: String) -> Result<PathBuf, E> {
             if text.contains('\0') {
-                return Err(E::custom("Directory contains NUL"));
+                return Err(E::custom("Value contains NUL"));
             }
             Ok(text.into())
         }
@@ -92,13 +93,13 @@ mod unix {
             type Value = PathBuf;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a base64-encoded Unix directory")
+                f.write_str("base64-encoded Unix bytes")
             }
 
             fn visit_str<E: de::Error>(self, text: &str) -> Result<PathBuf, E> {
                 let bytes = STANDARD.decode(text).map_err(E::custom)?;
                 if bytes.contains(&0) || std::str::from_utf8(&bytes).is_ok() {
-                    return Err(E::custom("Expected non-UTF-8 directory bytes without NUL"));
+                    return Err(E::custom("Expected non-UTF-8 bytes without NUL"));
                 }
                 Ok(OsString::from_vec(bytes).into())
             }
@@ -121,6 +122,26 @@ pub mod optional {
         deserializer: D,
     ) -> Result<Option<PathBuf>, D::Error> {
         Ok(Option::<Directory>::deserialize(deserializer)?.map(|path| path.0))
+    }
+}
+
+/// A program and its arguments, each encoded like a directory.
+pub mod arguments {
+    use super::*;
+    use std::ffi::OsString;
+
+    pub fn serialize<S: Serializer>(
+        arguments: &[OsString],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(arguments.iter().map(Directory))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<OsString>, D::Error> {
+        let arguments = Vec::<Directory>::deserialize(deserializer)?;
+        Ok(arguments.into_iter().map(|value| value.0.into()).collect())
     }
 }
 

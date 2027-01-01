@@ -93,6 +93,7 @@ fn begin_requested(
             request: execution::Request::Internal(execution::InternalRequest::Command {
                 command: if create {
                     execution::Command::New {
+                        command: Vec::new(),
                         directory: None,
                         name: None,
                     }
@@ -415,6 +416,7 @@ fn window_targets_remain_qualified() {
     let mut current = selection(&local, Some(tab(2, 1)));
     current.filter = TabFilter::Workspace(7);
     let mut split = Command::Tab(TabCommand::Split {
+        command: Vec::new(),
         pane: None,
         down: false,
     });
@@ -443,6 +445,7 @@ fn split_completion_respects_stream_revisions_and_later_pane_navigation() {
                     target: Target::Local(daemon(1)),
                     request: execution::Request::Internal(execution::InternalRequest::Command {
                         command: execution::Command::Tab(execution::TabCommand::Split {
+                            command: Vec::new(),
                             pane: Some(2),
                             down: false,
                         }),

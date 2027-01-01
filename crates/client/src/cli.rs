@@ -11,6 +11,7 @@ use gmux_protocol::{
     model::DaemonId,
 };
 use serde_json::Value;
+use std::ffi::OsString;
 type TabCommand = gmux_protocol::control::TabCommand;
 
 /// Parse arguments, and report where the selected pane or tab came from. A tab given
@@ -75,6 +76,10 @@ pub enum TerminalCommand {
         /// Put the new pane below instead of to the right.
         #[arg(long)]
         down: bool,
+        /// Program to run instead of the login shell, with its arguments. No shell interprets
+        /// them. The pane closes when the program ends.
+        #[arg(last = true)]
+        command: Vec<OsString>,
     },
     /// Send literal text to a pane. Add --enter to run a command.
     Send {
@@ -96,6 +101,8 @@ pub enum TerminalCommand {
         timeout: Option<std::time::Duration>,
     },
     /// Wait for the command running in a pane, and exit with its status.
+    ///
+    /// In a pane created to run a program, waits for that program.
     ///
     /// If none is running, exits at once with the last command's status. Exits with 124 on
     /// timeout and 125 if Gmux cannot tell how the command ended.
@@ -186,7 +193,15 @@ impl TerminalCommand {
     #[inline]
     pub fn request(self) -> anyhow::Result<Value> {
         Ok(match self {
-            Self::Split { pane, down } => serde_json::to_value(TabCommand::Split { pane, down })?,
+            Self::Split {
+                pane,
+                down,
+                command,
+            } => serde_json::to_value(TabCommand::Split {
+                pane,
+                down,
+                command,
+            })?,
             Self::Close { tab: Some(tab), .. } => serde_json::to_value(TabCommand::CloseTab {
                 tab,
                 if_idle: false,

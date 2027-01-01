@@ -23,9 +23,17 @@ fn resources() -> Option<PathBuf> {
     .and_then(|dir| dir.canonicalize().ok())
 }
 
-pub(crate) fn configure(command: &mut Command, shell: &Path) {
-    let Some(resources) = resources() else { return };
+/// Let startup files find the hooks, including those of shells started inside a program.
+pub(crate) fn export_resources(command: &mut Command) -> Option<PathBuf> {
+    let resources = resources()?;
     command.env("GMUX_RESOURCES_DIR", &resources);
+    Some(resources)
+}
+
+pub(crate) fn configure(command: &mut Command, shell: &Path) {
+    let Some(resources) = export_resources(command) else {
+        return;
+    };
     if std::env::var_os("GMUX_SHELL_INTEGRATION").is_some_and(|v| v == "0") {
         return;
     }

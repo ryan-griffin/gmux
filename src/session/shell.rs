@@ -6,17 +6,26 @@ use std::{cell::Cell, collections::VecDeque, path::PathBuf, time::Duration};
 /// places it anew, so running the same executable again gives another address. It is
 /// missing until the exec is complete.
 fn image(pid: u32) -> Option<usize> {
+    random_seed(&std::fs::read(format!("/proc/{pid}/auxv")).ok()?)
+}
+
+/// Find the seed's address in an auxiliary vector. A 64-bit kernel also runs 32-bit
+/// programs, whose vectors have smaller entries.
+fn random_seed(vector: &[u8]) -> Option<usize> {
     const WORD: usize = size_of::<usize>();
-    let vector = std::fs::read(format!("/proc/{pid}/auxv")).ok()?;
-    vector
-        .as_chunks::<{ 2 * WORD }>()
-        .0
-        .iter()
-        .find_map(|entry| {
-            let (key, value) = entry.split_at(WORD);
-            (key == (libc::AT_RANDOM as usize).to_ne_bytes())
-                .then(|| usize::from_ne_bytes(value.try_into().unwrap()))
-        })
+    let (native, _) = vector.as_chunks::<WORD>();
+    let (narrow, _) = vector.as_chunks::<4>();
+    seed_entry(native.iter().map(|word| usize::from_ne_bytes(*word)))
+        .or_else(|| seed_entry(narrow.iter().map(|word| u32::from_ne_bytes(*word) as usize)))
+}
+
+fn seed_entry(mut words: impl Iterator<Item = usize>) -> Option<usize> {
+    while let (Some(key), Some(value)) = (words.next(), words.next()) {
+        if key == libc::AT_RANDOM as usize {
+            return Some(value);
+        }
+    }
+    None
 }
 
 /// Return the image of a process that has just started its exec. Without it, a later
@@ -39,10 +48,11 @@ pub(super) struct ShellTracker {
 }
 
 impl ShellTracker {
-    pub(super) fn new(pid: Option<u32>) -> Self {
+    /// A program that runs instead of the login shell counts as its replacement.
+    pub(super) fn new(pid: Option<u32>, replaced: bool) -> Self {
         Self {
             image: pid.and_then(started_image),
-            replaced: false,
+            replaced,
             used: Cell::new(false),
         }
     }
@@ -179,4 +189,25 @@ pub(super) fn shows_prompt(pid: u32) -> bool {
         && std::fs::read_to_string(proc.join("wchan")).is_ok_and(|function| {
             !function.contains("do_wait") && !function.contains("pipe_read")
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::random_seed;
+
+    #[test]
+    fn program_images_are_found_in_vectors_of_both_word_sizes() {
+        let seed = libc::AT_RANDOM as u32;
+        let words = [6, 4096, seed, 0xffd0_1234, 0, 0];
+        let narrow: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+        let native: Vec<u8> = words
+            .iter()
+            .flat_map(|word| (*word as usize).to_ne_bytes())
+            .collect();
+        for vector in [narrow, native] {
+            assert_eq!(random_seed(&vector), Some(0xffd0_1234));
+        }
+        // The kernel fills in the vector at the end of exec.
+        assert_eq!(random_seed(&[0; 64]), None);
+    }
 }
