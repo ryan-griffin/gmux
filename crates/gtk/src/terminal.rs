@@ -94,9 +94,6 @@ pub struct Terminal {
     progress: crate::progress::PaneProgress,
     on_input: Rc<dyn Fn()>,
     hold: Rc<dyn HoldInput>,
-    /// Whether this terminal's input method receives keys. What it commits later still belongs
-    /// to the line here, whatever an action does with keys.
-    im_used: ValueCell<bool>,
     /// The key that the input method is handling.
     pending_key: ValueCell<Option<(gdk::Key, KeyLayout, u16, KeyAction)>>,
     on_error: ErrorHandler,
@@ -162,6 +159,8 @@ pub(crate) struct InputContext {
     /// Called when the user types, pastes, or clicks in the program.
     pub on_input: Rc<dyn Fn()>,
     pub hold: Rc<dyn HoldInput>,
+    /// The window's input method, which composes for the terminal that has the focus.
+    pub im: gtk::IMMulticontext,
     pub on_error: ErrorHandler,
 }
 
@@ -171,15 +170,10 @@ pub(crate) trait HoldInput {
     fn hold(&self, pane: PaneRef, key: &dyn Fn() -> HeldKey) -> bool;
     /// Refuse a paste. Returns false if the program may have it.
     fn refuse_paste(&self, pane: PaneRef) -> bool;
-    /// The input method for keys that are for another place than the pane with the focus.
-    fn input_method(&self, pane: PaneRef) -> Option<gtk::IMMulticontext>;
-    /// Whether the program gets every key now.
-    fn passes_input(&self) -> bool;
-    /// The text being composed at the focus changed. `composing` is whether there is any.
-    fn composition_changed(&self, composing: bool);
-    /// The focus enters or leaves a pane, which `composes` text if so. Returns whether that
-    /// text was part of a line that is discarded.
-    fn focus_moves(&self, composes: bool) -> bool;
+    /// A terminal gets the focus.
+    fn focus_enters(&self);
+    /// The focus leaves a terminal, which gets what it was composing.
+    fn focus_leaves(&self, terminal: &Rc<Terminal>);
 }
 
 pub(crate) enum ErrorSource {
@@ -204,6 +198,7 @@ impl Terminal {
             clipboard,
             on_input,
             hold,
+            im,
             on_error,
         } = input;
         clipboard.track(&session);
@@ -317,8 +312,6 @@ impl Terminal {
         canvas.set_measure_overlay(&size_revealer, false);
         canvas.set_clip_overlay(&size_revealer, true);
         content.append(&canvas);
-        let im = gtk::IMMulticontext::new();
-        im.set_client_widget(Some(&area));
         let cursor_session = session.clone();
         let cursor_settings = settings.clone();
         let cursor = cursor::Cursor::new(&area, move |blink| {
@@ -338,7 +331,6 @@ impl Terminal {
             progress,
             on_input,
             hold,
-            im_used: Default::default(),
             pending_key: Default::default(),
             on_error,
             size_label,
@@ -642,24 +634,17 @@ impl Terminal {
             self.encode_key(name, layout, mods, action, text);
         }
     }
-    fn composes(&self) -> bool {
-        !self.im.preedit_string().0.is_empty()
-    }
-    /// Compose here from now on, or not.
-    pub fn use_input_method(&self, used: bool) {
-        self.im_used.set(used);
-        if used {
-            self.im.focus_in();
-        } else {
-            self.im.focus_out();
+    /// Tell the input method whether this terminal reads a password.
+    pub fn sync_input_purpose(&self) {
+        if self.area.has_focus() {
+            let (purpose, hints) = if self.password_input.get() {
+                (gtk::InputPurpose::Password, gtk::InputHints::PRIVATE)
+            } else {
+                (gtk::InputPurpose::FreeForm, gtk::InputHints::NONE)
+            };
+            self.im.set_input_hints(hints);
+            self.im.set_input_purpose(purpose);
         }
-    }
-    /// Stop composing as the focus leaves, for good if this terminal closes.
-    pub fn stop_composing(&self, closes: bool) {
-        if self.hold.focus_moves(self.composes()) || closes {
-            self.im.reset();
-        }
-        self.use_input_method(false);
     }
     /// Send a key that was held until this terminal was ready for it.
     pub fn send_key(&self, key: &HeldKey) {
@@ -830,13 +815,7 @@ impl Terminal {
             }
             let password_input = frame.cursor_password_input && !exited;
             if self.password_input.replace(password_input) != password_input {
-                let (purpose, hints) = if password_input {
-                    (gtk::InputPurpose::Password, gtk::InputHints::PRIVATE)
-                } else {
-                    (gtk::InputPurpose::FreeForm, gtk::InputHints::NONE)
-                };
-                self.im.set_input_hints(hints);
-                self.im.set_input_purpose(purpose);
+                self.sync_input_purpose();
             }
             self.cursor.update(frame, exited);
         }
@@ -1298,10 +1277,14 @@ impl Terminal {
         if tooltip_changed && self.pointer_inside.get() {
             self.area.trigger_tooltip_query();
         }
-        if scene.cursor_visible() {
+        if scene.cursor_visible()
+            && self.area.has_focus()
+            && let Some(window) = self.area.root()
+            && let Some(origin) = (self.area).compute_point(&window, &graphene::Point::zero())
+        {
             self.im.set_cursor_location(&gdk::Rectangle::new(
-                (scene.cursor_column() as f64 * cw) as i32,
-                (e.frame.cursor_y as f64 * ch) as i32,
+                (f64::from(origin.x()) + scene.cursor_column() as f64 * cw) as i32,
+                (f64::from(origin.y()) + e.frame.cursor_y as f64 * ch) as i32,
                 cw as i32,
                 ch as i32,
             ));

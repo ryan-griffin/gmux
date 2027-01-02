@@ -433,20 +433,18 @@ impl Terminal {
         let weak = Rc::downgrade(self);
         focus.connect_enter(move |_| {
             if let Some(t) = weak.upgrade() {
-                t.hold.focus_moves(false);
-                if t.hold.input_method(t.id).is_none() {
-                    t.use_input_method(true);
-                }
+                t.sync_input_purpose();
                 if t.session.borrow().mode(1004) {
                     let _ = t.session.borrow().report_focus(true);
                 }
                 on_focus(t.id);
+                t.hold.focus_enters();
             }
         });
         let weak = Rc::downgrade(self);
         focus.connect_leave(move |_| {
             if let Some(t) = weak.upgrade() {
-                t.stop_composing(false);
+                t.hold.focus_leaves(&t);
                 if t.session.borrow().mode(1004) {
                     let _ = t.session.borrow().report_focus(false);
                 }
@@ -533,25 +531,6 @@ impl Terminal {
 
     pub(super) fn install_keyboard(self: &Rc<Self>, keyboard: Rc<RefCell<KeyboardState>>) {
         let key = gtk::EventControllerKey::new();
-        // Input methods can compose and commit text without any key events.
-        let weak = Rc::downgrade(self);
-        self.im.connect_preedit_start(move |_| {
-            if let Some(t) = weak.upgrade() {
-                (t.on_input)();
-            }
-        });
-        let weak = Rc::downgrade(self);
-        self.im.connect_preedit_changed(move |_| {
-            if let Some(t) = weak.upgrade() {
-                t.hold.composition_changed(t.composes());
-            }
-        });
-        let weak = Rc::downgrade(self);
-        self.im.connect_commit(move |_, text| {
-            if let Some(t) = weak.upgrade() {
-                t.commit(text, t.im_used.get());
-            }
-        });
         let weak = Rc::downgrade(self);
         let press_keyboard = keyboard.clone();
         key.connect_key_pressed(move |controller, key, code, modifiers| {
@@ -624,16 +603,12 @@ impl Terminal {
                     | gdk::ModifierType::SUPER_MASK,
             ) && let Some(event) = controller.current_event()
             {
-                let other = t.hold.input_method(t.id);
-                let im = other.as_ref().unwrap_or(&t.im);
                 (t.pending_key).set(Some((key, layout, encoded_modifiers, action)));
-                let filtered = im.filter_keypress(&event);
-                let committed = t.pending_key.take().is_none();
                 // An input method can commit text and leave the key to the program, as with
-                // Enter after a Hangul syllable. While a window action decides where input
-                // goes, the key stays consumed.
-                let passes = other.is_none() && t.hold.passes_input();
-                if filtered || committed && !passes {
+                // Enter after a Hangul syllable.
+                let used = t.im.filter_keypress(&event);
+                t.pending_key.take();
+                if used {
                     return glib::Propagation::Stop;
                 }
             }
