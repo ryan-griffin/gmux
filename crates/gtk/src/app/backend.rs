@@ -93,6 +93,10 @@ impl Ui {
             }
             if widget.is::<crate::terminal_canvas::TerminalCanvas>() {
                 ui.navigated();
+                // A pending action no longer decides where the user types.
+                if let Some(pane) = ui.active_pane() {
+                    pane.sync_input_purpose();
+                }
             } else if widget == ui.search_entry || widget.is_ancestor(&ui.sidebar_search) {
                 ui.focus_moved();
             }

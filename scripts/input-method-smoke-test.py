@@ -185,3 +185,29 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-im-") as fixture
         wait_for(lambda: len(file.read_text()) >= len(received) and len(echoed.read_text()) >= 4)
         assert file.read_text() == received, "A password was composed"
         assert echoed.read_text() == "Q\nQ\n", "An ordinary pane did not compose"
+        # A prompt that appears before the new pane does not count for that pane either.
+        before = panes()
+        fixture.rpc("send", client=False, pane=plain, text="\x04", enter=False)
+        fixture.rpc("send", client=False, pane=plain, text="sleep 1; stty -echo; sleep 3", enter=True)
+        with delayed_saves(fixture):
+            shortcut("t")
+            time.sleep(1.5)
+            type_text("touch q2\n")
+            time.sleep(.2)
+            assert panes() == before
+        expect_file("Q2", "A prompt in the earlier pane counted for the new one")
+        # Moving to a prompt meanwhile counts.
+        fixture.rpc("focus", pane=plain)
+        wait_for(lambda: focused(plain))
+        with delayed_saves(fixture):
+            shortcut("t")
+            time.sleep(.2)
+            native.move(600, 400)  # The left pane
+            native.button(True)
+            native.button(False)
+            wait_for(lambda: focused(pane))
+            type_text("q\n")
+            time.sleep(.2)
+        received += "q\n"
+        wait_for(lambda: len(file.read_text()) >= len(received))
+        assert file.read_text() == received, "A password was composed"

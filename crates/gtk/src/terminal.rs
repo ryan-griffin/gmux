@@ -170,6 +170,8 @@ pub(crate) trait HoldInput {
     fn hold(&self, pane: PaneRef, key: &dyn Fn() -> HeldKey) -> bool;
     /// Refuse a paste. Returns false if the program may have it.
     fn refuse_paste(&self, pane: PaneRef) -> bool;
+    /// Whether an action sends what is typed in a pane elsewhere.
+    fn redirects(&self, pane: PaneRef) -> bool;
     /// A terminal gets the focus.
     fn focus_enters(&self);
     /// The focus leaves a terminal, which gets what it was composing.
@@ -634,9 +636,10 @@ impl Terminal {
             self.encode_key(name, layout, mods, action, text);
         }
     }
-    /// Tell the input method, as it composes for this terminal, whether a password is read.
+    /// Tell the input method, which composes at the focus here, whether that is for a password.
     pub fn sync_input_purpose(&self) {
-        let (purpose, hints) = if self.password_input.get() {
+        let password = self.password_input.get() && !self.hold.redirects(self.id);
+        let (purpose, hints) = if password {
             (gtk::InputPurpose::Password, gtk::InputHints::PRIVATE)
         } else {
             (gtk::InputPurpose::FreeForm, gtk::InputHints::NONE)

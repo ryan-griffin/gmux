@@ -104,6 +104,14 @@ impl Ui {
             Closing::Quit => !self.focus_edits_text(),
         }
     }
+    /// Whether pending actions send what is typed in `pane` elsewhere.
+    fn redirects(&self, pane: PaneRef) -> bool {
+        let focus = self.focus_serial();
+        (self.held.borrow().actions.iter()).any(|action| match action.closing {
+            Some(closing) => self.closes(closing, Some(pane)),
+            None => action.focus == focus,
+        })
+    }
     /// Whether pending actions decide where keys typed in `pane` go, and close that pane or,
     /// without one, the widget that has the focus.
     fn undecided(&self, held: &HeldInput, pane: Option<PaneRef>) -> Option<bool> {
@@ -549,6 +557,9 @@ impl HoldInput for std::rc::Weak<Ui> {
     fn refuse_paste(&self, pane: PaneRef) -> bool {
         self.upgrade()
             .is_some_and(|ui| ui.discard_input(Some(pane)))
+    }
+    fn redirects(&self, pane: PaneRef) -> bool {
+        self.upgrade().is_some_and(|ui| ui.redirects(pane))
     }
     fn focus_enters(&self) {
         if let Some(ui) = self.upgrade() {
