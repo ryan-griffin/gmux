@@ -6,6 +6,8 @@ import shlex
 import subprocess
 import time
 
+from gi.repository import Gio, GLib
+
 from cargo_test_support import cargo_binary
 from test_support import AppFixture, create_tab_when_connected, delayed_saves, scenario, wait_for
 from wayland_test_support import WaylandInput, ensure_wayland_session
@@ -135,3 +137,51 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-im-") as fixture
         received += "z\n"
         wait_for(lambda: len(file.read_text()) >= len(received), message="Input stayed blocked")
         assert file.read_text() == received, file.read_text()
+
+    with scenario("a line that began before another tab closed is discarded whole"):
+        select(pane)
+        with created("t"):
+            pass
+        other = next(t["reference"] for t in fixture.rpc("list")["tabs"] if t["active_pane"] != pane)
+        fixture.rpc("focus", pane=pane)
+        wait_for(lambda: focused(pane))
+        type_text("a")
+        with delayed_saves(fixture):
+            window = fixture.rpc("windows")["windows"][0]["id"]
+            Gio.bus_get_sync(Gio.BusType.SESSION).call_sync(
+                "dev.gmux.Gmux", f"/dev/gmux/Gmux/window/{window}", "org.gtk.Actions", "Activate",
+                GLib.Variant("(sava{sv})", ("close-tab", [GLib.Variant("s", f"{other['daemon']}:{other['id']}")], {})),
+                None, Gio.DBusCallFlags.NONE, 3000)
+            type_text("bcd")
+            time.sleep(.2)
+            fixture.rpc("action", name="search-tabs")
+            time.sleep(.2)
+            assert len(panes()) == 2
+        select(pane)
+        time.sleep(1.2)  # A later line
+        type_text("z\n")
+        received += "z\n"
+        wait_for(lambda: len(file.read_text()) >= len(received), message="Input stayed blocked")
+        assert file.read_text() == received, file.read_text()
+
+    with scenario("the input method knows which pane reads a password"):
+        select(pane)  # Its echo is off, as in every shell here
+        with created("d"):
+            type_text("touch q1\n")
+        expect_file("Q1", "The prompt in the earlier pane counted for the new one")
+        plain, = panes() - {pane}
+        echoed = fixture.path / "echoed"
+        fixture.rpc("send", client=False, pane=plain, text=f"stty echo; cat > {echoed}", enter=True)
+        wait_for(echoed.exists)
+        time.sleep(.3)
+        for _ in range(2):
+            type_text("q\n")
+            fixture.rpc("focus", pane=pane)
+            wait_for(lambda: focused(pane))
+            type_text("q\n")
+            fixture.rpc("focus", pane=plain)
+            wait_for(lambda: focused(plain))
+        received += "q\nq\n"
+        wait_for(lambda: len(file.read_text()) >= len(received) and len(echoed.read_text()) >= 4)
+        assert file.read_text() == received, "A password was composed"
+        assert echoed.read_text() == "Q\nQ\n", "An ordinary pane did not compose"

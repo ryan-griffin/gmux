@@ -634,17 +634,15 @@ impl Terminal {
             self.encode_key(name, layout, mods, action, text);
         }
     }
-    /// Tell the input method whether this terminal reads a password.
+    /// Tell the input method, as it composes for this terminal, whether a password is read.
     pub fn sync_input_purpose(&self) {
-        if self.area.has_focus() {
-            let (purpose, hints) = if self.password_input.get() {
-                (gtk::InputPurpose::Password, gtk::InputHints::PRIVATE)
-            } else {
-                (gtk::InputPurpose::FreeForm, gtk::InputHints::NONE)
-            };
-            self.im.set_input_hints(hints);
-            self.im.set_input_purpose(purpose);
-        }
+        let (purpose, hints) = if self.password_input.get() {
+            (gtk::InputPurpose::Password, gtk::InputHints::PRIVATE)
+        } else {
+            (gtk::InputPurpose::FreeForm, gtk::InputHints::NONE)
+        };
+        self.im.set_input_hints(hints);
+        self.im.set_input_purpose(purpose);
     }
     /// Send a key that was held until this terminal was ready for it.
     pub fn send_key(&self, key: &HeldKey) {
@@ -814,7 +812,9 @@ impl Terminal {
                 self.paste_action.set_enabled(false);
             }
             let password_input = frame.cursor_password_input && !exited;
-            if self.password_input.replace(password_input) != password_input {
+            if self.password_input.replace(password_input) != password_input
+                && self.area.has_focus()
+            {
                 self.sync_input_purpose();
             }
             self.cursor.update(frame, exited);

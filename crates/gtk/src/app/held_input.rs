@@ -233,11 +233,7 @@ impl Ui {
         {
             // Text being composed there is not for the place that the action leads to.
             discarded = self.end_composing(Some(pane));
-            // A password prompt here says nothing about that place.
-            let im = self.held.borrow().im.clone();
-            im.set_input_hints(gtk::InputHints::NONE);
-            im.set_input_purpose(gtk::InputPurpose::FreeForm);
-            im.focus_in();
+            self.compose_held();
         } else if active.is_none() {
             discarded = self.end_composing(None);
         }
@@ -274,7 +270,7 @@ impl Ui {
             return;
         }
         drop(held);
-        if let Some(pane) = &active {
+        if let Some(pane) = active.as_ref().filter(|pane| pane.area.has_focus()) {
             pane.sync_input_purpose();
         }
         let mut held = self.held.borrow_mut();
@@ -309,6 +305,14 @@ impl Ui {
                 self.report_discarded();
             }
         }
+    }
+    /// Compose for the place that an action leads to, which a password prompt at the focus
+    /// says nothing about.
+    fn compose_held(&self) {
+        let im = self.held.borrow().im.clone();
+        im.set_input_hints(gtk::InputHints::NONE);
+        im.set_input_purpose(gtk::InputPurpose::FreeForm);
+        im.focus_in();
     }
     /// Stop composing. `terminal` gets the text, unless it is part of a held or discarded
     /// line. That line is discarded, and this returns true.
@@ -412,8 +416,8 @@ impl Ui {
                 pane.area.grab_focus();
             } else {
                 gtk::prelude::GtkWindowExt::set_focus(&self.window, gtk::Widget::NONE);
-                self.held.borrow().im.clone().focus_in();
             }
+            self.compose_held();
         }
         self.command_requested(command, destination, None, None, move |ui, result| {
             let created = match result {
@@ -468,7 +472,7 @@ impl Ui {
         let im = self.held.borrow().im.clone();
         im.set_client_widget(Some(&self.window));
         let weak = Rc::downgrade(self);
-        im.connect_commit(move |_, text| {
+        im.connect_commit(move |im, text| {
             if let Some(ui) = weak.upgrade() {
                 let ending = ui.held.borrow().ending.clone();
                 if let Some(terminal) = ending {
@@ -481,6 +485,9 @@ impl Ui {
                 } else {
                     ui.hold_key(None, &|| HeldKey::from_text(text));
                 }
+                // What is composed next can follow without a change to none.
+                ui.held.borrow_mut().composing = false;
+                ui.composition_changed(!im.preedit_string().0.is_empty());
             }
         });
         let weak = Rc::downgrade(self);
@@ -514,7 +521,7 @@ impl Ui {
             };
             let composes = key.plain().is_some() && ui.undecided(&ui.held.borrow(), None).is_some();
             if composes {
-                im.focus_in();
+                ui.compose_held();
             }
             composes && (keys.current_event()).is_some_and(|event| im.filter_keypress(&event))
                 || ui.hold_key(None, &|| key.clone())

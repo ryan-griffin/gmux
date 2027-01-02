@@ -1,7 +1,8 @@
 // An input method for tests, which treats keys as IBus and its Hangul engine do.
 //
 // A letter is composed until the next key commits it. If that key has a character, the input
-// method composes or commits that too, and otherwise leaves the key to the application.
+// method composes or commits that too, and otherwise leaves the key to the application. A q
+// becomes Q, except at a password prompt, where the input method leaves it alone.
 #include <gtk/gtk.h>
 #include <gtk/gtkimmodule.h>
 
@@ -36,13 +37,22 @@ static gboolean filter_keypress(GtkIMContext *context, GdkEvent *event) {
     guint key = gdk_key_event_get_keyval(event);
     if (gdk_event_get_event_type(event) != GDK_KEY_PRESS || gdk_key_event_is_modifier(event))
         return FALSE;
-    commit(self);
-    if (key < ' ' || key > '~')
-        return FALSE;
-    if (key >= 'a' && key <= 'z')
-        show(self, key);
-    else
+    GtkInputPurpose purpose;
+    g_object_get(self, "input-purpose", &purpose, NULL);
+    gboolean letter = key >= 'a' && key <= 'z' && !(key == 'q' && purpose == GTK_INPUT_PURPOSE_PASSWORD);
+    if (letter && self->text[0]) {
+        // The composed text changes without being empty in between.
+        char text[2] = {self->text[0]};
+        g_signal_emit_by_name(self, "commit", text);
+    } else {
+        commit(self);
+    }
+    if (letter)
+        show(self, key == 'q' ? 'Q' : key);
+    else if (key >= ' ' && key <= '~' && key != 'q')
         g_signal_emit_by_name(self, "commit", (char[]){key, 0});
+    else
+        return FALSE;
     return TRUE;
 }
 
