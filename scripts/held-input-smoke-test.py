@@ -229,7 +229,7 @@ with AppFixture(dict(desktop_notifications=False, show_pane_titles=True), prefix
         time.sleep(1.2)
         type_text("end\n")
         main.expect("back\nnext\nlast\nend\n", "A discarded accent changed later input")
-        # One that was typed before the shortcut stays in its line.
+        # One that was typed before the shortcut ends there, and its line goes on.
         type_text("x´")
         shortcut("w")
         wait_for(lambda: not focused(main.pane))
@@ -237,7 +237,7 @@ with AppFixture(dict(desktop_notifications=False, show_pane_titles=True), prefix
         native.tap(ESCAPE)
         wait_for(lambda: focused(main.pane))
         type_text("e\n")
-        main.expect("back\nnext\nlast\nend\nxé\n", "The line lost its accent")
+        main.expect("back\nnext\nlast\nend\nxe\n", "The line did not go on")
 
     with scenario("input typed while a pane closes reaches the pane that takes over once, in order"):
         for confirm in (False, True):
@@ -305,7 +305,7 @@ with AppFixture(dict(desktop_notifications=False, show_pane_titles=True), prefix
         close(shell)
         select(main.pane)
 
-    with scenario("a line whose accent is lost with its pane is discarded whole"):
+    with scenario("an accent typed while its pane closes goes on in the next one"):
         shell = new_tab("Shell")
         for name, create in (("pane", lambda: split(shell)), ("tab", lambda: new_tab("Accent"))):
             closing = create()
@@ -318,7 +318,7 @@ with AppFixture(dict(desktop_notifications=False, show_pane_titles=True), prefix
             type_text(f"e; touch {name}2\ntouch {name}-next\n")
             expect_file(f"{name}-next", f"{name}: Input stayed blocked")
             left = {p.name for p in fixture.home.glob(f"{name}*")}
-            assert left == {f"{name}-next"}, f"{name}: Part of a command ran: {left}"
+            assert left == {f"{name}é", f"{name}2", f"{name}-next"}, f"{name}: A command lost its accent: {left}"
         # An accent typed just before New Tab stays out of the command for the new pane.
         before = panes()
         type_text("´")
@@ -342,6 +342,7 @@ with AppFixture(dict(desktop_notifications=False, show_pane_titles=True), prefix
                 shortcut("w")
                 type_text("echo ´")
                 time.sleep(.3)
+                select(shell)  # Discards the line
             wait_for(lambda: closing not in shown())
             for key in keys:
                 type_text(key)

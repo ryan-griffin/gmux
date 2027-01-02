@@ -371,6 +371,8 @@ window has one queue, bound to the focus serial it began with. Terminals offer k
 after input methods have run. The callback that settles the last such action delivers
 the whole queue in one call, so GTK cannot handle a later key in between. Anything
 that makes the destination unclear discards the queue instead of splitting it.
+One input method composes for the whole window, so a composition can continue in the pane
+that an action leads to. A new one for each pane would lose keys until IBus had set it up.
 
 `Connections` remains the execution and organization authority. It rejects stale
 per-daemon execution and metadata before projecting replies. The controller checks

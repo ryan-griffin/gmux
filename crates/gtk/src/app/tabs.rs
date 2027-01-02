@@ -43,6 +43,7 @@ impl Ui {
                 clipboard: self.clipboard.clone(),
                 on_input,
                 hold: Rc::new(weak.clone()),
+                im: self.held.borrow().im.clone(),
                 on_error: Rc::new(move |pane, source, summary, details| {
                     if let Some(ui) = weak.upgrade() {
                         ui.pane_error(pane, source, summary, details);
@@ -592,7 +593,7 @@ impl Ui {
         // Its terminal cannot notice the focus leaving while it is being removed.
         let closing = self.pane(id)?;
         if closing.area.has_focus() {
-            closing.stop_composing(true);
+            self.composing_leaves(&closing, true);
         }
         self.sessions.borrow_mut().close(id);
         let was_active = self.active.get() == Some(tab);
