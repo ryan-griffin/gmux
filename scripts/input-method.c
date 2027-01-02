@@ -2,7 +2,8 @@
 //
 // A letter is composed until the next key commits it. If that key has a character, the input
 // method composes or commits that too, and otherwise leaves the key to the application. A q
-// becomes Q, except at a password prompt, where the input method leaves it alone.
+// becomes Q, except at a password prompt, where the input method leaves it alone. It logs the
+// cursor positions that it is given.
 #include <gtk/gtk.h>
 #include <gtk/gtkimmodule.h>
 
@@ -66,6 +67,11 @@ static void get_preedit_string(GtkIMContext *context, char **text, PangoAttrList
         *cursor = self->text[0] ? 1 : 0;
 }
 
+static void set_cursor_location(GtkIMContext *context, GdkRectangle *area) {
+    (void)context;
+    g_printerr("Cursor at %d %d\n", area->x, area->y);
+}
+
 static void reset(GtkIMContext *context) {
     commit((TestContext *)context);
 }
@@ -74,6 +80,7 @@ static void test_context_class_init(TestContextClass *class) {
     class->filter_keypress = filter_keypress;
     class->get_preedit_string = get_preedit_string;
     class->reset = reset;
+    class->set_cursor_location = set_cursor_location;
 }
 
 static void test_context_class_finalize(TestContextClass *class) {

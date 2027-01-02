@@ -173,18 +173,19 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-im-") as fixture
         echoed = fixture.path / "echoed"
         fixture.rpc("send", client=False, pane=plain, text=f"stty echo; cat > {echoed}", enter=True)
         wait_for(echoed.exists)
-        time.sleep(.3)
-        for _ in range(2):
+        time.sleep(.5)
+        for expected in ("Q\n", "Q\nQ\n"):
             type_text("q\n")
+            wait_for(lambda: len(echoed.read_text()) >= len(expected))
+            assert echoed.read_text() == expected, "An ordinary pane did not compose"
             fixture.rpc("focus", pane=pane)
             wait_for(lambda: focused(pane))
             type_text("q\n")
+            received += "q\n"
+            wait_for(lambda: len(file.read_text()) >= len(received))
+            assert file.read_text() == received, "A password was composed"
             fixture.rpc("focus", pane=plain)
             wait_for(lambda: focused(plain))
-        received += "q\nq\n"
-        wait_for(lambda: len(file.read_text()) >= len(received) and len(echoed.read_text()) >= 4)
-        assert file.read_text() == received, "A password was composed"
-        assert echoed.read_text() == "Q\nQ\n", "An ordinary pane did not compose"
         # A prompt that appears before the new pane does not count for that pane either.
         before = panes()
         fixture.rpc("send", client=False, pane=plain, text="\x04", enter=False)
@@ -199,6 +200,7 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-im-") as fixture
         # Moving to a prompt meanwhile counts.
         fixture.rpc("focus", pane=plain)
         wait_for(lambda: focused(plain))
+        before = panes()
         with delayed_saves(fixture):
             shortcut("t")
             time.sleep(.2)
@@ -208,6 +210,25 @@ with AppFixture(dict(desktop_notifications=False), prefix="gmux-im-") as fixture
             wait_for(lambda: focused(pane))
             type_text("q\n")
             time.sleep(.2)
+        wait_for(lambda: panes() - before)
         received += "q\n"
         wait_for(lambda: len(file.read_text()) >= len(received))
         assert file.read_text() == received, "A password was composed"
+
+    with scenario("the input method knows where the cursor of the focused pane is"):
+        select(pane)
+        with created("d"):
+            pass
+        right, = panes() - {pane}
+
+        def reported():
+            lines = (ROOT / "artifacts/input-method-smoke.log").read_text().splitlines()
+            return [int(line.split()[2]) for line in lines if line.startswith("Cursor at ")][-1]
+
+        edge = wait_for(reported)
+        fixture.rpc("send", client=False, pane=right, text="stty echo; printf '\\033[?25l'; sleep 60", enter=True)
+        time.sleep(.5)
+        fixture.rpc("focus", pane=pane)
+        wait_for(lambda: reported() < edge - 200, message="The position did not follow the focus")
+        fixture.rpc("focus", pane=right)
+        wait_for(lambda: reported() > edge - 200, message="The position stayed in the earlier pane")

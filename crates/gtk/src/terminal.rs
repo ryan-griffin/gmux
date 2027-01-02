@@ -647,6 +647,21 @@ impl Terminal {
         self.im.set_input_hints(hints);
         self.im.set_input_purpose(purpose);
     }
+    /// Tell the input method where this terminal's cursor is.
+    fn sync_cursor_location(&self) {
+        let displayed = self.displayed_links.borrow();
+        let (cw, ch) = displayed.metrics;
+        if let Some(window) = self.area.root()
+            && let Some(origin) = (self.area).compute_point(&window, &graphene::Point::zero())
+        {
+            self.im.set_cursor_location(&gdk::Rectangle::new(
+                (f64::from(origin.x()) + displayed.cursor_column() as f64 * cw) as i32,
+                (f64::from(origin.y()) + f64::from(displayed.frame.cursor_y) * ch) as i32,
+                cw as i32,
+                ch as i32,
+            ));
+        }
+    }
     /// Send a key that was held until this terminal was ready for it.
     pub fn send_key(&self, key: &HeldKey) {
         self.encode_key(&key.name, key.layout, key.mods, key.action, &key.text);
@@ -1280,17 +1295,9 @@ impl Terminal {
         if tooltip_changed && self.pointer_inside.get() {
             self.area.trigger_tooltip_query();
         }
-        if scene.cursor_visible()
-            && self.area.has_focus()
-            && let Some(window) = self.area.root()
-            && let Some(origin) = (self.area).compute_point(&window, &graphene::Point::zero())
-        {
-            self.im.set_cursor_location(&gdk::Rectangle::new(
-                (f64::from(origin.x()) + scene.cursor_column() as f64 * cw) as i32,
-                (f64::from(origin.y()) + e.frame.cursor_y as f64 * ch) as i32,
-                cw as i32,
-                ch as i32,
-            ));
+        // A program can hide the cursor to move it around while it draws.
+        if scene.cursor_visible() && self.area.has_focus() {
+            self.sync_cursor_location();
         }
     }
 }

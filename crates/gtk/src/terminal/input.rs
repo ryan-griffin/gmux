@@ -434,6 +434,7 @@ impl Terminal {
         focus.connect_enter(move |_| {
             if let Some(t) = weak.upgrade() {
                 t.sync_input_purpose();
+                t.sync_cursor_location();
                 if t.session.borrow().mode(1004) {
                     let _ = t.session.borrow().report_focus(true);
                 }
